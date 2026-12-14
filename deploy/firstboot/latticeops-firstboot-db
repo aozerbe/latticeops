@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# First-boot PostgreSQL provisioner for offline/chroot LatticeOps installs.
+# Runs once as root after postgresql.service is up, creates the latticeops
+# role/database idempotently using the password embedded in config.json, and
+# disables itself. Installed only when the installer could not bootstrap
+# PostgreSQL manually (e.g. restricted chroot without shared memory).
+set -euo pipefail
+
+INSTALL_DIR="/opt/latticeops"
+CONFIG="$INSTALL_DIR/config.json"
+DB_USER="latticeops"
+DB_NAME="latticeops"
+
+log() { printf '[latticeops-firstboot] %s\n' "$*"; }
+die() { printf '[latticeops-firstboot] ERROR: %s\n' "$*" >&2; exit 1; }
+
+[ -f "$CONFIG" ] || die "$CONFIG missing; cannot provision database objects"
+command -v jq >/dev/null 2>&1 || die "jq missing"
+command -v runuser >/dev/null 2>&1 || die "runuser missing"
+
+DB_PASSWORD="$(jq -r '.database.password // empty' "$CONFIG")"
+[ -n "$DB_PASSWORD" ] || die "no database password in $CONFIG"
+
+# Wait for PostgreSQL to accept connections (bounded).
+ready=0
+for _ in $(seq 1 60); do
+  if runuser -u postgres -- psql -tAc 'SELECT 1' 2>/dev/null | grep -qx 1; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+[ "$ready" -eq 1 ] || die "PostgreSQL did not become ready in time"
+
+if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='$DB_USER'" | grep -qx 1; then
+  runuser -u postgres -- psql -v ON_ERROR_STOP=1 <<SQL
+CREATE ROLE "$DB_USER" LOGIN PASSWORD '$DB_PASSWORD'
+SQL
+  log "created role $DB_USER"
+fi
+
+if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_database WHERE datname='$DB_NAME'" | grep -qx 1; then
+  runuser -u postgres -- psql -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\""
+  log "created database $DB_NAME"
+fi
+
+log "database objects present; disabling first-boot service"
+systemctl disable latticeops-firstboot.service >/dev/null 2>&1 || true
+exit 0

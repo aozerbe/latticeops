@@ -1,0 +1,27 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = nmap
+Target = masscan
+Target = hping
+Target = hping3
+Target = bettercap
+Target = ettercap
+Target = naabu
+Target = tcpdump
+Target = wireshark-cli
+Target = arp-scan
+Target = blackarch-*
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/bin/*
+
+[Action]
+Description = Applying LatticeOps raw-socket capabilities...
+When = PostTransaction
+Exec = /usr/local/sbin/latticeops-apply-caps

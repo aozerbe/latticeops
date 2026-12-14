@@ -1,0 +1,17 @@
+[Unit]
+Description=LatticeOps first-boot PostgreSQL provisioning
+# Runs once on the first real boot of offline/chroot-installed systems when the
+# installer could not bootstrap PostgreSQL manually. Creates the latticeops
+# role/database and disables itself. Must finish before latticeops.service.
+After=postgresql.service
+Requires=postgresql.service
+Before=latticeops.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/latticeops-firstboot-db
+RemainAfterExit=no
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

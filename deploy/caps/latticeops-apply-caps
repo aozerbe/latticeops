@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Apply the minimal Linux file capabilities LatticeOps's host tools need.
+# Intended to run as root after package installation or upgrade. Idempotent.
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "latticeops-apply-caps must run as root" >&2
+  exit 1
+fi
+
+RAW_ADMIN_BIND=(nmap masscan hping3 bettercap ettercap naabu)
+RAW_ADMIN=(tcpdump dumpcap arp-scan netdiscover)
+
+is_elf() {
+  local path="$1" magic
+  [ -f "$path" ] || return 1
+  magic=$(dd if="$path" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  [ "$magic" = "7f454c46" ]
+}
+
+resolve_tool() {
+  local name="$1" path
+  path=$(command -v "$name" 2>/dev/null || true)
+  [ -n "$path" ] || return 1
+  readlink -f "$path"
+}
+
+apply_one() {
+  local name="$1" caps="$2" path
+  if ! path=$(resolve_tool "$name"); then
+    printf '[caps] skip %-10s not installed\n' "$name"
+    return 0
+  fi
+  if ! is_elf "$path"; then
+    printf '[caps] skip %-10s not an ELF binary: %s\n' "$name" "$path"
+    return 0
+  fi
+  if setcap "$caps" "$path" 2>/dev/null; then
+    printf '[caps] %-10s %-42s %s\n' "$name" "$caps" "$path"
+  else
+    printf '[caps] warn %-9s setcap failed: %s\n' "$name" "$path" >&2
+  fi
+}
+
+for tool in "${RAW_ADMIN_BIND[@]}"; do
+  apply_one "$tool" 'cap_net_raw,cap_net_admin,cap_net_bind_service+eip'
+done
+for tool in "${RAW_ADMIN[@]}"; do
+  apply_one "$tool" 'cap_net_raw,cap_net_admin+eip'
+done
+
+data_dir="${LATTICEOPS_DATA_DIR:-/opt/latticeops/data}"
+if [ -d "$data_dir" ]; then
+  touch "$data_dir/.host-tools-stale"
+  chown --reference="$data_dir" "$data_dir/.host-tools-stale" 2>/dev/null || true
+  printf '[caps] marked host tool index stale: %s/.host-tools-stale\n' "$data_dir"
+fi

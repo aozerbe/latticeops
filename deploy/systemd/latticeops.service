@@ -1,0 +1,33 @@
+[Unit]
+Description=LatticeOps autonomous security-testing platform
+Documentation=https://github.com/aozerbe/latticeops
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=latticeops
+Group=latticeops
+WorkingDirectory=/opt/latticeops
+Environment=HOME=/opt/latticeops
+EnvironmentFile=-/etc/latticeops/latticeops.env
+ExecStart=/opt/latticeops/start.sh -addr ${LATTICEOPS_ADDR} -proxy ${LATTICEOPS_PROXY}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+LimitNOFILE=65536
+TasksMax=4096
+# File capabilities are assigned to select scanner binaries themselves (for
+# example nmap). NoNewPrivileges=no deliberately permits those bounded ambient
+# file capabilities to take effect in child processes; the service user remains
+# unprivileged and receives no supplementary root rights. ProtectKernelTunables=yes
+# and other seccomp/NoNewPrivs-implying directives must stay omitted so the kernel
+# honors those file capabilities.
+NoNewPrivileges=no
+ProtectSystem=full
+ReadWritePaths=/opt/latticeops /tmp
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

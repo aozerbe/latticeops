@@ -1,0 +1,76 @@
+# backend
+/data/
+*.db
+*.db-wal
+*.db-shm
+config.json
+scheduler_state.json
+__pycache__/
+*.pyc
+*.pyo
+
+# frontend
+web/node_modules/
+web/.next/
+/.next/
+web/tsconfig.tsbuildinfo
+web/next-env.d.ts
+*.local
+
+# development tools
+.playwright-mcp/
+.playwright-cli/
+.idea/
+.vscode/
+*.swp
+*.swo
+
+
+# os
+.DS_Store
+Thumbs.db
+
+# claude code local state
+.claude/
+
+# Binary with embedded frontend
+/artex
+# Self-update staging, backup, failed binary and marker
+/artex.new
+/artex.new.sha256
+/artex.old
+/artex.failed
+/artex.upgrade.json
+/server/webui/dist/
+/dist/
+
+# Runtime JWT signing key; never commit
+/jwt.key
+
+# Local Docker environment with passwords/keys; never commit
+.env
+
+# Scheduler test event logs
+*-events.csv
+
+# Local benchmark artifacts
+/bench/
+/Dockerfile.bench
+/Dockerfile.bench.v2
+/latticeops
+/latticeops.exe
+/scopeweaver
+/scopeweaver.exe
+/latticeops.new
+/latticeops.new.sha256
+/latticeops.old
+/latticeops.failed
+/latticeops.upgrade.json
+
+# Local installer/disc images
+*.iso
+*.gguf
+
+# User-tailored SSD provisioning profiles
+scripts/ssd-v2/profile.env
+scripts/ssd-v2/*.local.env

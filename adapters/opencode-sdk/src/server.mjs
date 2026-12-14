@@ -1,0 +1,16 @@
+import { readFile } from "node:fs/promises";
+import { createBridge, MAX_REQUEST_BYTES } from "./bridge.mjs";
+import { safeJSON } from "./protocol.mjs";
+const envValue=suffix=>process.env[`LATTICEOPS_${suffix}`]??process.env[`SCOPEWEAVER_${suffix}`]??process.env[`ARTEX_${suffix}`];
+const host=envValue("OPENCODE_HOST")??"127.0.0.1";
+if(host!=="127.0.0.1")throw new Error("The OpenCode bridge must listen on 127.0.0.1");
+const port=Number(envValue("OPENCODE_PORT")??4097);
+if(!Number.isInteger(port)||port<1||port>65535)throw new Error("Invalid bridge port");
+const configPath=envValue("OPENCODE_PROVIDER_CONFIG");
+const timeout=Number(envValue("OPENCODE_TIMEOUT_MS")??0);
+const bridge=createBridge({token:envValue("OPENCODE_TOKEN"),providerConfig:configPath?safeJSON(await readFile(configPath,"utf8"),"configuration_error"):undefined,runtime:envValue("OPENCODE_RUNTIME")??"native",timeout});
+const server=Bun.serve({hostname:host,port,idleTimeout:0,maxRequestBodySize:MAX_REQUEST_BYTES,fetch:req=>bridge.fetch(req)});
+console.log(`LatticeOps OpenCode SDK bridge listening on http://${host}:${server.port}`);
+let stopping=false;
+const stop=async()=>{if(stopping)return;stopping=true;server.stop();await bridge.close();process.exit(0)};
+process.on("SIGTERM",stop);process.on("SIGINT",stop);
