@@ -1,15 +1,23 @@
 "use client";
 
-import { translate as swt } from "@/i18n/runtime";
-import { useI18n } from "@/i18n";
 import * as React from "react";
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  FolderIcon,
+  PauseIcon,
+  PlayIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
+import { VpnStatusPill } from "@/app/(main)/_components/vpn-status-pill";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -24,6 +32,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -38,8 +47,12 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useI18n } from "@/i18n";
+import { translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
+import { cn } from "@/lib/utils";
+import { buildWorkspaceHubLink, normalizeTaskKind, TASK_KIND_META } from "@/lib/workspace-helpers";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
@@ -51,18 +64,75 @@ import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { WorkspaceTab } from "./_tabs/workspace-tab";
 
 const TABS = [
-  { value: "sessions", get label() { return swt("interface.m0779"); } },
-  { value: "overview", get label() { return swt("interface.m0147"); } },
-  { value: "graph", get label() { return swt("interface.m0780"); } },
-  { value: "broadcast", get label() { return swt("interface.m0781"); } },
-  { value: "findings", get label() { return swt("interface.m0188"); } },
-  { value: "retests", get label() { return swt("interface.m0332"); } },
-  { value: "assets", get label() { return swt("interface.m0510"); } },
-  { value: "coverage", get label() { return swt("interface.m0782"); } },
-  { value: "intercept", get label() { return swt("interface.m0783"); } },
-  { value: "report", get label() { return swt("interface.m0784"); } },
+  {
+    value: "sessions",
+    get label() {
+      return swt("interface.m0779");
+    },
+  },
+  {
+    value: "overview",
+    get label() {
+      return swt("interface.m0147");
+    },
+  },
+  {
+    value: "workspace",
+    get label() {
+      return swt("app.taskTabWorkspace");
+    },
+  },
+  {
+    value: "graph",
+    get label() {
+      return swt("interface.m0780");
+    },
+  },
+  {
+    value: "broadcast",
+    get label() {
+      return swt("interface.m0781");
+    },
+  },
+  {
+    value: "findings",
+    get label() {
+      return swt("interface.m0188");
+    },
+  },
+  {
+    value: "retests",
+    get label() {
+      return swt("interface.m0332");
+    },
+  },
+  {
+    value: "assets",
+    get label() {
+      return swt("interface.m0510");
+    },
+  },
+  {
+    value: "coverage",
+    get label() {
+      return swt("interface.m0782");
+    },
+  },
+  {
+    value: "intercept",
+    get label() {
+      return swt("interface.m0783");
+    },
+  },
+  {
+    value: "report",
+    get label() {
+      return swt("interface.m0784");
+    },
+  },
 ];
 
 function taskProfileIDs(task: Task): string[] {
@@ -101,7 +171,11 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
     : (activeProfile?.name ?? (activeID ? swt("interface.m0786", { p0: activeID }) : swt("interface.m0787")));
   const activeIndex = chain.indexOf(activeID);
   const backupCount = activeIndex >= 0 ? Math.max(0, chain.length - activeIndex - 1) : 0;
-  const currentTitle = [currentLabel, activeProfile?.model, backupCount > 0 ? swt("interface.m0788", { p0: backupCount }) : ""]
+  const currentTitle = [
+    currentLabel,
+    activeProfile?.model,
+    backupCount > 0 ? swt("interface.m0788", { p0: backupCount }) : "",
+  ]
     .filter(Boolean)
     .join(" · ");
   let editorDescription = swt("interface.m0789");
@@ -176,9 +250,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           <Alert variant="destructive">
             <CircleAlertIcon />
             <AlertTitle>{swt("interface.m0797")}</AlertTitle>
-            <AlertDescription>
-              {task.llm_failover_reason ?? swt("interface.m0798")}
-            </AlertDescription>
+            <AlertDescription>{task.llm_failover_reason ?? swt("interface.m0798")}</AlertDescription>
           </Alert>
         )}
 
@@ -195,7 +267,8 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
 
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
-            {swt("interface.m0211")}</Button>
+            {swt("interface.m0211")}
+          </Button>
           <Button type="button" size="sm" onClick={save} disabled={saving}>
             {saving && <Spinner data-icon="inline-start" />}
             {saveLabel}
@@ -213,13 +286,20 @@ function TaskDetailInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
+  const requestedTab = searchParams.get("tab") ?? "";
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState("sessions");
+  const [tab, setTab] = React.useState(() => (TABS.some((t) => t.value === requestedTab) ? requestedTab : "sessions"));
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+
+  React.useEffect(() => {
+    if (requestedTab && TABS.some((t) => t.value === requestedTab)) {
+      setTab(requestedTab);
+    }
+  }, [requestedTab]);
 
   React.useEffect(() => {
     api
@@ -314,7 +394,8 @@ function TaskDetailInner() {
         {loaded && (
           <Button asChild variant="outline">
             <Link href="/function/tasks">
-              <ArrowLeftIcon /> {swt("interface.m0805")}</Link>
+              <ArrowLeftIcon /> {swt("interface.m0805")}
+            </Link>
           </Button>
         )}
       </div>
@@ -323,6 +404,7 @@ function TaskDetailInner() {
 
   const completed = task.status === "done";
   const terminal = ["done", "failed", "timeout"].includes(task.status);
+  const kindMeta = TASK_KIND_META[normalizeTaskKind(task.task_kind)];
   const archiveLifecycleEligible = terminal || paused || task.status === "paused";
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
   let archiveDisabledReason = task.queued ? swt("interface.m0806") : swt("interface.m0807");
@@ -356,7 +438,7 @@ function TaskDetailInner() {
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
       {/* Top fixed area */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b border-border/80 bg-background/85 px-4 py-2.5 backdrop-blur-xl lg:px-6">
         <div className="flex items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
@@ -367,20 +449,47 @@ function TaskDetailInner() {
           <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={task.name || task.description}>
             {task.name || task.description}
           </h1>
-          <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
+          <Badge
+            variant="outline"
+            className={cn("hidden shrink-0 font-mono text-[10px] sm:inline-flex", kindMeta.badgeClass)}
+          >
+            {kindMeta.shortLabel}
+          </Badge>
+          {task.source_dir ? (
+            <Link
+              href={buildWorkspaceHubLink(task.source_dir)}
+              className="hidden max-w-44 items-center gap-1 truncate rounded border border-border/80 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:border-cyan-500/40 hover:text-foreground xl:inline-flex"
+              title={task.source_dir}
+            >
+              <FolderIcon className="size-3 shrink-0" />
+              <span className="truncate">{task.source_dir}</span>
+            </Link>
+          ) : null}
+          <code className="hidden rounded border border-border/80 bg-muted/60 px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
+          <VpnStatusPill className="hidden md:inline-flex" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          {task.bootstrapping ? (
+            <Badge
+              variant="outline"
+              className="hidden border-cyan-500/40 bg-cyan-500/10 font-mono text-[10px] text-cyan-700 sm:inline-flex dark:text-cyan-300"
+            >
+              {task.phase || swt("app.taskBootstrapping")}
+            </Badge>
+          ) : null}
           {canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
               <AlertDialogContent>
                 <AlertDialogHeader>
-                  <AlertDialogTitle>{swt("interface.m0813")}{task.id}？</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    {swt("interface.m0814")}</AlertDialogDescription>
+                  <AlertDialogTitle>
+                    {swt("interface.m0813")}
+                    {task.id}?
+                  </AlertDialogTitle>
+                  <AlertDialogDescription>{swt("interface.m0814")}</AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>{swt("interface.m0063")}</AlertDialogCancel>
@@ -426,6 +535,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="workspace" className="mt-0">
+          <WorkspaceTab task={task} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />

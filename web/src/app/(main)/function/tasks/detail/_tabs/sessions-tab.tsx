@@ -1,8 +1,4 @@
 "use client";
-import { getIntlLocale } from "@/i18n/runtime";
-
-import { translate as swt } from "@/i18n/runtime";
-import { useI18n } from "@/i18n";
 import * as React from "react";
 
 import {
@@ -32,14 +28,9 @@ import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { ChatAttachmentChips } from "@/components/chat-attachment-chips";
-import { useChatControls } from "@/hooks/use-chat-controls";
-import {ChatContextInspector,type ChatContextHandle} from "@/components/chat-context-inspector";
-import { parseChatCommand } from "@/lib/chat-commands";
-import {ChatMessageActions,ChatParentLink} from "@/components/chat-message-actions";
-import type {ChatHistoryResult,ChatSessionRef} from "@/lib/types";
-import {newChatID} from "@/lib/chat-attachment-state";
+import { type ChatContextHandle, ChatContextInspector } from "@/components/chat-context-inspector";
+import { ChatMessageActions, ChatParentLink } from "@/components/chat-message-actions";
 import { ChatQueue } from "@/components/chat-queue";
-import { useChatAttachments, useChatDraft } from "@/hooks/use-chat-attachments";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -61,8 +52,14 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useChatAttachments, useChatDraft } from "@/hooks/use-chat-attachments";
+import { useChatControls } from "@/hooks/use-chat-controls";
 import { useSideQuestions } from "@/hooks/use-side-questions";
-import { api, sseUrl } from "@/lib/api";
+import { useI18n } from "@/i18n";
+import { getIntlLocale, translate as swt } from "@/i18n/runtime";
+import { api, HTTPError, sseUrl } from "@/lib/api";
+import { newChatID } from "@/lib/chat-attachment-state";
+import { parseChatCommand } from "@/lib/chat-commands";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -70,6 +67,8 @@ import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
   Activity,
   ChatAttachment,
+  ChatHistoryResult,
+  ChatSessionRef,
   IntentAsset,
   InterceptApprovalRow,
   Session,
@@ -180,22 +179,80 @@ function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
 function statusIcon(status: SessionStatus) {
   switch (status) {
     case "running": // Executing.
-      return <Loader2Icon className="size-3.5 animate-spin text-blue-500" />;
+      return <Loader2Icon className="size-3.5 animate-spin text-cyan-600 dark:text-cyan-400" />;
     case "paused":
-      return <PauseIcon className="size-3.5 text-amber-500" />;
+      return <PauseIcon className="size-3.5 text-amber-600 dark:text-amber-400" />;
     case "pending": // Awaiting claim, open intent.
       return <ClockIcon className="size-3.5 text-muted-foreground" />;
     case "done": // Completed.
-      return <CircleCheckIcon className="size-3.5 text-emerald-500" />;
+      return <CircleCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />;
     case "stopped": // Canceled or stopped by the planner.
-      return <CircleSlashIcon className="size-3.5 text-amber-500" />;
+      return <CircleSlashIcon className="size-3.5 text-amber-600 dark:text-amber-400" />;
     case "blocked": // Execution error.
-      return <CircleXIcon className="size-3.5 text-red-500" />;
+      return <CircleXIcon className="size-3.5 text-red-600 dark:text-red-400" />;
     case "exhausted": // Step budget exhausted at max_turns.
-      return <ZapOffIcon className="size-3.5 text-violet-500" />;
+      return <ZapOffIcon className="size-3.5 text-violet-600 dark:text-violet-400" />;
     case "deleted": // User soft-deletion.
       return <CircleSlashIcon className="size-3.5 text-muted-foreground" />;
   }
+}
+
+const workerStatusMeta: Record<SessionStatus, { label: string; dot: string; badge: string }> = {
+  running: {
+    label: "Running",
+    dot: "bg-cyan-500 animate-pulse",
+    badge: "border-cyan-500/35 bg-cyan-500/15 text-cyan-800 dark:text-cyan-300",
+  },
+  paused: {
+    label: "Paused",
+    dot: "bg-amber-500",
+    badge: "border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-300",
+  },
+  pending: {
+    label: "Pending",
+    dot: "bg-slate-400",
+    badge: "border-border bg-muted/70 text-muted-foreground",
+  },
+  done: {
+    label: "Done",
+    dot: "bg-emerald-500",
+    badge: "border-emerald-500/35 bg-emerald-500/15 text-emerald-800 dark:text-emerald-300",
+  },
+  blocked: {
+    label: "Blocked",
+    dot: "bg-red-500",
+    badge: "border-red-500/35 bg-red-500/15 text-red-700 dark:text-red-300",
+  },
+  exhausted: {
+    label: "Exhausted",
+    dot: "bg-violet-500",
+    badge: "border-violet-500/35 bg-violet-500/15 text-violet-800 dark:text-violet-300",
+  },
+  stopped: {
+    label: "Stopped",
+    dot: "bg-amber-500",
+    badge: "border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-300",
+  },
+  deleted: {
+    label: "Deleted",
+    dot: "bg-slate-500",
+    badge: "border-border bg-muted/70 text-muted-foreground",
+  },
+};
+
+function WorkerStatusPill({ status }: { status: SessionStatus }) {
+  const meta = workerStatusMeta[status];
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide",
+        meta.badge,
+      )}
+    >
+      <span className={cn("size-1.5 rounded-full", meta.dot)} />
+      {meta.label}
+    </span>
+  );
 }
 
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
@@ -214,7 +271,10 @@ const TokenMetrics = React.forwardRef<
     labels?: "short" | "long";
   }
 >(({ input, cache, output, labels = "short", className, ...props }, ref) => {
-  const names = labels === "short" ? [swt("interface.m0164"), swt("interface.m0692"), swt("interface.m0693")] : ["input", "cache", "output"];
+  const names =
+    labels === "short"
+      ? [swt("interface.m0164"), swt("interface.m0692"), swt("interface.m0693")]
+      : ["input", "cache", "output"];
   const values = [input, cache, output];
   return (
     <span
@@ -246,10 +306,30 @@ function fmtDuration(ms: number): string {
 }
 
 const roleMeta = {
-  mainagent: { get label() { return swt("interface.m0694"); }, icon: UserIcon },
-  planner: { get label() { return swt("interface.m0695"); }, icon: BrainIcon },
-  worker: { get label() { return swt("english.e076"); }, icon: RadioIcon },
-  system: { get label() { return swt("interface.m0696"); }, icon: HistoryIcon },
+  mainagent: {
+    get label() {
+      return swt("interface.m0694");
+    },
+    icon: UserIcon,
+  },
+  planner: {
+    get label() {
+      return swt("interface.m0695");
+    },
+    icon: BrainIcon,
+  },
+  worker: {
+    get label() {
+      return swt("english.e076");
+    },
+    icon: RadioIcon,
+  },
+  system: {
+    get label() {
+      return swt("interface.m0696");
+    },
+    icon: HistoryIcon,
+  },
 } as const;
 
 // The main-agent session is the interactive entry point of this tab and has no
@@ -281,7 +361,9 @@ const PLANNER_ID = "s-planner";
 const PLANNER_SESSION: Session = {
   id: PLANNER_ID,
   role: "planner",
-  get title() { return swt("interface.m0698"); },
+  get title() {
+    return swt("interface.m0698");
+  },
   status: "running",
   live: true,
   last_activity: "",
@@ -294,7 +376,9 @@ const SYSTEM_ID = "s-system";
 const SYSTEM_SESSION: Session = {
   id: SYSTEM_ID,
   role: "system",
-  get title() { return swt("interface.m0699"); },
+  get title() {
+    return swt("interface.m0699");
+  },
   status: "done",
   live: false,
   last_activity: "",
@@ -356,10 +440,8 @@ function withdrawsOutput(status: string | undefined): boolean {
 }
 
 // Gap between the bold and plain fragments of the delete-confirmation sentence.
-// The zh/ja catalogs continue one phrase across those fragments, so a space would
-// land inside a word; en/ko/es need it between words.
-function fragmentGap(locale: string): string {
-  return locale === "zh-Hans" || locale === "zh-Hant" || locale === "ja" ? "" : " ";
+function fragmentGap(_locale: string): string {
+  return " ";
 }
 
 function SessionItem({
@@ -391,7 +473,7 @@ function SessionItem({
   ) : s.role === "worker" ? (
     statusIcon(s.status)
   ) : s.live ? (
-    <Loader2Icon className="size-3.5 animate-spin text-blue-500" />
+    <Loader2Icon className="size-3.5 animate-spin text-cyan-600 dark:text-cyan-400" />
   ) : null;
 
   const cancellable =
@@ -399,29 +481,37 @@ function SessionItem({
     !s.inherited &&
     !deleted &&
     // Pending means unclaimed/open intent; finished workers can also have their output withdrawn or removed.
-    (s.status === "running" || s.status === "paused" || s.status === "pending" ||
-      s.status === "done" || s.status === "blocked" || s.status === "exhausted" || s.status === "stopped");
+    (s.status === "running" ||
+      s.status === "paused" ||
+      s.status === "pending" ||
+      s.status === "done" ||
+      s.status === "blocked" ||
+      s.status === "exhausted" ||
+      s.status === "stopped");
   return (
     <div
       className={cn(
-        "group/session flex w-full items-center rounded-md transition-colors",
-        active ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
+        "group/session flex w-full items-center rounded-md border transition-colors",
+        active
+          ? "border-cyan-500/40 bg-cyan-500/10 text-foreground shadow-xs"
+          : "border-transparent hover:border-border/70 hover:bg-muted/50",
       )}
     >
       <button
         type="button"
         onClick={onClick}
-        className="flex min-w-0 flex-1 items-center gap-1 px-2 py-1.5 text-left text-sm"
+        className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-1.5 text-left text-sm"
       >
         {icon ?? <span className="size-3.5 shrink-0" />}
         {s.intent_id && (
-          <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+          <span className="shrink-0 rounded border border-border/80 bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-foreground/85 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-cyan-300">
             #{s.intent_id}
           </span>
         )}
         {s.inherited && s.source_task_id && (
-          <Badge variant="outline" className="shrink-0">
-            {swt("interface.m0570")}{s.source_task_id}
+          <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
+            {swt("interface.m0570")}
+            {s.source_task_id}
           </Badge>
         )}
         <span
@@ -430,19 +520,21 @@ function SessionItem({
           {displayTitle}
         </span>
         {deleted && (
-          <Badge variant="outline" className="shrink-0 border-destructive/40 text-destructive">
-            {swt("interface.m0700")}</Badge>
+          <Badge variant="outline" className="shrink-0 border-destructive/40 font-mono text-[10px] text-destructive">
+            {swt("interface.m0700")}
+          </Badge>
         )}
         {hasPending && <ShieldAlertIcon className="size-3.5 shrink-0 text-amber-500" />}
         {!active && unread ? (
-          <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-blue-500/15 px-1 text-[10px] font-medium tabular-nums text-blue-600 dark:text-blue-400">
+          <span className="inline-flex min-w-4 items-center justify-center rounded-full border border-cyan-500/35 bg-cyan-500/15 px-1 font-mono text-[10px] font-medium tabular-nums text-cyan-800 dark:text-cyan-300">
             {unread > 99 ? "99+" : unread}
           </span>
         ) : null}
         {s.live && (
-          <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
-            <span className="size-1 animate-pulse rounded-full bg-blue-500" />
-            {swt("interface.m0068")}</span>
+          <span className="inline-flex items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-cyan-800 dark:text-cyan-300">
+            <span className="size-1 animate-pulse rounded-full bg-cyan-500" />
+            {swt("interface.m0068")}
+          </span>
         )}
       </button>
       {cancellable && (
@@ -487,7 +579,10 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
     <Tooltip>
       <TooltipTrigger asChild>
         <Badge variant="outline" className="max-w-60 shrink-0 font-normal" title={firstRawLabel}>
-          <span className="truncate">{swt("interface.m0702")}{firstLabel}</span>
+          <span className="truncate">
+            {swt("interface.m0702")}
+            {firstLabel}
+          </span>
           {displayAssets.length > 1 && <span className="shrink-0 tabular-nums">+{displayAssets.length - 1}</span>}
         </Badge>
       </TooltipTrigger>
@@ -536,7 +631,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       };
     }
     return undefined;
-  }, [swLocale, approvalFocus.state?.source]);
+  }, [approvalFocus.state?.source]);
   // Keep a located archived/older session selectable after leaving focus mode.
   const [locatedSession, setLocatedSession] = React.useState<{ taskId: string; session: Session }>();
   React.useEffect(() => {
@@ -575,14 +670,42 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [deleteMode, setDeleteMode] = React.useState<"soft" | "hard">("soft");
   const gap = fragmentGap(swLocale);
   const cancelWithdrawsOutput = withdrawsOutput(cancelIntent?.status);
-  const [workerMessage, setWorkerMessage] = React.useState("");
-  const [workerMessageRequestId, setWorkerMessageRequestId] = React.useState("");
-  const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
+  const activeTaskRef = React.useRef(taskId);
+  activeTaskRef.current = taskId;
+  const firstIntentsRef = React.useRef<TaskNode[]>([]);
+
+  const refreshIntentsNow = React.useCallback(async () => {
+    try {
+      const r = await api.intentsPage(taskId, 0, 300);
+      if (activeTaskRef.current !== taskId) return;
+      const freshIds = new Set(r.items.map((item) => item.id));
+      const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
+      const displaced = r.hasMore
+        ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
+        : [];
+      if (displaced.length > 0) {
+        setOlderIntents((previous) => {
+          const byId = new Map(previous.map((item) => [item.id, item]));
+          for (const item of displaced) byId.set(item.id, item);
+          return [...byId.values()];
+        });
+      }
+      firstIntentsRef.current = r.items;
+      setIntents(r.items);
+      setFirstIntentsHasMore(r.hasMore);
+    } catch {
+      // Polling and post-action refresh are best-effort; the next interval retries automatically.
+    }
+  }, [taskId]);
+  const refreshIntentsNowRef = React.useRef(refreshIntentsNow);
+  refreshIntentsNowRef.current = refreshIntentsNow;
   const attachmentState = useChatAttachments({ draftKey, ensureOwner: async () => ({ scope: "task", id: taskId }) });
   const attachments = attachmentState.uploaded;
   const uploading = attachmentState.uploading;
   const fileInputRef = React.useRef<HTMLInputElement>(null);
-  function pickFiles(files: FileList | null) { if (files) attachmentState.addFiles(Array.from(files)); }
+  function pickFiles(files: FileList | null) {
+    if (files) attachmentState.addFiles(Array.from(files));
+  }
 
   // Start a fresh main-agent session: only the segment counter advances — the task's
   // graph/assets/goal are untouched, so the agent continues over the same task with a
@@ -649,9 +772,28 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       } finally {
         setControllingIntent(null);
         setCancelIntent(null);
+        void refreshIntentsNow();
       }
     },
-    [swLocale, controllingIntent, patchIntentState, taskId],
+    [controllingIntent, patchIntentState, refreshIntentsNow, swt, taskId],
+  );
+
+  const rerunWorker = React.useCallback(
+    async (session: Session) => {
+      if (!session.intent_id || session.inherited || controllingIntent) return;
+      setControllingIntent(session.intent_id);
+      try {
+        await api.rerunIntent(taskId, session.intent_id);
+        patchIntentState(session.intent_id, "open");
+        toast.success(`Worker #${session.intent_id} queued for rerun`);
+      } catch (error) {
+        toast.error((error as Error).message || "Failed to rerun worker");
+      } finally {
+        setControllingIntent(null);
+        void refreshIntentsNow();
+      }
+    },
+    [controllingIntent, patchIntentState, refreshIntentsNow, taskId],
   );
 
   // SSE connection state — surfaced so a dropped realtime link is visible, never
@@ -675,7 +817,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const atBottomRef = React.useRef(true); // transcript pinned to bottom?
   const llmToastSeqRef = React.useRef<Set<number>>(new Set());
   const chatStatusRequestRef = React.useRef(0);
-  const firstIntentsRef = React.useRef<TaskNode[]>([]);
   // Per-key request token: a stale response for a key is ignored (guards fast
   // latest/older interleaving). Writes are ALWAYS keyed, so a late response can only
   // touch its own session cache — never the currently-viewed one (see §7.5).
@@ -693,7 +834,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // Load a session's LATEST page (before=0) on first open. Keyed + request-token
   // guarded so a switch away can't corrupt the view.
   const loadSession = React.useCallback(
-    (key: string,replace=false) => {
+    (key: string, replace = false) => {
       if (replace) loadingKeysRef.current.delete(key);
       if (MOCK) return; // MOCK preloads everything up front
       if (loadingKeysRef.current.has(key)) return; // already in flight (e.g. main on mount)
@@ -741,7 +882,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               error: (error as Error).message || swt("interface.m0713"),
             }));
           })
-          .finally(() => {if(reqTokenRef.current[key]===token)loadingKeysRef.current.delete(key)});
+          .finally(() => {
+            if (reqTokenRef.current[key] === token) loadingKeysRef.current.delete(key);
+          });
         return;
       }
 
@@ -751,7 +894,12 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           if (reqTokenRef.current[key] !== token) return; // superseded
           if (r.snapshotCursor > snapshotRef.current) snapshotRef.current = r.snapshotCursor;
           patchStore(key, (s) => {
-            const items = replace?mergeBySeq(r.items,s.items.filter(item=>item.seq>r.snapshotCursor)):mergeBySeq(r.items, s.items); // retain newer live frames
+            const items = replace
+              ? mergeBySeq(
+                  r.items,
+                  s.items.filter((item) => item.seq > r.snapshotCursor),
+                )
+              : mergeBySeq(r.items, s.items); // retain newer live frames
             return {
               ...s,
               items,
@@ -768,9 +916,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           if (reqTokenRef.current[key] !== token) return;
           patchStore(key, (s) => ({ ...s, loading: false, error: (e as Error).message || swt("interface.m0713") }));
         })
-        .finally(() => {if(reqTokenRef.current[key]===token)loadingKeysRef.current.delete(key)});
+        .finally(() => {
+          if (reqTokenRef.current[key] === token) loadingKeysRef.current.delete(key);
+        });
     },
-    [swLocale, taskId, patchStore],
+    [patchStore, swt, taskId],
   );
 
   // Load one older page (scroll-up) for a session, preserving scroll position.
@@ -944,6 +1094,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           const buckets: SessionStore = {};
           for (const a of r.items) {
             const k = sessionKeyOf(a);
+            if (a.intent_id && (a.kind === "result" || a.is_error)) {
+              void refreshIntentsNowRef.current();
+            }
             if (!buckets[k]) buckets[k] = emptyState();
             buckets[k].items.push(a);
           }
@@ -1042,6 +1195,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               });
           }
           const k = sessionKeyOf(a);
+          if (a.intent_id && (a.kind === "result" || a.is_error)) {
+            void refreshIntentsNowRef.current();
+          }
           setStore((prev) => {
             const cur = prev[k] ?? emptyState();
             const activeK = activeKeyRef.current;
@@ -1085,7 +1241,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, patchStore]);
+  }, [taskId, patchStore, swt]);
 
   // Reopen only the stream for language changes. Keep the selected session,
   // transcript, unread counters, and unsent drafts intact.
@@ -1093,12 +1249,14 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     const previous = esRef.current;
     if (MOCK || !previous) return;
     previous.close();
-    const stream = new EventSource(sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`));
+    const stream = new EventSource(
+      sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
+    );
     stream.onopen = previous.onopen;
     stream.onerror = previous.onerror;
     stream.onmessage = previous.onmessage;
     esRef.current = stream;
-  }, [swLocale, taskId]);
+  }, [taskId]);
 
   React.useEffect(() => {
     let active = true;
@@ -1121,43 +1279,19 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
   // ── worker (intent) session list — paged, poll first page lightly ───────────────
   React.useEffect(() => {
-    let active = true;
     firstIntentsRef.current = [];
     setIntents([]);
     setOlderIntents([]);
     setFirstIntentsHasMore(false);
     setOlderIntentsHasMore(false);
-    const load = () =>
-      api
-        .intentsPage(taskId, 0, 300)
-        .then((r) => {
-          if (!active) return;
-          const freshIds = new Set(r.items.map((item) => item.id));
-          const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
-          const displaced = r.hasMore
-            ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
-            : [];
-          if (displaced.length > 0) {
-            setOlderIntents((previous) => {
-              const byId = new Map(previous.map((item) => [item.id, item]));
-              for (const item of displaced) byId.set(item.id, item);
-              return [...byId.values()];
-            });
-          }
-          firstIntentsRef.current = r.items;
-          setIntents(r.items);
-          setFirstIntentsHasMore(r.hasMore);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
+    void refreshIntentsNow();
+    const t = setInterval(() => {
+      void refreshIntentsNow();
+    }, 5000);
     return () => {
-      active = false;
       clearInterval(t);
     };
-  }, [taskId]);
+  }, [refreshIntentsNow]);
 
   const loadOlderIntents = React.useCallback(() => {
     if (loadingOlderIntents) return;
@@ -1187,7 +1321,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     for (const n of olderIntents) byId.set(n.id, n);
     for (const n of intents) byId.set(n.id, n); // fresh poll wins over older snapshot
     return [...byId.values()].sort((a, b) => Number(b.id) - Number(a.id));
-  }, [swLocale, intents, olderIntents]);
+  }, [intents, olderIntents]);
   const intentAssetsByID = React.useMemo(() => {
     const grouped = new Map<string, IntentAsset[]>();
     for (const asset of intentAssets) {
@@ -1197,9 +1331,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       else grouped.set(key, [asset]);
     }
     return grouped;
-  }, [swLocale, intentAssets]);
+  }, [intentAssets]);
 
-  const workerSessions = React.useMemo(() => allIntents.map(intentToSession), [swLocale, allIntents]);
+  const workerSessions = React.useMemo(() => allIntents.map(intentToSession), [allIntents]);
   const intentsHasMore = hasLoadedOlderIntentsPage ? olderIntentsHasMore : firstIntentsHasMore;
 
   // For each worker session (intent), derive the display title from the intent
@@ -1225,7 +1359,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       map.set(node.id, { title, json, deleted, deleteReason });
     }
     return map;
-  }, [swLocale, allIntents]);
+  }, [allIntents]);
 
   // Returns true if any pending intercept belongs to this session.
   // Worker agent_name format: "work#N · #intentID". Main/planner match by role key.
@@ -1279,7 +1413,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     const last = items[items.length - 1];
     if (last && (last.kind === "result" || (last.kind === "text" && last.is_error))) return null;
     return seg;
-  }, [swLocale, sending, mainChatRunning, mainSegs, store, currentSeg]);
+  }, [sending, mainChatRunning, mainSegs, store, currentSeg]);
 
   // Every main-agent segment is an independent, interactive session (like the top-level
   // chat conversations) — you can talk in any of them, newest-first.
@@ -1294,7 +1428,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         last_activity: m.created_at,
         seg: m.seq,
       })),
-    [swLocale, mainSegs, liveMainSeg],
+    [mainSegs, liveMainSeg],
   );
 
   const sessions = React.useMemo(() => {
@@ -1302,7 +1436,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     const located = focusSession ?? retainedSession;
     if (located && !items.some((s) => s.id === located.id)) items.push(located);
     return items;
-  }, [swLocale, mainSessions, workerSessions, plannerLive, focusSession, retainedSession]);
+  }, [mainSessions, workerSessions, plannerLive, focusSession, retainedSession]);
 
   const grouped = {
     mainagent: sessions.filter((s) => s.role === "mainagent"),
@@ -1312,23 +1446,74 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   };
 
   const active = sessions.find((s) => s.id === activeId) ?? MAIN_SESSION;
-  const controls=useChatControls(active.role==="mainagent"&&!active.inherited?{conversation_id:"0",task_id:taskId,exploration_id:"0",main_seg:active.seg??0}:null);
-  const contextInspector=React.useRef<ChatContextHandle>(null);
- const queueMode=!!(mainChatRunning||controls.state?.active||controls.state?.context_changing||controls.state?.paused||controls.state?.inputs.some(a=>a.status==="queued"));
-  const knownHistory=React.useRef<Record<string,string>>({});
-  const knownTerminal=React.useRef<Record<string,string>>({});
-  React.useEffect(()=>{
-   const revision=controls.state?.history_revision;if(revision===undefined||active.role!=="mainagent")return;
-   const key=mainSessionKey(active.seg??0);const terminal=controls.state?.latest_run_id&&controls.state.latest_run_status!=="running"?`${controls.state.latest_run_id}:${controls.state.latest_run_status}`:"";
-   if(knownHistory.current[key]!==undefined&&knownHistory.current[key]!==revision||terminal&&terminal!==knownTerminal.current[key]){reqTokenRef.current[key]=(reqTokenRef.current[key]??0)+1;patchStore(key,()=>emptyState());loadSession(key,true)}
-   knownHistory.current[key]=revision;knownTerminal.current[key]=terminal;
-  },[controls.state?.history_revision,controls.state?.latest_run_id,controls.state?.latest_run_status,active.id]);
+  const workerDraftKey = `worker:${taskId}:${active.id}`;
+  const [workerMessage, setWorkerMessage] = useChatDraft(workerDraftKey);
+  const [workerRequestIds, setWorkerRequestIds] = React.useState<Record<string, string>>({});
+  const workerMessageRequestId = workerRequestIds[active.id] ?? "";
+  const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
+  const controls = useChatControls(
+    active.role === "mainagent" && !active.inherited
+      ? { conversation_id: "0", task_id: taskId, exploration_id: "0", main_seg: active.seg ?? 0 }
+      : null,
+  );
+  const contextInspector = React.useRef<ChatContextHandle>(null);
+  const queueMode = !!(
+    mainChatRunning ||
+    controls.state?.active ||
+    controls.state?.context_changing ||
+    controls.state?.paused ||
+    controls.state?.inputs.some((a) => a.status === "queued")
+  );
+  const knownHistory = React.useRef<Record<string, string>>({});
+  const knownTerminal = React.useRef<Record<string, string>>({});
+  React.useEffect(() => {
+    const revision = controls.state?.history_revision;
+    if (revision === undefined || active.role !== "mainagent") return;
+    const key = mainSessionKey(active.seg ?? 0);
+    const terminal =
+      controls.state?.latest_run_id && controls.state.latest_run_status !== "running"
+        ? `${controls.state.latest_run_id}:${controls.state.latest_run_status}`
+        : "";
+    if (
+      (knownHistory.current[key] !== undefined && knownHistory.current[key] !== revision) ||
+      (terminal && terminal !== knownTerminal.current[key])
+    ) {
+      reqTokenRef.current[key] = (reqTokenRef.current[key] ?? 0) + 1;
+      patchStore(key, () => emptyState());
+      loadSession(key, true);
+    }
+    knownHistory.current[key] = revision;
+    knownTerminal.current[key] = terminal;
+  }, [
+    controls.state?.history_revision,
+    controls.state?.latest_run_id,
+    controls.state?.latest_run_status,
+    active.role,
+    active.seg,
+    loadSession,
+    patchStore,
+  ]);
 
-  async function navigateHistory(ref:ChatSessionRef){if(ref.task_id!==taskId)return;const sessions=await api.mainSessions(taskId);setMainSegs(sessions.sessions);setCurrentSeg(sessions.current);setActiveId(mainSessionId(ref.main_seg));loadSession(mainSessionKey(ref.main_seg),true)}
-  async function historyChanged(result:ChatHistoryResult){const key=mainSessionKey(result.session.main_seg);reqTokenRef.current[key]=(reqTokenRef.current[key]??0)+1;patchStore(key,()=>emptyState());if(result.session.main_seg!==(active.seg??0))await navigateHistory(result.session);else loadSession(key,true);if(result.run_id)setMainChatRunning(true);void controls.reload()}
+  async function navigateHistory(ref: ChatSessionRef) {
+    if (ref.task_id !== taskId) return;
+    const sessions = await api.mainSessions(taskId);
+    setMainSegs(sessions.sessions);
+    setCurrentSeg(sessions.current);
+    setActiveId(mainSessionId(ref.main_seg));
+    loadSession(mainSessionKey(ref.main_seg), true);
+  }
+  async function historyChanged(result: ChatHistoryResult) {
+    const key = mainSessionKey(result.session.main_seg);
+    reqTokenRef.current[key] = (reqTokenRef.current[key] ?? 0) + 1;
+    patchStore(key, () => emptyState());
+    if (result.session.main_seg !== (active.seg ?? 0)) await navigateHistory(result.session);
+    else loadSession(key, true);
+    if (result.run_id) setMainChatRunning(true);
+    void controls.reload();
+  }
   const side = useSideQuestions(
     active.role === "mainagent"
-      ? `/api/tasks/${taskId}/chat?seg=${active.seg??0}`
+      ? `/api/tasks/${taskId}/chat?seg=${active.seg ?? 0}`
       : active.role === "worker" && !active.inherited && active.intent_id
         ? `/api/tasks/${taskId}/intents/${active.intent_id}`
         : null,
@@ -1346,13 +1531,14 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const activeLast = activeItems[activeItems.length - 1];
   const activeSettled =
     !!activeLast && (activeLast.kind === "result" || (activeLast.kind === "text" && activeLast.is_error));
-  const mainBusy = isMain && (!!controls.state?.active || sending || (!activeSettled && (mainChatRunning ?? recentLive(activeKey))));
+  const mainBusy =
+    isMain && (!!controls.state?.active || sending || (!activeSettled && (mainChatRunning ?? recentLive(activeKey))));
   // The collapsed mobile header shows the active session name and other sessions' unread total,
   // so users retain context and awareness of new messages elsewhere.
   const activeDisplayTitle = (active.role === "worker" ? sessionMeta.get(active.id)?.title : "") || active.title;
   const hiddenUnread = React.useMemo(
     () => Object.entries(store).reduce((sum, [key, s]) => (key === activeKey ? sum : sum + s.unread), 0),
-    [swLocale, store, activeKey],
+    [store, activeKey],
   );
 
   // Keep the SSE dispatcher's notion of the active session current, and lazily load
@@ -1418,7 +1604,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       inherited: active.inherited,
     };
     return [intentMsg, ...items];
-  }, [swLocale,
+  }, [
     isMain,
     isPlanner,
     isSystem,
@@ -1438,7 +1624,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       if (a.kind === "tool_use" && a.tool === "TodoWrite") return a.seq;
     }
     return null;
-  }, [swLocale, activity]);
+  }, [activity]);
 
   // Persisted result totals come from the backend's full activity history. Only
   // the latest unfinished usage frame is added client-side, so partial history
@@ -1495,7 +1681,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     if (!Number.isFinite(min) || max === 0) return null;
     const end = active.live ? Date.now() : max;
     return Math.max(0, end - min);
-  }, [swLocale, activity, active.live]);
+  }, [activity, active.live]);
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
@@ -1558,47 +1744,164 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     void api.stopChat(taskId).finally(() => setStopping(false));
   }
 
-  async function send(explicit?:"send"|"queue"|"steer"){
-    const original=input;let text=input.trim();const atts=attachments;
-    if(side.handleCommand(text,()=>setInput("")))return;
-    const command=parseChatCommand(text);
- if(command?.kind==="context"||command?.kind==="usage"){contextInspector.current?.open();setInput("");return}
- if(command?.kind==="compact"){if(await contextInspector.current?.compact(command.options))setInput("");return}
-    if(command?.kind==="invalid"){toast.error(swt("interface.chatCommandInvalid"));return}
-    let mode=explicit??(queueMode?"queue":"send");
-    if(command){if(command.kind==="queue"||command.kind==="steer"){mode=command.kind;text=command.text}else if(command.kind==="retry"){if(!controls.state?.capabilities.retry){toast.error(swt("interface.chatControlUnavailable"));return}try{const result=await controls.retry(newChatID());await historyChanged(result);setInput("")}catch(error){toast.error((error as Error).message)}return}else if(command.kind==="branch"){if(!controls.state?.capabilities.branch){toast.error(swt("interface.chatControlUnavailable"));return}try{const result=await controls.branch({kind:"branch",client_request_id:newChatID(),turn_id:controls.state.latest_turn_id,title:command.title,expected_revision:controls.state.revision});await historyChanged(result);setInput("")}catch(error){toast.error((error as Error).message)}return}else{toast.error(swt("interface.chatControlUnavailable"));return}}
-    if((!text&&!atts.length)||sending||!attachmentState.canSubmit)return;
-    if(mode==="steer"&&(!controls.state?.active||attachmentState.items.length)){toast.error(swt("interface.chatControlUnavailable"));return}
-    setSending(true);chatStatusRequestRef.current++;
-    try{await controls.submit(mode,{text,attachments:atts},mode==="steer"?controls.state?.active?.id:undefined);attachmentState.clear();setInput("");chatStatusRequestRef.current++;if(mode==="send")setMainChatRunning(true)}
-    catch(error){setInput(original);toast.error((error as Error).message)}finally{setSending(false)}
+  async function send(explicit?: "send" | "queue" | "steer") {
+    const original = input;
+    let text = input.trim();
+    const atts = attachments;
+    if (side.handleCommand(text, () => setInput(""))) return;
+    const command = parseChatCommand(text);
+    if (command?.kind === "context" || command?.kind === "usage") {
+      contextInspector.current?.open();
+      setInput("");
+      return;
+    }
+    if (command?.kind === "compact") {
+      if (await contextInspector.current?.compact(command.options)) setInput("");
+      return;
+    }
+    if (command?.kind === "invalid") {
+      toast.error(swt("interface.chatCommandInvalid"));
+      return;
+    }
+    let mode = explicit ?? (queueMode ? "queue" : "send");
+    if (command) {
+      if (command.kind === "queue" || command.kind === "steer") {
+        mode = command.kind;
+        text = command.text;
+      } else if (command.kind === "retry") {
+        if (!controls.state?.capabilities.retry) {
+          toast.error(swt("interface.chatControlUnavailable"));
+          return;
+        }
+        try {
+          const result = await controls.retry(newChatID());
+          await historyChanged(result);
+          setInput("");
+        } catch (error) {
+          toast.error((error as Error).message);
+        }
+        return;
+      } else if (command.kind === "branch") {
+        if (!controls.state?.capabilities.branch) {
+          toast.error(swt("interface.chatControlUnavailable"));
+          return;
+        }
+        try {
+          const result = await controls.branch({
+            kind: "branch",
+            client_request_id: newChatID(),
+            turn_id: controls.state.latest_turn_id,
+            title: command.title,
+            expected_revision: controls.state.revision,
+          });
+          await historyChanged(result);
+          setInput("");
+        } catch (error) {
+          toast.error((error as Error).message);
+        }
+        return;
+      } else {
+        toast.error(swt("interface.chatControlUnavailable"));
+        return;
+      }
+    }
+    if ((!text && !atts.length) || sending || !attachmentState.canSubmit) return;
+    if (mode === "steer" && attachmentState.items.length) {
+      toast.error("Steering supports text only; remove attachments or Queue instead");
+      return;
+    }
+    if (mode === "steer" && !controls.state?.active) {
+      void controls.reload();
+      toast.error("Active run finished before steer was delivered — click Send or Queue to deliver your message.");
+      return;
+    }
+    setSending(true);
+    chatStatusRequestRef.current++;
+    try {
+      await controls.submit(
+        mode,
+        { text, attachments: atts },
+        mode === "steer" ? controls.state?.active?.id : undefined,
+      );
+      attachmentState.clear();
+      setInput("");
+      chatStatusRequestRef.current++;
+      if (mode === "send") setMainChatRunning(true);
+    } catch (error) {
+      setInput(original);
+      if (mode === "steer" && error instanceof HTTPError && error.status === 409) {
+        toast.error(
+          `Active run finished before steer was delivered — click Send or Queue to deliver your message. (${error.message})`,
+        );
+      } else {
+        toast.error((error as Error).message);
+      }
+    } finally {
+      setSending(false);
+    }
   }
 
   function sendWorkerChat() {
     const intentId = active.intent_id;
     const message = workerMessage.trim();
     if (side.handleCommand(message, () => setWorkerMessage(""))) return;
-    if (!intentId || active.inherited || active.status !== "paused" || workerMessageSending || !message) return;
+    if (
+      !intentId ||
+      active.inherited ||
+      (active.status !== "running" && active.status !== "paused") ||
+      workerMessageSending ||
+      !message
+    )
+      return;
     if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
       toast.error(swt("interface.m0716", { p0: MAX_WORKER_MESSAGE_CHARS }));
       return;
     }
     const requestId = workerMessageRequestId || newWorkerMessageRequestID();
-    if (!workerMessageRequestId) setWorkerMessageRequestId(requestId);
+    if (!workerMessageRequestId) {
+      setWorkerRequestIds((prev) => ({ ...prev, [active.id]: requestId }));
+    }
     setWorkerMessageSending(true);
+    const clearDraftAndRequest = () => {
+      setWorkerMessage("");
+      setWorkerRequestIds((prev) => {
+        if (!(active.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[active.id];
+        return next;
+      });
+    };
+    const handleWorkerError = (error: unknown) => {
+      if (error instanceof HTTPError && error.status === 409) {
+        void refreshIntentsNow();
+        toast.error(error.message);
+      } else {
+        toast.error(swt("interface.m0714", { p0: (error as Error).message || swt("interface.m0715") }));
+      }
+    };
+    if (active.status === "running") {
+      api
+        .steerWorker(taskId, intentId, message, requestId)
+        .then(() => {
+          clearDraftAndRequest();
+          toast.success(`Steering sent to Worker #${intentId}`);
+          void refreshIntentsNow();
+        })
+        .catch(handleWorkerError)
+        .finally(() => setWorkerMessageSending(false));
+      return;
+    }
     api
       .sendWorkerMessage(taskId, intentId, message, requestId)
       .then((result) => {
         // The server records the user turn and streams the run over SSE, so there is
         // no optimistic insert: the message and the continuation arrive live.
         patchIntentState(intentId, result.state);
-        setWorkerMessage("");
-        setWorkerMessageRequestId("");
+        clearDraftAndRequest();
         toast.success(swt("interface.m0717", { p0: intentId }));
+        void refreshIntentsNow();
       })
-      .catch((error) => {
-        toast.error(swt("interface.m0714", { p0: (error as Error).message || swt("interface.m0715") }));
-      })
+      .catch(handleWorkerError)
       .finally(() => setWorkerMessageSending(false));
   }
 
@@ -1628,15 +1931,15 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         )}
       >
         {/* Left: session list */}
-        <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border bg-card">
-          <div className="border-b px-3 py-2">
+        <div className="terminal-panel flex min-h-0 flex-col overflow-hidden rounded-lg">
+          <div className="border-b border-border/80 bg-muted/25 px-3 py-2.5 dark:bg-slate-950/40">
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => setListOpen((open) => !open)}
                 aria-expanded={listOpen}
                 aria-controls="session-list-panel"
-                className="flex min-w-0 flex-1 items-center gap-1 text-left text-xs font-medium text-muted-foreground lg:pointer-events-none"
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-mono text-[11px] font-semibold uppercase tracking-wider text-muted-foreground lg:pointer-events-none"
               >
                 <ChevronDownIcon
                   className={cn("size-3.5 shrink-0 transition-transform lg:hidden", !listOpen && "-rotate-90")}
@@ -1644,11 +1947,14 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 <span className="shrink-0">{swt("interface.m0718")}</span>
                 {!listOpen && (
                   <>
-                    <span className="min-w-0 truncate text-foreground lg:hidden" title={activeDisplayTitle}>
+                    <span
+                      className="min-w-0 truncate font-sans font-medium normal-case tracking-normal text-foreground lg:hidden"
+                      title={activeDisplayTitle}
+                    >
                       · {activeDisplayTitle}
                     </span>
                     {hiddenUnread > 0 && (
-                      <span className="inline-flex min-w-4 shrink-0 items-center justify-center rounded-full bg-blue-500/15 px-1 text-[10px] font-medium tabular-nums text-blue-600 lg:hidden dark:text-blue-400">
+                      <span className="inline-flex min-w-4 shrink-0 items-center justify-center rounded-full border border-cyan-500/35 bg-cyan-500/15 px-1 font-mono text-[10px] font-medium tabular-nums text-cyan-800 lg:hidden dark:text-cyan-300">
                         {hiddenUnread > 99 ? "99+" : hiddenUnread}
                       </span>
                     )}
@@ -1658,19 +1964,23 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               {!MOCK && (sseLive || sseOfflineVisible) && (
                 <span
                   className={cn(
-                    "inline-flex items-center gap-1 text-[10px]",
-                    sseLive ? "text-emerald-500" : "text-amber-500",
+                    "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide",
+                    sseLive
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                      : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400",
                   )}
                   title={sseLive ? swt("interface.m0719") : swt("interface.m0720")}
                 >
                   {sseLive ? (
                     <>
-                      <span className="size-1 animate-pulse rounded-full bg-emerald-500" />
-                      {swt("interface.m0068")}</>
+                      <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
+                      {swt("interface.m0068")}
+                    </>
                   ) : (
                     <>
                       <WifiOffIcon className="size-3" />
-                      {swt("interface.m0721")}</>
+                      {swt("interface.m0721")}
+                    </>
                   )}
                 </span>
               )}
@@ -1678,7 +1988,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             {taskTokens && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted-foreground">
+                  <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1 font-mono text-[11px] text-muted-foreground">
                     <span>{swt("interface.m0722")}</span>
                     <span>·</span>
                     <TokenMetrics
@@ -1689,8 +1999,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   </div>
                 </TooltipTrigger>
                 <TooltipContent>
-                  {swt("interface.m0135")}{" "}{taskTokens.input_tokens.toLocaleString(getIntlLocale())} {swt("interface.m0723")}{" "}{taskTokens.output_tokens.toLocaleString(getIntlLocale())} {swt("interface.m0724")}{" "}{taskTokens.cache_read_tokens.toLocaleString(getIntlLocale())} {swt("interface.m0725")}{" "}
-                  {taskTokens.cache_write_tokens.toLocaleString(getIntlLocale())}
+                  {swt("interface.m0135")} {taskTokens.input_tokens.toLocaleString(getIntlLocale())}{" "}
+                  {swt("interface.m0723")} {taskTokens.output_tokens.toLocaleString(getIntlLocale())}{" "}
+                  {swt("interface.m0724")} {taskTokens.cache_read_tokens.toLocaleString(getIntlLocale())}{" "}
+                  {swt("interface.m0725")} {taskTokens.cache_write_tokens.toLocaleString(getIntlLocale())}
                 </TooltipContent>
               </Tooltip>
             )}
@@ -1710,8 +2022,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 const Meta = roleMeta[role];
                 return (
                   <div key={role} className="flex flex-col gap-0.5">
-                    <div className="flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-muted-foreground">
-                      <Meta.icon className="size-3.5" />
+                    <div className="flex items-center gap-1.5 px-2 py-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      <Meta.icon className="size-3.5 text-cyan-600 dark:text-cyan-400" />
                       {Meta.label}
                       {role === "mainagent" && (
                         <button
@@ -1720,14 +2032,15 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                           disabled={creatingMain}
                           title={swt("interface.m0726")}
                           aria-label={swt("interface.m0727")}
-                          className="ml-auto flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-50"
+                          className="ml-auto flex items-center gap-1 rounded border border-transparent px-1.5 py-0.5 font-sans text-[11px] font-medium normal-case tracking-normal text-muted-foreground transition-colors hover:border-cyan-500/35 hover:bg-cyan-500/10 hover:text-foreground disabled:opacity-50"
                         >
                           {creatingMain ? (
                             <Loader2Icon className="size-3.5 animate-spin" />
                           ) : (
                             <PlusIcon className="size-3.5" />
                           )}
-                          {swt("interface.m0728")}</button>
+                          {swt("interface.m0728")}
+                        </button>
                       )}
                     </div>
                     {items.map((s) => {
@@ -1744,8 +2057,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                             approvalFocus.close();
                             setActiveId(s.id);
                             setListOpen(false); // Collapse after mobile selection to restore transcript height.
-                            setWorkerMessage("");
-                            setWorkerMessageRequestId("");
                           }}
                           controlling={controllingIntent === s.intent_id}
                           deleted={meta?.deleted}
@@ -1767,7 +2078,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                         ) : (
                           <RotateCwIcon className="size-3.5" />
                         )}
-                        {swt("interface.m0729")}</button>
+                        {swt("interface.m0729")}
+                      </button>
                     )}
                   </div>
                 );
@@ -1784,35 +2096,54 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           side={side}
           label={active.role === "worker" ? `Worker #${active.intent_id} · ${activeDisplayTitle}` : activeDisplayTitle}
         >
-          <div className="flex min-h-0 flex-1 min-w-0 flex-col overflow-hidden rounded-lg border bg-card">
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-2 sm:px-4 sm:py-2.5">
+          <div
+            className={cn(
+              "terminal-panel flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg transition-shadow",
+              (active.live || mainBusy) && "chat-streaming-ring",
+            )}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-border/80 bg-muted/25 px-3 py-2 sm:px-4 sm:py-2.5 dark:bg-slate-950/40">
               {(() => {
                 const isWorker = active.role === "worker";
                 const meta = isWorker ? sessionMeta.get(active.id) : undefined;
                 // Worker: the intent moved into the transcript as a message, so the
                 // header shows a stable generic label (intent JSON stays on hover).
                 const title = isWorker ? swt("interface.m0731") : active.title;
-                const titleEl = <span className="min-w-0 truncate text-sm font-medium">{title}</span>;
+                const titleEl = (
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-sm font-semibold">
+                    {isWorker && active.intent_id && (
+                      <span className="shrink-0 rounded border border-border/80 bg-muted/80 px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-foreground/85 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-cyan-300">
+                        #{active.intent_id}
+                      </span>
+                    )}
+                    <span className="truncate">{title}</span>
+                  </span>
+                );
                 return meta?.json ? (
                   <Tooltip>
                     <TooltipTrigger asChild>{titleEl}</TooltipTrigger>
                     <TooltipContent side="bottom" align="start" className="max-h-80 max-w-sm overflow-auto p-0">
-                      <pre className="p-2 text-[10px] leading-relaxed">{JSON.stringify(meta.json, null, 2)}</pre>
+                      <pre className="p-2 font-mono text-[10px] leading-relaxed">
+                        {JSON.stringify(meta.json, null, 2)}
+                      </pre>
                     </TooltipContent>
                   </Tooltip>
                 ) : (
                   titleEl
                 );
               })()}
+              {active.role === "worker" && <WorkerStatusPill status={active.status} />}
               <SideQuestionButton side={side} />
               {activeResolution && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Badge
                       variant="outline"
-                      className="max-w-28 shrink-0 font-normal"
+                      className="max-w-32 shrink-0 border-border/80 font-mono text-[10px] font-normal"
                       aria-label={
-                        activeResolution.available ? swt("interface.m0732", { p0: resolutionLabel(activeResolution) }) : swt("interface.m0733")
+                        activeResolution.available
+                          ? swt("interface.m0732", { p0: resolutionLabel(activeResolution) })
+                          : swt("interface.m0733")
                       }
                     >
                       <span className="truncate">
@@ -1829,18 +2160,23 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               )}
               {activeAssets && activeAssets.length > 0 && <WorkerAssetBadge assets={activeAssets} />}
               {active.inherited && active.source_task_id && (
-                <Badge variant="outline">{swt("interface.m0356")}{active.source_task_id} {swt("interface.m0735")}</Badge>
+                <Badge variant="outline" className="font-mono text-[10px]">
+                  {swt("interface.m0356")}
+                  {active.source_task_id} {swt("interface.m0735")}
+                </Badge>
               )}
-              {active.live && (
-                <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
-                  <span className="size-1 animate-pulse rounded-full bg-blue-500" />
-                  {swt("interface.m0068")}</span>
+              {active.live && active.role !== "worker" && (
+                <span className="inline-flex items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-cyan-800 dark:text-cyan-300">
+                  <span className="size-1 animate-pulse rounded-full bg-cyan-500" />
+                  {swt("interface.m0068")}
+                </span>
               )}
               {activeState?.hasMore && (
-                <span className="text-[10px] text-muted-foreground" title={swt("interface.m0736")}>
-                  {swt("interface.m0737")}</span>
+                <span className="font-mono text-[10px] text-muted-foreground" title={swt("interface.m0736")}>
+                  {swt("interface.m0737")}
+                </span>
               )}
-              <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs text-muted-foreground max-sm:w-full max-sm:flex-wrap">
+              <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 font-mono text-[11px] text-muted-foreground max-sm:w-full max-sm:flex-wrap">
                 {tokenTotal.any && (
                   <Tooltip>
                     {/* Compact mobile input/cache/output labels prevent wrapping that would reduce transcript space. */}
@@ -1863,16 +2199,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       </span>
                     </TooltipTrigger>
                     <TooltipContent>
-                      {swt("interface.m0135")}{" "}{activeTokens.input_tokens.toLocaleString(getIntlLocale())} {swt("interface.m0723")}{" "}
-                      {activeTokens.output_tokens.toLocaleString(getIntlLocale())} {swt("interface.m0724")}{" "}
-                      {activeTokens.cache_read_tokens.toLocaleString(getIntlLocale())} {swt("interface.m0725")}{" "}
-                      {activeTokens.cache_write_tokens.toLocaleString(getIntlLocale())}
+                      {swt("interface.m0135")} {activeTokens.input_tokens.toLocaleString(getIntlLocale())}{" "}
+                      {swt("interface.m0723")} {activeTokens.output_tokens.toLocaleString(getIntlLocale())}{" "}
+                      {swt("interface.m0724")} {activeTokens.cache_read_tokens.toLocaleString(getIntlLocale())}{" "}
+                      {swt("interface.m0725")} {activeTokens.cache_write_tokens.toLocaleString(getIntlLocale())}
                     </TooltipContent>
                   </Tooltip>
                 )}
                 {runDuration != null && (
-                  <span className="inline-flex items-center gap-1" title={swt("interface.m0738")}>
-                    <ClockIcon className="size-3" />
+                  <span className="inline-flex items-center gap-1 tabular-nums" title={swt("interface.m0738")}>
+                    <ClockIcon className="size-3 text-cyan-600 dark:text-cyan-400" />
                     {fmtDuration(runDuration)}
                   </span>
                 )}
@@ -1887,8 +2223,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   <Trash2Icon className="mt-0.5 size-3.5 shrink-0 text-destructive" />
                   <div className="min-w-0">
                     <span className="font-medium text-destructive">{swt("interface.m0740")}</span>
-                    <span className="text-muted-foreground">
-                      {swt("interface.m0741")}</span>
+                    <span className="text-muted-foreground">{swt("interface.m0741")}</span>
                     {dm.deleteReason && (
                       <p className="mt-1 break-words text-foreground">
                         <span className="text-muted-foreground">{swt("interface.m0742")}</span>
@@ -1913,33 +2248,43 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             to block so wide/unbreakable steps (long commands, code, URLs) can't blow
             out the width and defeat the truncation below — the transcript wraps to
             the panel instead of overflowing horizontally. */}
-            {isMain&&<ChatParentLink controls={controls} onNavigate={navigateHistory}/>}
+            {isMain && <ChatParentLink controls={controls} onNavigate={navigateHistory} />}
             <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
               <div className="min-w-0 max-w-full p-4" ref={contentRef}>
                 {activeState?.loadingMore && (
                   <div className="flex items-center justify-center gap-2 pb-2 text-xs text-muted-foreground">
                     <Loader2Icon className="size-3.5 animate-spin" />
-                    {swt("interface.m0743")}</div>
+                    {swt("interface.m0743")}
+                  </div>
                 )}
                 {showLoader ? (
                   <div className="flex items-center gap-2 pl-9 text-xs text-muted-foreground">
                     <Loader2Icon className="size-3.5 animate-spin" />
-                    {swt("interface.m0744")}</div>
+                    {swt("interface.m0744")}
+                  </div>
                 ) : activeState?.error ? (
                   <div className="flex items-center gap-2 pl-9 text-xs text-red-500">
                     <CircleXIcon className="size-3.5" />
-                    {swt("interface.m0745")}{activeState.error}
+                    {swt("interface.m0745")}
+                    {activeState.error}
                     <Button
                       size="sm"
                       variant="ghost"
                       className="h-6 px-2 text-xs"
                       onClick={() => loadSession(activeKey)}
                     >
-                      {swt("interface.m0682")}</Button>
+                      {swt("interface.m0682")}
+                    </Button>
                   </div>
                 ) : activity.length ? (
                   <Transcript
-                    renderActions={isMain?activity=><ChatMessageActions activity={activity} controls={controls} onChanged={historyChanged}/>:undefined}
+                    renderActions={
+                      isMain
+                        ? (activity) => (
+                            <ChatMessageActions activity={activity} controls={controls} onChanged={historyChanged} />
+                          )
+                        : undefined
+                    }
                     activity={activity}
                     live={active.live}
                     taskId={taskId}
@@ -1954,34 +2299,39 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               </div>
             </ScrollArea>
             {isMain ? (
-              <div className="border-t p-3">
-                <ChatContextInspector key={active.id} ref={contextInspector} controls={controls}/>
- <ChatQueue controls={controls}/>
+              <div className="border-t border-border/80 bg-muted/20 p-3 dark:bg-slate-950/40">
+                <ChatContextInspector key={active.id} ref={contextInspector} controls={controls} />
+                <ChatQueue controls={controls} />
                 <ChatAttachmentChips attachments={attachmentState} />
                 <input
                   ref={fileInputRef}
                   type="file"
                   multiple
                   className="hidden"
-                  onChange={(e) => { pickFiles(e.target.files); e.target.value = ""; }}
+                  onChange={(e) => {
+                    pickFiles(e.target.files);
+                    e.target.value = "";
+                  }}
                 />
-                <InputGroup className="min-h-9 has-disabled:opacity-100">
+                <InputGroup className="chat-composer-glow min-h-9 border-border/90 bg-background/90 focus-within:border-cyan-500/70 has-disabled:opacity-100">
                   <MentionTextarea
                     inputGroup
                     rows={1}
                     aria-label={swt("interface.m0748")}
                     data-chat-draft={draftKey}
                     onPaste={attachmentState.onPaste}
-                    placeholder={
-                      mainBusy ? swt("interface.m0749") : swt("interface.m0750")
-                    }
+                    placeholder={mainBusy ? swt("interface.m0749") : swt("interface.m0750")}
                     value={input}
                     disabled={sending}
                     onValueChange={setInput}
                     onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.currentTarget.blur();
+                        return;
+                      }
                       if (!shouldSubmitOnKey(e, sendMode)) return;
                       e.preventDefault();
-                      send();
+                      void send();
                     }}
                     className="max-h-36 min-h-9 overflow-y-auto"
                   />
@@ -1989,6 +2339,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     <InputGroupButton
                       size="icon-xs"
                       variant="ghost"
+                      className="hover:bg-cyan-500/10 hover:text-cyan-600 dark:hover:text-cyan-400"
                       onClick={() => fileInputRef.current?.click()}
                       disabled={uploading || sending}
                       title={swt("interface.m0070")}
@@ -1997,35 +2348,114 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
                     </InputGroupButton>
                     {mainBusy && isBtwCommand(input) && !controls.state?.capabilities.queue && (
-                      <InputGroupButton size="icon-xs" onClick={()=>void send()} aria-label={swt("interface.m0071")}>
+                      <InputGroupButton size="icon-xs" onClick={() => void send()} aria-label={swt("interface.m0071")}>
                         <ArrowUpIcon />
                       </InputGroupButton>
                     )}
-                    {mainBusy&&controls.state?.capabilities.steer&&<InputGroupButton size="xs" variant="outline" onClick={()=>void send("steer")} disabled={sending||attachmentState.items.length>0||!input.trim()} title={swt("interface.chatSteerHint")}>{swt("interface.chatSteer")}</InputGroupButton>}
-                    <InputGroupButton className="ml-auto" size="xs" variant="default" onClick={()=>void send()} disabled={(!input.trim()&&!attachments.length)||sending||!attachmentState.canSubmit} aria-label={swt(queueMode?"interface.chatQueue":"interface.m0073")}>
-                      {queueMode?swt("interface.chatQueue"):<ArrowUpIcon/>}
+                    {mainBusy && controls.state?.capabilities.steer && (
+                      <span
+                        title={
+                          attachmentState.items.length > 0
+                            ? "Steering supports text only; remove attachments or Queue instead"
+                            : swt("interface.chatSteerHint")
+                        }
+                        className="inline-flex"
+                      >
+                        <InputGroupButton
+                          size="xs"
+                          variant="outline"
+                          className="border-cyan-500/45 bg-cyan-500/10 font-medium text-cyan-800 hover:bg-cyan-500/20 dark:border-cyan-400/40 dark:bg-cyan-500/15 dark:text-cyan-300 dark:hover:bg-cyan-500/25"
+                          onClick={() => void send("steer")}
+                          disabled={sending || attachmentState.items.length > 0 || !input.trim()}
+                          title={
+                            attachmentState.items.length > 0
+                              ? "Steering supports text only; remove attachments or Queue instead"
+                              : swt("interface.chatSteerHint")
+                          }
+                        >
+                          {swt("interface.chatSteer")}
+                        </InputGroupButton>
+                      </span>
+                    )}
+                    <InputGroupButton
+                      className="ml-auto"
+                      size="xs"
+                      variant="default"
+                      onClick={() => void send()}
+                      disabled={(!input.trim() && !attachments.length) || sending || !attachmentState.canSubmit}
+                      aria-label={swt(queueMode ? "interface.chatQueue" : "interface.m0073")}
+                    >
+                      {queueMode ? swt("interface.chatQueue") : <ArrowUpIcon />}
                     </InputGroupButton>
-                    {mainBusy&&<InputGroupButton size="icon-xs" variant="destructive" onClick={stop} disabled={stopping} aria-label={swt("interface.chatStop")}><SquareIcon/></InputGroupButton>}
-
+                    {mainBusy && (
+                      <InputGroupButton
+                        size="icon-xs"
+                        variant="destructive"
+                        onClick={stop}
+                        disabled={stopping}
+                        aria-label={swt("interface.chatStop")}
+                      >
+                        <SquareIcon />
+                      </InputGroupButton>
+                    )}
                   </InputGroupAddon>
                 </InputGroup>
+                {mainBusy && controls.state?.capabilities.steer && attachmentState.items.length > 0 && (
+                  <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-400">
+                    Steering supports text only; remove attachments or Queue instead
+                  </p>
+                )}
               </div>
             ) : active.role === "worker" &&
               !active.inherited &&
               (active.status === "running" || active.status === "paused") ? (
-              <div className="border-t p-3">
-                <InputGroup className="min-h-9 has-disabled:opacity-100">
+              <div className="border-t border-border/80 bg-muted/20 p-3 dark:bg-slate-950/40">
+                <div
+                  className={cn(
+                    "mb-2 flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs",
+                    active.status === "running"
+                      ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-900 dark:text-cyan-200"
+                      : "border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      active.status === "running" ? "animate-pulse bg-cyan-500" : "bg-amber-500",
+                    )}
+                  />
+                  <span>
+                    {active.status === "running"
+                      ? "Worker running — send steers before its next tool call, or pause to redirect"
+                      : "Worker paused — send a message to continue with guidance, or click Resume"}
+                  </span>
+                </div>
+                <InputGroup className="chat-composer-glow min-h-9 border-border/90 bg-background/90 focus-within:border-cyan-500/70 has-disabled:opacity-100">
                   <MentionTextarea
                     inputGroup
                     rows={1}
+                    data-chat-draft={workerDraftKey}
                     aria-label={swt("interface.m0752", { p0: active.intent_id })}
-                    placeholder={swt("interface.m0753", { p0: active.intent_id })}
+                    placeholder={
+                      active.status === "running"
+                        ? `Steer Worker #${active.intent_id} before its next tool call; use @ to reference records…`
+                        : swt("interface.m0753", { p0: active.intent_id })
+                    }
                     value={workerMessage}
                     onValueChange={(value) => {
                       setWorkerMessage(value);
-                      setWorkerMessageRequestId("");
+                      setWorkerRequestIds((prev) => {
+                        if (!(active.id in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[active.id];
+                        return next;
+                      });
                     }}
                     onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        event.currentTarget.blur();
+                        return;
+                      }
                       if (!shouldSubmitOnKey(event, sendMode)) return;
                       event.preventDefault();
                       sendWorkerChat();
@@ -2037,7 +2467,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   <InputGroupAddon align="block-end">
                     <span
                       className={cn(
-                        "px-1 text-[10px] tabular-nums text-muted-foreground",
+                        "px-1 font-mono text-[10px] tabular-nums text-muted-foreground",
                         workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS && "text-destructive",
                       )}
                     >
@@ -2049,40 +2479,53 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       </InputGroupButton>
                     )}
                     {active.status === "running" ? (
-                      <InputGroupButton
-                        className="ml-auto"
-                        size="icon-xs"
-                        variant="destructive"
-                        onClick={() => void controlWorker(active, "pause")}
-                        disabled={controllingIntent === active.intent_id}
-                        title={swt("interface.m0754")}
-                        aria-label={swt("interface.m0754")}
-                      >
-                        {controllingIntent === active.intent_id ? (
-                          <Loader2Icon className="animate-spin" />
-                        ) : (
-                          <SquareIcon />
-                        )}
-                      </InputGroupButton>
+                      <>
+                        <InputGroupButton
+                          className="ml-auto border-cyan-500/45 bg-cyan-500/10 font-medium text-cyan-800 hover:bg-cyan-500/20 dark:border-cyan-400/40 dark:bg-cyan-500/15 dark:text-cyan-300 dark:hover:bg-cyan-500/25"
+                          size="xs"
+                          variant="outline"
+                          onClick={sendWorkerChat}
+                          disabled={
+                            workerMessageSending ||
+                            !workerMessage.trim() ||
+                            workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
+                          }
+                          title="Send steering instruction before next tool call"
+                          aria-label="Steer"
+                        >
+                          {workerMessageSending ? <Spinner /> : null}
+                          {swt("interface.chatSteer")}
+                        </InputGroupButton>
+                        <InputGroupButton
+                          size="icon-xs"
+                          variant="destructive"
+                          onClick={() => void controlWorker(active, "pause")}
+                          disabled={controllingIntent === active.intent_id}
+                          title={swt("interface.m0754")}
+                          aria-label={swt("interface.m0754")}
+                        >
+                          {controllingIntent === active.intent_id ? (
+                            <Loader2Icon className="animate-spin" />
+                          ) : (
+                            <SquareIcon />
+                          )}
+                        </InputGroupButton>
+                      </>
                     ) : (
                       <>
                         <InputGroupButton
-                          className="ml-auto"
+                          className="ml-auto border-amber-500/40 bg-amber-500/10 font-medium text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
                           size="xs"
-                          variant="ghost"
+                          variant="outline"
                           onClick={() => void controlWorker(active, "resume")}
                           disabled={controllingIntent === active.intent_id || workerMessageSending}
                           title={swt("interface.m0755")}
                           aria-label={swt("interface.m0756")}
                         >
-                          {controllingIntent === active.intent_id ? (
-                            <Loader2Icon className="animate-spin" />
-                          ) : (
-                            swt("interface.m0757")
-                          )}
+                          {controllingIntent === active.intent_id ? <Loader2Icon className="animate-spin" /> : "Resume"}
                         </InputGroupButton>
                         <InputGroupButton
-                          size="icon-xs"
+                          size="xs"
                           variant="default"
                           onClick={sendWorkerChat}
                           disabled={
@@ -2090,18 +2533,48 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                             !workerMessage.trim() ||
                             workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
                           }
-                          title={swt("interface.m0073")}
-                          aria-label={swt("interface.m0073")}
+                          title="Send guidance and continue worker"
+                          aria-label="Send & Continue"
                         >
                           {workerMessageSending ? <Spinner /> : <ArrowUpIcon />}
+                          Send &amp; Continue
                         </InputGroupButton>
                       </>
                     )}
                   </InputGroupAddon>
                 </InputGroup>
               </div>
+            ) : active.role === "worker" &&
+              !active.inherited &&
+              (active.status === "blocked" || active.status === "exhausted" || active.status === "stopped") ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-muted/25 px-4 py-2.5 text-xs dark:bg-slate-950/40">
+                <div className="flex items-center gap-2 text-muted-foreground">
+                  {statusIcon(active.status)}
+                  <span>Worker {active.status} — click Rerun Worker to reopen and retry this intent</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <TodoPopover
+                    seq={latestTodoSeq}
+                    fetchDetail={(seq) => api.activityDetail(seq, taskId).then((r) => r.detail ?? "")}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="border-cyan-500/45 bg-cyan-500/10 font-medium text-cyan-800 hover:bg-cyan-500/20 dark:border-cyan-400/40 dark:bg-cyan-500/15 dark:text-cyan-300 dark:hover:bg-cyan-500/25"
+                    onClick={() => void rerunWorker(active)}
+                    disabled={controllingIntent === active.intent_id}
+                  >
+                    {controllingIntent === active.intent_id ? (
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                    ) : (
+                      <RotateCwIcon className="size-3.5" />
+                    )}
+                    Rerun Worker
+                  </Button>
+                </div>
+              </div>
             ) : (
-              <div className="flex items-center border-t px-4 py-2">
+              <div className="flex items-center border-t border-border/80 bg-muted/15 px-4 py-2 dark:bg-slate-950/30">
                 <TodoPopover
                   seq={latestTodoSeq}
                   fetchDetail={(seq) => api.activityDetail(seq, taskId).then((r) => r.detail ?? "")}
@@ -2122,18 +2595,34 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         >
           <AlertDialogContent className="max-w-[min(32rem,calc(100vw-2rem))]">
             <AlertDialogHeader>
-              <AlertDialogTitle>{swt("interface.m0758")}{cancelIntent?.intent_id}？</AlertDialogTitle>
+              <AlertDialogTitle>
+                {swt("interface.m0758")}
+                {cancelIntent?.intent_id}?
+              </AlertDialogTitle>
               <AlertDialogDescription className="break-words whitespace-normal">
                 {deleteMode === "hard" ? (
                   <>
-                    <strong>{swt("interface.m0759")}</strong>{gap}{swt("interface.m0760")}{gap}<strong>{swt("interface.m0761")}</strong>{gap}
-                    {swt("interface.m0762")}{gap}<strong>{swt("interface.m0763")}</strong>{gap}{swt("interface.m0764")}</>
+                    <strong>{swt("interface.m0759")}</strong>
+                    {gap}
+                    {swt("interface.m0760")}
+                    {gap}
+                    <strong>{swt("interface.m0761")}</strong>
+                    {gap}
+                    {swt("interface.m0762")}
+                    {gap}
+                    <strong>{swt("interface.m0763")}</strong>
+                    {gap}
+                    {swt("interface.m0764")}
+                  </>
                 ) : (
                   <>
-                    <strong>{swt("interface.m0765")}</strong>{gap}
-                    {swt(cancelWithdrawsOutput ? "interface.m0766" : "interface.m2886")}{gap}
+                    <strong>{swt("interface.m0765")}</strong>
+                    {gap}
+                    {swt(cancelWithdrawsOutput ? "interface.m0766" : "interface.m2886")}
+                    {gap}
                     <strong>{swt("interface.m0767")}</strong>
-                    {swt(cancelWithdrawsOutput ? "interface.m0768" : "interface.m2887")}</>
+                    {swt(cancelWithdrawsOutput ? "interface.m0768" : "interface.m2887")}
+                  </>
                 )}
               </AlertDialogDescription>
             </AlertDialogHeader>
@@ -2149,7 +2638,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 >
                   <div className="font-medium">{swt("interface.m0765")}</div>
                   <div className="text-xs text-muted-foreground">
-                    {swt(cancelWithdrawsOutput ? "interface.m0769" : "interface.m2888")}</div>
+                    {swt(cancelWithdrawsOutput ? "interface.m0769" : "interface.m2888")}
+                  </div>
                 </button>
                 <button
                   type="button"
@@ -2165,7 +2655,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               </div>
               <div className="grid gap-2">
                 <label htmlFor="cancel-reason" className="text-sm font-medium">
-                  {swt("interface.m0771")}</label>
+                  {swt("interface.m0771")}
+                </label>
                 <Textarea
                   id="cancel-reason"
                   value={cancelReason}
@@ -2195,7 +2686,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             <AlertDialogHeader>
               <AlertDialogTitle>{swt("interface.m0775")}</AlertDialogTitle>
               <AlertDialogDescription className="break-words whitespace-normal">
-                {swt("interface.m0776")}</AlertDialogDescription>
+                {swt("interface.m0776")}
+              </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel disabled={creatingMain}>{swt("interface.m0063")}</AlertDialogCancel>

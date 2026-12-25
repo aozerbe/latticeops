@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"errors"
+	"fmt"
 	"github.com/aozerbe/latticeops/locale"
 	"net/url"
 	"strings"
@@ -204,6 +205,10 @@ var builtinAgents = []builtinAgent{
 	{"auto", "Auto", "assistant", "Platform assistant: manage tasks (create, inspect, pause, hint) and assets, and create or edit skills, custom tools, and MCP servers.", nil, false, nil},
 	// The standalone penetration-testing agent handles reconnaissance through wrap-up via chat, planning, executing, and validating independently. Interactive shell is enabled by default.
 	{"pentest", "Penetration testing", "assistant", "Independent penetration-testing agent: handles reconnaissance, attack-surface discovery, exploitation, verification, and wrap-up with its own planning, execution, and adversarial validation.", nil, true, intp(0)},
+	// Master Agent is the authorized local operator control plane accessible via /master.
+	{"master", "Master Agent", "assistant", "Authorized local operator control plane for LatticeOps: full API, task, log, database, agent, and workspace control.", []promptVar{
+		{"ContextTaskID", "Optional attached task ID for this session", "9", "runtime"},
+	}, true, intp(0)},
 }
 
 // seedBuiltins inserts built-ins and updates only exact bundled metadata defaults.
@@ -280,7 +285,28 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return locale.Errorf("seed asset intercept rules: %w", err)
 	}
+	if err := d.seedMasterProfileDefault(); err != nil {
+		return fmt.Errorf("seed master profile default: %w", err)
+	}
 	return nil
+}
+
+// seedMasterProfileDefault binds the built-in master agent to the planner's
+// configured reasoning profile once when master has no explicit binding yet,
+// preserving subsequent user edits.
+func (d *DB) seedMasterProfileDefault() error {
+	if v, _, _ := d.GetSetting("master_profile_seed_v1"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE agents SET llm_profile_id = (
+	SELECT llm_profile_id FROM agents WHERE key = 'planner' LIMIT 1
+)
+WHERE key = 'master' AND llm_profile_id IS NULL
+  AND EXISTS (SELECT 1 FROM agents WHERE key = 'planner' AND llm_profile_id IS NOT NULL)`); err != nil {
+		return err
+	}
+	return d.SetSetting("master_profile_seed_v1", "done")
 }
 
 // seedDefaultAssetInterceptRules inserts the built-in asset blocklist (fuzzy

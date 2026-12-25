@@ -378,7 +378,7 @@ TOOL_HANDLERS = {
 TOOL_DEFS = [
     {
         "name": "blackarch_searchsploit",
-        "description": "Read-only local Exploit-DB/searchsploit lookup for exploits and shellcode by query or CVE.",
+        "description": "Read-only local Exploit-DB/searchsploit lookup for exploits and shellcode by query or CVE.\nUsage:\n1) Call to find local exploit/PoC paths before inspecting or adapting an exploit.\n2) Example: {\"cve\":\"2021-44228\",\"limit\":10}",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -392,7 +392,7 @@ TOOL_DEFS = [
     },
     {
         "name": "blackarch_nuclei_templates",
-        "description": "Search local nuclei template metadata by query, category, and severity without executing templates.",
+        "description": "Search local nuclei template metadata by query, category, and severity without executing templates.\nUsage:\n1) Call to locate matching template paths before running nuclei via Bash.\n2) Example: {\"query\":\"nginx\",\"severity\":\"high\",\"limit\":20}",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -406,7 +406,7 @@ TOOL_DEFS = [
     },
     {
         "name": "blackarch_wordlists",
-        "description": "Search installed local wordlist trees by category, name, or path without reading file contents.",
+        "description": "Search installed local wordlist trees by category, name, or path without reading file contents.\nUsage:\n1) Call to discover exact local wordlist paths for ffuf/gobuster/hydra.\n2) Example: {\"query\":\"common\",\"category\":\"web\",\"limit\":20}",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -419,7 +419,7 @@ TOOL_DEFS = [
     },
     {
         "name": "blackarch_net_interfaces",
-        "description": "Read-only local IPv4 interface, route, and neighbor discovery using ip -j.",
+        "description": "Read-only local IPv4 interface, route, and neighbor discovery using ip -j.\nUsage:\n1) Call to inspect local VPN/tunnel interfaces and routes before active scanning.\n2) Example: {\"include_neighbors\":false}",
         "inputSchema": {
             "type": "object",
             "properties": {"include_neighbors": {"type": "boolean", "default": True}},
@@ -428,7 +428,7 @@ TOOL_DEFS = [
     },
     {
         "name": "blackarch_intel_status",
-        "description": "Report active exploit-intelligence mirror roots, upstream/commit freshness metadata, and pacman fallback state without scanning content.",
+        "description": "Report active exploit-intelligence mirror roots, upstream/commit freshness metadata, and pacman fallback state without scanning content.\nUsage:\n1) Call to verify local mirror/wordlist/template availability and versions.\n2) Example: {}",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 ]

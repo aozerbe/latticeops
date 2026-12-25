@@ -16,7 +16,7 @@ import (
 // (via RenderDeferredToolsBlock, placed by the host in the cached system prompt).
 // The model discovers a deferred tool's schema with SearchExtraTools, then invokes
 // it with ExecuteExtraTool. Both access tools stay in the model's list (never
-// deferred). See docs/mcp-deferred-tools-方案设计.md.
+// deferred).
 
 // Fixed names of the two always-loaded access tools.
 const (
@@ -32,15 +32,39 @@ const (
 type UnlockSet struct {
 	mu    sync.RWMutex
 	names map[string]bool
+	gates map[string]string // optional tool -> skill name hint
 }
 
 // NewUnlockSet builds an unlock set seeded with the given tool names.
 func NewUnlockSet(initial ...string) *UnlockSet {
-	s := &UnlockSet{names: make(map[string]bool, len(initial))}
+	s := &UnlockSet{names: make(map[string]bool, len(initial)), gates: map[string]string{}}
 	for _, n := range initial {
 		s.names[n] = true
 	}
 	return s
+}
+
+// SetSkillGate records which skill unlocks toolName (for SearchExtraTools hints).
+func (s *UnlockSet) SetSkillGate(toolName, skillName string) {
+	if s == nil || toolName == "" || skillName == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gates == nil {
+		s.gates = map[string]string{}
+	}
+	s.gates[toolName] = skillName
+}
+
+// SkillGate returns the skill name that unlocks toolName, if recorded.
+func (s *UnlockSet) SkillGate(toolName string) string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gates[toolName]
 }
 
 // Add unlocks the given tool names (idempotent).
@@ -98,8 +122,13 @@ func RenderDeferredToolsBlock(names []string) string {
 
 // NewSearchExtraTools builds the always-loaded discovery tool. deferred is the set
 // of tool names whose schemas are withheld; the tool searches those names in reg
-// and returns each match's name + description + params schema.
-func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
+// and returns each match's name + description + params schema. Optional unlock
+// annotates skill-locked tools in the search results.
+func NewSearchExtraTools(reg *Registry, deferred []string, unlock ...*UnlockSet) CoreTool {
+	var unlockSet *UnlockSet
+	if len(unlock) > 0 {
+		unlockSet = unlock[0]
+	}
 	deferredSet := make(map[string]bool, len(deferred))
 	for _, n := range deferred {
 		deferredSet[n] = true
@@ -109,7 +138,8 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 	return Build(Spec{
 		Name: SearchExtraToolsName,
 		Description: "Discover deferred tools (not in your tool list) and get their schemas, then invoke via " +
-			ExecuteExtraToolName + ". Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or free keywords to match name/description.",
+			ExecuteExtraToolName + ". Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or free keywords to match name/description.\n" +
+			"Usage:\n1) Call before ExecuteExtraTool to fetch a deferred tool's schema.\n2) Example: {\"query\":\"select:mcp__playwright__navigate\"}",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -207,7 +237,15 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 				len(matches), ExecuteExtraToolName)
 			for _, t := range matches {
 				schemaJSON, _ := json.Marshal(t.InputSchema())
-				fmt.Fprintf(&b, "\n## %s\n%s\nparams schema: %s\n", t.Name(), t.Description(), string(schemaJSON))
+				status := ""
+				if unlockSet != nil && !unlockSet.Has(t.Name()) {
+					if sk := unlockSet.SkillGate(t.Name()); sk != "" {
+						status = fmt.Sprintf(" [LOCKED — load skill %q via Skill first]", sk)
+					} else {
+						status = " [LOCKED — load its providing skill via Skill first]"
+					}
+				}
+				fmt.Fprintf(&b, "\n## %s%s\n%s\nparams schema: %s\n", t.Name(), status, t.Description(), string(schemaJSON))
 			}
 			return Text(b.String()), nil
 		},
@@ -229,15 +267,48 @@ func resolveDeferredMCPName(reg *Registry, shortName string) []string {
 	return matches
 }
 
+func resolveDeferredTool(reg *Registry, name string) (string, CoreTool, string) {
+	if reg == nil || name == "" {
+		return name, nil, "Error: tool_name is required"
+	}
+	if t, ok := reg.Get(name); ok {
+		return name, t, ""
+	}
+	matches := resolveDeferredMCPName(reg, name)
+	switch len(matches) {
+	case 1:
+		t, _ := reg.Get(matches[0])
+		return matches[0], t, ""
+	case 0:
+		return name, nil, "Error: unknown tool " + name
+	default:
+		return name, nil, "Error: ambiguous tool name " + name + "; specify one of: " + strings.Join(matches, ", ")
+	}
+}
+
+func matchPermissionRule(rules []string, toolName string) bool {
+	for _, r := range rules {
+		r = strings.TrimSpace(r)
+		if r == "*" || r == toolName {
+			return true
+		}
+		if i := strings.IndexByte(r, '('); i > 0 && r[:i] == toolName {
+			return true
+		}
+	}
+	return false
+}
+
 // NewExecuteExtraTool builds the always-loaded invoker for deferred tools. It runs
-// the named tool from reg, but only if it is currently in the unlock set. Schema is
-// validated before the call. unlock may be nil (then every registry tool is
-// callable — no gating).
+// the named tool from reg, but only if it is currently in the unlock set and passes
+// permission checks. Schema is validated before the call. unlock may be nil (then
+// every registry tool is callable — no skill gating).
 func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 	return Build(Spec{
 		Name: ExecuteExtraToolName,
 		Description: "Invoke a deferred tool discovered via " + SearchExtraToolsName +
-			". tool_name is the deferred tool's exact name; params must match its schema.",
+			". tool_name is the deferred tool's exact name; params must match its schema.\n" +
+			"Usage:\n1) Discover schema via SearchExtraTools first, then invoke with exact tool_name.\n2) Example: {\"tool_name\":\"mcp__srv__tool\",\"params\":{}}",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -252,8 +323,45 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			},
 			"required": []any{"tool_name"},
 		},
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
+		Permissions: func(ctx context.Context, in json.RawMessage, pc permission.Context) permission.Decision {
+			var args struct {
+				ToolName string          `json:"tool_name"`
+				Params   json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return permission.Allowed()
+			}
+			resolvedName, t, errMsg := resolveDeferredTool(reg, args.ToolName)
+			if errMsg != "" || t == nil {
+				return permission.Allowed() // let Run report unknown/ambiguous tool
+			}
+			if matchPermissionRule(pc.Disallowed, resolvedName) {
+				return permission.Denied("denied: tool '" + resolvedName + "' is disallowed by policy")
+			}
+			params := args.Params
+			if len(params) == 0 {
+				params = json.RawMessage("{}")
+			}
+			dec := t.CheckPermissions(ctx, params, pc)
+			if dec.Behavior == permission.Deny {
+				return dec
+			}
+			if pc.Mode == permission.ModeBypass || matchPermissionRule(pc.Allowed, resolvedName) || t.IsReadOnly(params) {
+				return permission.Allowed()
+			}
+			if pc.Mode == permission.ModePlan {
+				return permission.Denied("denied: plan mode permits read-only tools only")
+			}
+			if dec.Behavior == permission.Allow {
+				return dec
+			}
+			if pc.Mode == permission.ModeDontAsk {
+				return permission.Denied("denied: '" + resolvedName + "' requires approval but mode is dontAsk")
+			}
+			if pc.Mode == permission.ModeAuto {
+				return permission.Denied("denied: '" + resolvedName + "' not permitted by rules in auto mode")
+			}
+			return dec
 		},
 		Run: func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
 			var args struct {
@@ -266,26 +374,17 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			if args.ToolName == "" {
 				return Errorf("Error: tool_name is required"), nil
 			}
-			resolvedName := args.ToolName
-			t, ok := reg.Get(args.ToolName)
-			if !ok {
-				matches := resolveDeferredMCPName(reg, args.ToolName)
-				switch len(matches) {
-				case 1:
-					resolvedName = matches[0]
-					t, ok = reg.Get(resolvedName)
-				case 0:
-					return Errorf("Error: unknown tool " + args.ToolName), nil
-				default:
-					return Errorf("Error: ambiguous tool name " + args.ToolName + "; specify one of: " + strings.Join(matches, ", ")), nil
-				}
-			}
-			if !ok {
-				return Errorf("Error: unknown tool " + args.ToolName), nil
+			resolvedName, t, errMsg := resolveDeferredTool(reg, args.ToolName)
+			if errMsg != "" || t == nil {
+				return Errorf(errMsg), nil
 			}
 			if unlock != nil && !unlock.Has(resolvedName) {
+				hint := "load the skill that provides it first."
+				if sk := unlock.SkillGate(resolvedName); sk != "" {
+					hint = fmt.Sprintf("load skill %q via Skill first.", sk)
+				}
 				return Errorf("Error: tool " + resolvedName +
-					" is not unlocked in this session — load the skill that provides it first."), nil
+					" is not unlocked in this session — " + hint), nil
 			}
 			params := args.Params
 			if len(params) == 0 {
@@ -293,6 +392,19 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			}
 			if err := ValidateInput(t.InputSchema(), params); err != nil {
 				return Errorf("Error: invalid params for " + args.ToolName + ": " + err.Error()), nil
+			}
+			var wd string
+			if tc != nil {
+				wd = tc.WorkingDir
+			}
+			if dec := t.CheckPermissions(ctx, params, permission.Context{WorkingDir: wd}); dec.Behavior == permission.Deny {
+				msg := dec.Message
+				if msg == "" {
+					msg = "denied"
+				}
+				return Errorf("Error: tool call was not permitted: " + msg), nil
+			} else if len(dec.UpdatedInput) > 0 {
+				params = dec.UpdatedInput
 			}
 			return t.Call(ctx, params, tc)
 		},

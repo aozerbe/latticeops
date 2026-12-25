@@ -75,7 +75,7 @@ func NewWebSearch(cfg WebSearchConfig) (CoreTool, error) {
 	}
 	return Build(Spec{
 		Name:        "web_search",
-		Description: "Search the web and return a ranked list of results (title, URL, description) — metadata only, up to 5 by default. Use WebFetch to read the full content of a specific URL. This makes an external network request.",
+		Description: "Search the web and return a ranked list of results (title, URL, description) — metadata only, up to 5 by default. Use WebFetch to read the full content of a specific URL. This makes an external network request.\nUsage:\n1) Call for external CVE/advisory/documentation lookup, then fetch relevant URLs via WebFetch.\n2) Example: {\"query\":\"nginx CVE-2024\",\"limit\":5}",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestStoredToolAllLanguagesAndCustomFields(t *testing.T) {
+func TestStoredToolEnglishAndCustomFields(t *testing.T) {
 	s := &Server{}
 	variants := s.knownToolLanguages()
 	for _, key := range []string{"node_detail", "get_finding_traffic"} {
@@ -15,26 +15,24 @@ func TestStoredToolAllLanguagesAndCustomFields(t *testing.T) {
 		if tools[locale.En] == nil {
 			t.Fatalf("missing stock tool %s", key)
 		}
-		for _, lang := range locale.Languages() {
-			source := tools[lang]
-			raw, _ := json.Marshal(source.InputSchema())
-			row := &db.Tool{Key: key, System: true, Description: source.Description(), Schema: raw}
-			reversed := translatedStoredTool(row, variants, locale.En)
-			expected, _ := json.Marshal(tools[locale.En].InputSchema())
-			if reversed.Description != tools[locale.En].Description() || string(reversed.Schema) != string(expected) {
-				t.Fatalf("%s %s stock reverse failed", key, lang)
-			}
-			row.System = false
-			custom := translatedStoredTool(row, variants, locale.En)
-			if custom.Description != row.Description || string(custom.Schema) != string(row.Schema) {
-				t.Fatal("custom tool changed")
-			}
-			row.System = true
-			row.Description = "用户 custom"
-			custom = translatedStoredTool(row, variants, locale.ZhHans)
-			if custom.Description != row.Description || row.Description != "用户 custom" {
-				t.Fatal("edited description mutated")
-			}
+		source := tools[locale.En]
+		raw, _ := json.Marshal(source.InputSchema())
+		row := &db.Tool{Key: key, System: true, Description: source.Description(), Schema: raw}
+		checked := translatedStoredTool(row, variants, locale.En)
+		expected, _ := json.Marshal(source.InputSchema())
+		if checked.Description != source.Description() || string(checked.Schema) != string(expected) {
+			t.Fatalf("%s stock metadata mismatch", key)
+		}
+		row.System = false
+		custom := translatedStoredTool(row, variants, locale.En)
+		if custom.Description != row.Description || string(custom.Schema) != string(row.Schema) {
+			t.Fatal("custom tool changed")
+		}
+		row.System = true
+		row.Description = "user custom"
+		custom = translatedStoredTool(row, variants, locale.En)
+		if custom.Description != row.Description || row.Description != "user custom" {
+			t.Fatal("edited description mutated")
 		}
 	}
 }

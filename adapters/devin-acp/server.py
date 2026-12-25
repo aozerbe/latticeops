@@ -6,7 +6,6 @@ import json
 import re
 import os
 import queue
-import shutil
 import signal
 import socket
 import sys
@@ -40,10 +39,7 @@ class Config:
         self.token = os.environ.get("DEVIN_BRIDGE_TOKEN", "")
         if not valid_token(self.token):
             raise ValueError("DEVIN_BRIDGE_TOKEN is required and must be at least 32 non-whitespace characters")
-        self.devin_cli = os.environ.get(
-            "DEVIN_CLI_PATH",
-            shutil.which("devin") or os.path.expanduser("~/.local/bin/devin"),
-        )
+        self.devin_cli = os.environ.get("DEVIN_CLI_PATH", "/home/boris/.local/bin/devin")
         self.max_sessions = env_int("DEVIN_BRIDGE_MAX_SESSIONS", 6, 1)
         self.idle_ttl = env_int("DEVIN_BRIDGE_IDLE_TTL", 600, 1)
         self.timeout_seconds = env_int("DEVIN_BRIDGE_TIMEOUT_SECONDS", 600, 1)
@@ -177,7 +173,7 @@ def classify_bridge_error(exc):
         return "acp_handshake_timeout"
     if "timeout waiting for session/prompt" in text:
         return "acp_turn_timeout"
-    if "process exited" in text or "process is not running" in text:
+    if "process exited" in text or "process is not running" in text or "pipe closed" in text or "broken pipe" in text:
         return "acp_process_exit"
     if "session/new" in text or "initialize" in text:
         return "acp_handshake_error"
@@ -341,8 +337,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             log_bridge_error(self, "pool_busy", exc, req.model, session_key)
             try:
                 self.send_error_json(503, str(exc), "server_busy", "server_error")
-            except (BrokenPipeError, ConnectionError):
+            except (BrokenPipeError, ConnectionError, OSError):
                 pass
+        except (BrokenPipeError, ConnectionError, EOFError):
+            self.server.pool.cancel_key(session_key, req.model)
         except Exception as exc:
             log_bridge_error(self, "turn_failed", exc, req.model, session_key)
             try:
@@ -365,7 +363,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     )
                 else:
                     self.send_error_json(500, f"Devin ACP bridge turn failed ({kind}): {detail}", "bridge_error", "server_error")
-            except (BrokenPipeError, ConnectionError):
+            except (BrokenPipeError, ConnectionError, OSError):
                 pass
         finally:
             if ephemeral:
@@ -457,77 +455,104 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 self.wfile.flush()
 
-        result = None
-        while result is None:
-            kind, payload = events.get()
-            if kind == "error":
-                if not headers_sent:
-                    raise payload
-                log_bridge_error(self, "stream_turn_failed_after_headers", payload, req.model, session_key)
-                # The turn died after streaming began, so a clean finish frame
-                # is impossible. Emit an in-band error object for clients that
-                # surface one, and close WITHOUT [DONE]: a stream with neither
-                # finish_reason nor the sentinel is detectably truncated, while
-                # writing [DONE] here would disguise the failure as a clean,
-                # empty completion.
-                try:
-                    err_kind = classify_bridge_error(payload)
-                    detail = safe_detail(payload)
-                    err_type = "server_error"
-                    err_code = "bridge_error"
-                    if err_kind == "acp_rate_limit":
-                        err_type = "rate_limit_error"
-                        err_code = "rate_limit_exceeded"
-                        if parse_retry_after_seconds(payload) is None:
-                            detail = f"{detail} (retry after {DEFAULT_RATE_LIMIT_RETRY_AFTER} seconds)"
-                    frame = json.dumps(build_error_json(
-                        f"Devin ACP bridge turn failed mid-stream ({err_kind}): {detail}",
-                        err_type,
-                        err_code,
-                    )).encode("utf-8")
-                    write(b"data: " + frame + b"\n\n")
-                except Exception:
-                    pass
-                return
-            if kind == "done":
-                result = payload
-                break
-            if kind == "text":
-                safe = filter_.feed(payload) if filter_ else payload
-                if safe:
-                    send_headers()
-                    write(format_sse_chunk(completion_id, req.model, content=safe))
-            elif kind == "reasoning" and payload:
-                send_headers()
-                write(format_sse_chunk(completion_id, req.model, reasoning=payload))
+        def abort_on_disconnect():
+            self.server.pool.cancel_key(session_key, req.model)
 
-        send_headers()
-        tail = filter_.finish() if filter_ else ""
-        if tail:
-            write(format_sse_chunk(completion_id, req.model, content=tail))
-        names = self._declared_tools(req)
-        raw_text = filter_.raw_text if filter_ else result.text
-        calls, cleaned = extract_tool_calls(raw_text, names, on_parse_error=log_tool_parse_error)
-        stream_calls = []
-        for index, call in enumerate(calls):
-            stream_calls.append({
-                "index": index,
-                "id": call["id"],
-                "type": call["type"],
-                "function": call["function"],
-            })
-        if stream_calls:
-            write(format_sse_chunk(completion_id, req.model, tool_calls=stream_calls))
-        finish = openai_finish(result.stop_reason, bool(calls))
-        prompt_tokens, completion_tokens = self._usage(result, cleaned, result.reasoning, calls)
-        write(format_sse_chunk(
-            completion_id,
-            req.model,
-            finish_reason=finish,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-        ))
-        write(SSE_DONE)
+        def client_disconnected():
+            conn = getattr(self, "connection", None)
+            if conn is None or not hasattr(conn, "recv"):
+                return False
+            try:
+                peek = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                return peek == b""
+            except BlockingIOError:
+                return False
+            except (ConnectionError, OSError):
+                return True
+
+        result = None
+        try:
+            while result is None:
+                try:
+                    kind, payload = events.get(timeout=0.25)
+                except queue.Empty:
+                    if client_disconnected():
+                        abort_on_disconnect()
+                        return
+                    continue
+                if kind == "error":
+                    if not headers_sent:
+                        raise payload
+                    log_bridge_error(self, "stream_turn_failed_after_headers", payload, req.model, session_key)
+                    # The turn died after streaming began, so a clean finish frame
+                    # is impossible. Emit an in-band error object for clients that
+                    # surface one, and close WITHOUT [DONE]: a stream with neither
+                    # finish_reason nor the sentinel is detectably truncated, while
+                    # writing [DONE] here would disguise the failure as a clean,
+                    # empty completion.
+                    try:
+                        err_kind = classify_bridge_error(payload)
+                        detail = safe_detail(payload)
+                        err_type = "server_error"
+                        err_code = "bridge_error"
+                        if err_kind == "acp_rate_limit":
+                            err_type = "rate_limit_error"
+                            err_code = "rate_limit_exceeded"
+                            if parse_retry_after_seconds(payload) is None:
+                                detail = f"{detail} (retry after {DEFAULT_RATE_LIMIT_RETRY_AFTER} seconds)"
+                        frame = json.dumps(build_error_json(
+                            f"Devin ACP bridge turn failed mid-stream ({err_kind}): {detail}",
+                            err_type,
+                            err_code,
+                        )).encode("utf-8")
+                        write(b"data: " + frame + b"\n\n")
+                    except (BrokenPipeError, ConnectionError, OSError):
+                        abort_on_disconnect()
+                    except Exception:
+                        pass
+                    return
+                if kind == "done":
+                    result = payload
+                    break
+                if kind == "text":
+                    safe = filter_.feed(payload) if filter_ else payload
+                    if safe:
+                        send_headers()
+                        write(format_sse_chunk(completion_id, req.model, content=safe))
+                elif kind == "reasoning" and payload:
+                    send_headers()
+                    write(format_sse_chunk(completion_id, req.model, reasoning=payload))
+
+            send_headers()
+            tail = filter_.finish() if filter_ else ""
+            if tail:
+                write(format_sse_chunk(completion_id, req.model, content=tail))
+            names = self._declared_tools(req)
+            raw_text = filter_.raw_text if filter_ else result.text
+            calls, cleaned = extract_tool_calls(raw_text, names, on_parse_error=log_tool_parse_error)
+            stream_calls = []
+            for index, call in enumerate(calls):
+                stream_calls.append({
+                    "index": index,
+                    "id": call["id"],
+                    "type": call["type"],
+                    "function": call["function"],
+                })
+            if stream_calls:
+                write(format_sse_chunk(completion_id, req.model, tool_calls=stream_calls))
+            finish = openai_finish(result.stop_reason, bool(calls))
+            prompt_tokens, completion_tokens = self._usage(result, cleaned, result.reasoning, calls)
+            write(format_sse_chunk(
+                completion_id,
+                req.model,
+                finish_reason=finish,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            ))
+            write(SSE_DONE)
+        except (BrokenPipeError, ConnectionError, EOFError, OSError):
+            abort_on_disconnect()
+            return
 
 
 def main():

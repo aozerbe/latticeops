@@ -2,6 +2,7 @@
 // Derived from functional specification section 7, key data shapes.
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
+export type TaskKind = "pentest" | "reverse_engineering" | "source_audit" | "general";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 export interface Task {
@@ -39,6 +40,10 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // Coverage feature switch set at creation, on by default; false disables calculation/display.
+  task_kind?: TaskKind;
+  source_dir?: string;
+  bootstrapping?: boolean;
+  phase?: string;
 }
 
 export interface TaskCategory {
@@ -342,12 +347,49 @@ export interface WorkspaceListing {
   path: string;
   entries: WorkspaceEntry[];
 }
+export interface BinarySectionMeta {
+  name: string;
+  size?: number;
+  offset?: string;
+  flags?: string;
+}
+export interface WorkspaceBinaryMeta {
+  format?: string;
+  arch?: string;
+  bits?: number;
+  endian?: string;
+  entry?: string;
+  sections?: (string | BinarySectionMeta)[];
+  magic?: string;
+  notes?: string;
+}
 export interface WorkspaceFile {
   path: string;
   size: number;
   binary: boolean;
   too_large?: boolean;
   content?: string;
+  binary_meta?: WorkspaceBinaryMeta;
+  hex_preview?: string;
+}
+export interface WorkspaceStats {
+  file_count: number;
+  total_bytes: number;
+  binary_count: number;
+}
+export interface WorkspaceContext {
+  path: string;
+  tasks: Task[];
+  conversations: Conversation[];
+  stats: WorkspaceStats;
+}
+export interface TaskWorkspace {
+  task_id: string | number;
+  workspace_root: string;
+  source_dir: string;
+  entries: WorkspaceEntry[];
+  conversations: Conversation[];
+  stats: WorkspaceStats;
 }
 
 // A test scope entry defines the coverage denominator and asset-query filter.
@@ -623,6 +665,7 @@ export type ActivityKind =
   | "thinking"
   | "result"
   | "user"
+  | "steer" // live operator steering instruction sent to a running worker
   | "intent" // LLM-generated exploration objective leading a worker session (UI-synthesized)
   | "round" // planner round boundary marker (engine-emitted)
   | "usage" // live cumulative token usage (per model turn); not rendered
@@ -746,6 +789,8 @@ export interface Conversation {
   agent_key: string;
   title: string;
   llm_profile_id?: number;
+  workspace_path?: string;
+  context_task_id?: number | null;
   pinned?: boolean;
   pinned_at?: string | null;
   created_at: string;
@@ -968,6 +1013,33 @@ export interface Settings {
   notify_enabled?: boolean; // Notification master switch defaults on and can pause all delivery during maintenance.
   notify_public_base_url?: string; // Externally accessible finding-detail backlink base; empty omits backlinks.
   notify_digest_interval_min?: number; // Digest interval in minutes, default 30.
+  vpn_only_mode?: boolean;
+  vpn_interface?: string;
+  vpn_require_egress_gate?: boolean;
+  vpn_exempt_cidrs?: string[];
+}
+
+export interface VPNInterfaceInfo {
+  name: string;
+  up: boolean;
+  addresses: string[];
+}
+
+export interface VPNStatus {
+  enabled: boolean;
+  ready: boolean;
+  interface?: string;
+  requested_interface?: string;
+  addresses?: string[];
+  egress_gate_required?: boolean;
+  egress_gate_active?: boolean;
+  egress_gate_status?: string;
+  global_proxy?: string;
+  exempt_cidrs?: string[];
+  message?: string;
+  error?: string;
+  checked_at?: string;
+  interfaces?: VPNInterfaceInfo[];
 }
 
 // Vulnerability instant-message notifications.
@@ -1241,6 +1313,10 @@ export interface MCPServer {
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)
   tools?: string[]; // mcp_tools_cache (names only, for the count)
+  last_error?: string;
+  last_checked_at?: string;
+  latency_ms?: number;
+  healthy?: boolean;
 }
 
 export interface MCPTool {
@@ -1308,6 +1384,7 @@ export interface Stats {
   llm_configured: boolean;
   roe_enabled: boolean;
   findings_confirmed: number;
+  traffic?: number; // Recorded exchanges in total; absent while the recording proxy is off.
   active_task?: Partial<Task>;
 }
 
@@ -1397,6 +1474,9 @@ export interface JudgeConfig {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
+  query?: string;
+  from_day?: string; // YYYY-MM-DD in the operator's time zone, inclusive.
+  to_day?: string;
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1764,3 +1844,101 @@ export type ChatHistoryChange = {
 };
 export type ChatHistoryResult = { session: ChatSessionRef; history_revision: string; run_id?: string };
 export type ChatAttempt = { run_id: string; status: string; active: boolean; created_at: string };
+
+// ---- Master Agent (/master) ----
+export interface MasterAPIEndpointSpec {
+  method: string;
+  path: string;
+  category: string;
+  auth?: boolean;
+  summary?: string;
+  description?: string;
+  query_schema?: unknown;
+  body_schema?: unknown;
+  response_summary?: string;
+  mutating?: boolean;
+  example_payload?: unknown;
+}
+
+export interface MasterCapabilities {
+  agent?: {
+    key: string;
+    name: string;
+    description?: string;
+    llm_profile_id?: number | null;
+    interactive_shell?: boolean;
+    max_turns?: number;
+  };
+  llm_profile_id?: number | null;
+  llm_profile_name?: string;
+  model?: string;
+  tools: string[];
+  catalog: MasterAPIEndpointSpec[];
+}
+
+export interface MasterSession {
+  id: number;
+  title: string;
+  agent_key?: string;
+  kind?: "master" | "chat" | string;
+  llm_profile_id?: number | null;
+  context_task_id?: number | null;
+  workspace_path?: string;
+  active_run_id?: string;
+  run_status?: string;
+  status?: string;
+  running?: boolean;
+  message_count?: number;
+  last_message_preview?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MasterSessionDetail {
+  session: MasterSession;
+  activities: Activity[];
+  running?: boolean;
+  active_run_id?: string;
+  run_status?: string;
+}
+
+export interface MasterMessageResponse {
+  run_id: string;
+  message_id?: number;
+  status: string;
+}
+
+export type MasterStreamEventType =
+  | "session_state"
+  | "assistant_delta"
+  | "tool_start"
+  | "tool_result"
+  | "assistant_done"
+  | "error"
+  | "ping";
+
+export interface MasterStreamEvent {
+  type: MasterStreamEventType;
+  id?: string | number;
+  session_id?: number;
+  run_id?: string;
+  status?: string;
+  run_status?: string;
+  running?: boolean;
+  seq?: number;
+  delta?: string;
+  text?: string;
+  content?: string;
+  tool?: string;
+  tool_use_id?: string;
+  args?: unknown;
+  input?: unknown;
+  output?: string;
+  detail?: string;
+  is_error?: boolean;
+  duration_ms?: number;
+  error?: string;
+  message?: string;
+  ts?: string;
+  activity?: Activity;
+}

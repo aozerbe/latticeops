@@ -68,7 +68,7 @@ fail() {
 run_installer() {
   (
     cd "$fixture"
-    export PATH="$fixture/bin:$PATH" LATTICEOPS_LANGUAGE="${INSTALL_FIXTURE_LANGUAGE:-en}"
+    export PATH="$fixture/bin:$PATH"
     # Local install, existing PostgreSQL, default connection values, disposable DB name.
     printf '%b' "${INSTALL_FIXTURE_ANSWERS:-2\n1\n\n\n\n\nlatticeops_test_install\n\n}" | bash ./install.sh
   ) > "$fixture/output.log" 2>&1
@@ -104,12 +104,11 @@ for stage in ci build; do
 done
 
 export INSTALL_FIXTURE_FAIL=''
-for language in en ko zh-Hans zh-Hant ja es; do
-  export INSTALL_FIXTURE_LANGUAGE="$language" INSTALL_FIXTURE_OLLAMA=1
-  rm -f "$fixture/config.json"
-  export INSTALL_FIXTURE_ANSWERS='2\n1\n\n\n\n\nlatticeops_test_install\n\ny\nqwen2.5-coder:7b\n'
-  run_installer || fail "$language Ollama selection failed"
-  python3 - "$fixture/config.json" <<'PYTEST'
+export INSTALL_FIXTURE_OLLAMA=1
+rm -f "$fixture/config.json"
+export INSTALL_FIXTURE_ANSWERS='2\n1\n\n\n\n\nlatticeops_test_install\n\ny\nqwen2.5-coder:7b\n'
+run_installer || fail 'Ollama selection failed'
+python3 - "$fixture/config.json" <<'PYTEST'
 import json,sys
 c=json.load(open(sys.argv[1]))
 assert c['llm']['provider']=='ollama'
@@ -117,11 +116,10 @@ assert c['llm']['base_url']=='http://127.0.0.1:11434'
 assert c['llm']['model']=='qwen2.5-coder:7b'
 assert c['llm']['context_window_k']==32
 PYTEST
-  cp "$fixture/config.json" "$fixture/config.saved"
-  run_installer || fail "$language existing config reinstall failed"
-  cmp "$fixture/config.saved" "$fixture/config.json" || fail 'existing configuration overwritten'
-  printf 'PASS: %s explicit host Ollama selection and existing config preservation\n' "$language"
-done
+cp "$fixture/config.json" "$fixture/config.saved"
+run_installer || fail 'existing config reinstall failed'
+cmp "$fixture/config.saved" "$fixture/config.json" || fail 'existing configuration overwritten'
+printf 'PASS: explicit host Ollama selection and existing config preservation\n'
 
 rm -f "$fixture/config.json"
 export INSTALL_FIXTURE_ANSWERS='2\n1\n\n\n\n\nlatticeops_test_install\n\nn\n'

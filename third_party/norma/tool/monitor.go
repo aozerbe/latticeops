@@ -13,7 +13,7 @@ import (
 func NewMonitor() CoreTool {
 	return Build(Spec{
 		Name:        "Monitor",
-		Description: "Starts a long-running streaming process in the background (e.g. tail -f, watch, a dev server, a polling loop) and returns immediately with a task id and output-file path. Use Read or TaskOutput to inspect it and TaskStop to end it.",
+		Description: "Starts a long-running streaming process in the background (e.g. tail -f, watch, a dev server, a polling loop) and returns immediately with a task id and output-file path. Use Read or TaskOutput to inspect it and TaskStop to end it.\nUsage:\n1) Call for persistent streaming commands, then poll via TaskOutput or stop via TaskStop.\n2) Example: {\"command\":\"tail -f app.log\",\"description\":\"watch app log\"}",
 		Prompt:      "Provide a command that streams output over time. It always runs in the background; you are notified if it exits on its own.",
 		Schema: map[string]any{
 			"type": "object",

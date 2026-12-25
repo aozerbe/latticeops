@@ -33,30 +33,26 @@ test("configuration rejects unsafe origins and invalid options without printing 
   }
 });
 
-test("all six canonical languages configure the adapter and reach Accept-Language unchanged", async (t) => {
-  let expected;
+test("English-only language configuration reaches Accept-Language and rejects non-English tags", async (t) => {
   const url = await fixture(t, (req, res) => {
-    assert.equal(req.headers["accept-language"], expected);
+    assert.equal(req.headers["accept-language"], "en");
     assert.equal(req.headers.authorization, "Bearer fixture-token");
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ language: req.headers["accept-language"] }));
   });
   assert.equal(configFromEnv({}).language, "en");
-  for (const language of ["en", "ko", "zh-Hans", "zh-Hant", "ja", "es"]) {
-    expected = language;
-    const config = configFromEnv({ LATTICEOPS_URL: url, LATTICEOPS_TOKEN: "fixture-token", LATTICEOPS_LANGUAGE: language });
-    assert.equal(config.language, language);
-    assert.deepEqual(await new LatticeOpsClient(config).request("/api/settings"), { language });
-  }
-  for (const language of ["xx", "zh", "zh-CN", "zh-TW", "ja-JP", "es-MX", "EN", "en-US", "en\n"]) {
+  const config = configFromEnv({ LATTICEOPS_URL: url, LATTICEOPS_TOKEN: "fixture-token", LATTICEOPS_LANGUAGE: "en" });
+  assert.equal(config.language, "en");
+  assert.deepEqual(await new LatticeOpsClient(config).request("/api/settings"), { language: "en" });
+  for (const language of ["xx", "ko", "zh-Hans", "zh-Hant", "ja", "es", "zh", "zh-CN", "zh-TW", "ja-JP", "es-MX", "EN", "en-US", "en\n"]) {
     assert.throws(() => configFromEnv({ LATTICEOPS_LANGUAGE: language }), /LATTICEOPS_LANGUAGE/);
   }
 });
 
-test("Korean adapter metadata and configuration diagnostics are localized", () => {
-  const client = new LatticeOpsClient(configFromEnv({ LATTICEOPS_LANGUAGE: "ko" }));
-  assert.equal(createTools(client)[0].title, "LatticeOps 상태");
-  assert.throws(() => configFromEnv({ LATTICEOPS_LANGUAGE: "ko", LATTICEOPS_TIMEOUT_MS: "0" }), /정수/);
+test("English adapter metadata and configuration diagnostics", () => {
+  const client = new LatticeOpsClient(configFromEnv({ LATTICEOPS_LANGUAGE: "en" }));
+  assert.equal(createTools(client)[0].title, "LatticeOps health");
+  assert.throws(() => configFromEnv({ LATTICEOPS_LANGUAGE: "en", LATTICEOPS_TIMEOUT_MS: "0" }), /integer/);
 });
 
 test("writes are absent by default and unknown/path-injection arguments are rejected before HTTP", async () => {
@@ -73,9 +69,19 @@ test("writes are absent by default and unknown/path-injection arguments are reje
   assert.equal(create.schema.parse({ description: "lab", goal: "test" }).timeout_seconds, 600);
   await assert.rejects(executeTool(create, { description: " ", goal: "test" }));
   await assert.rejects(executeTool(create, { description: "lab", goal: "test", timeout_seconds: 0 }));
+  const reTask = create.schema.parse({
+    description: "crackme",
+    goal: "recover key",
+    task_kind: "reverse_engineering",
+    source_dir: "workspaces/crackme",
+    constraints: [{ kind: "deny", text: "no network" }],
+    scope: ["workspaces/crackme"],
+  });
+  assert.equal(reTask.task_kind, "reverse_engineering");
+  await assert.rejects(executeTool(create, { description: "lab", goal: "test", task_kind: "invalid" }));
 });
 
-test("concurrent calls share login, send authorization and Korean locale, and paginate tasks", async (t) => {
+test("concurrent calls share login, send authorization and en locale, and paginate tasks", async (t) => {
   let logins = 0;
   const url = await fixture(t, async (req, res) => {
     res.setHeader("Content-Type", "application/json");
@@ -87,10 +93,10 @@ test("concurrent calls share login, send authorization and Korean locale, and pa
       return res.end(JSON.stringify({ token: "fixture-token" }));
     }
     assert.equal(req.headers.authorization, "Bearer fixture-token");
-    assert.equal(req.headers["accept-language"], "ko");
+    assert.equal(req.headers["accept-language"], "en");
     res.end(JSON.stringify({ tasks: [{ id: "3" }, { id: "2" }, { id: "1" }], active: "3" }));
   });
-  const client = new LatticeOpsClient(configFromEnv({ LATTICEOPS_URL: url, LATTICEOPS_PASSWORD: "fixture-password", LATTICEOPS_LANGUAGE: "ko" }));
+  const client = new LatticeOpsClient(configFromEnv({ LATTICEOPS_URL: url, LATTICEOPS_PASSWORD: "fixture-password" }));
   const tool = createTools(client).find((tool) => tool.name === "latticeops_list_tasks");
   const results = await Promise.all([executeTool(tool, { page: 2, limit: 1 }), executeTool(tool, {})]);
   assert.equal(logins, 1);
@@ -126,6 +132,7 @@ test("redirects do not forward credentials to another server", async (t) => {
 
 test("timeouts, cancellation, malformed JSON and excessive responses fail explicitly", async (t) => {
   const url = await fixture(t, (req, res) => {
+    if (req.url === "/api/hang") return;
     if (req.url === "/api/invalid") return res.end("html");
     if (req.url === "/api/large") return res.end("x".repeat(2 * 1024 * 1024 + 1));
     // /api/hang intentionally leaves the response open.
@@ -158,7 +165,7 @@ const withoutHumanMetadata = schema => {
   if (schema.items) machine.items = withoutHumanMetadata(schema.items);
   return machine;
 };
-const clientFor = (language, extra = {}) => new LatticeOpsClient(configFromEnv({
+const clientFor = (language = "en", extra = {}) => new LatticeOpsClient(configFromEnv({
   LATTICEOPS_LANGUAGE: language, LATTICEOPS_ALLOW_WRITES: "true", LATTICEOPS_TOKEN: "fixture-token", ...extra,
 }));
 
@@ -188,13 +195,13 @@ test("schema comparison preserves description properties and literal const/defau
     mutate(changed);
     assert.notDeepEqual(withoutHumanMetadata(changed), normalized, "machine schema or literal data change was hidden");
   }
-  const translated = structuredClone(baseline);
-  translated.title = "번역 제목";
-  translated.description = "번역 설명";
-  translated.properties.description.description = "매개변수 설명";
-  translated.properties.title.title = "매개변수 제목";
-  translated.properties.values.items.description = "항목 설명";
-  assert.deepEqual(withoutHumanMetadata(translated), normalized);
+  const reworded = structuredClone(baseline);
+  reworded.title = "Alternate title";
+  reworded.description = "Alternate description";
+  reworded.properties.description.description = "Alternate parameter description";
+  reworded.properties.title.title = "Alternate parameter title";
+  reworded.properties.values.items.description = "Alternate item description";
+  assert.deepEqual(withoutHumanMetadata(reworded), normalized);
   assert.deepEqual(normalized.properties.description, { type: "string", minLength: 1, maxLength: 10000 });
   assert.deepEqual(normalized.default, baseline.default);
   assert.deepEqual(normalized.const, baseline.const);
@@ -212,98 +219,74 @@ const invalidArguments = [
   ["control_task", { task_id: "1", action: "delete" }],
 ];
 
-test("adapter catalogs are complete with matching placeholders and literal technical tokens", () => {
-  assert.deepEqual(SUPPORTED_LANGUAGES, ["en", "ko", "zh-Hans", "zh-Hant", "ja", "es"]);
+test("adapter catalog is English-only with matching placeholders and literal technical tokens", () => {
+  assert.deepEqual(SUPPORTED_LANGUAGES, ["en"]);
   const keys = Object.keys(MESSAGES.en).sort();
-  const placeholders = text => [...text.matchAll(/\{([a-z]+)\}/g)].map(match => match[1]).sort();
-  for (const language of SUPPORTED_LANGUAGES) {
-    assert.deepEqual(Object.keys(MESSAGES[language]).sort(), keys, language);
-    for (const key of keys) {
-      assert.ok(typeof MESSAGES[language][key] === "string" && MESSAGES[language][key].trim(), `${language}:${key}`);
-      assert.deepEqual(placeholders(MESSAGES[language][key]), placeholders(MESSAGES.en[key]), `${language}:${key}`);
-      if (key.startsWith("config.")) for (const token of MESSAGES.en[key].match(/LATTICEOPS_[A-Z_]+/g) || []) assert.ok(MESSAGES[language][key].includes(token));
-    }
-    assert.ok(MESSAGES[language]["response.oversized"].includes("2 MiB"));
-    assert.ok(MESSAGES[language]["config.timeout"].includes("120000"));
-    assert.ok(MESSAGES[language]["tools.create_task.description"].includes("get_task"));
+  for (const key of keys) {
+    assert.ok(typeof MESSAGES.en[key] === "string" && MESSAGES.en[key].trim(), `en:${key}`);
   }
+  assert.ok(MESSAGES.en["response.oversized"].includes("2 MiB"));
+  assert.ok(MESSAGES.en["config.timeout"].includes("120000"));
+  assert.ok(MESSAGES.en["tools.create_task.description"].includes("get_task"));
 });
 
-test("six language tool schemas preserve all machine contracts and localized validation is client-local", async (t) => {
+test("English tool schemas preserve machine contracts and client-local validation", async (t) => {
   const before = z.config().localeError;
-  const all = Object.fromEntries(SUPPORTED_LANGUAGES.map(language => [language, createTools(clientFor(language))]));
-  const byName = (tools, short) => tools.find(tool => tool.name === `latticeops_${short}`);
-  for (const language of SUPPORTED_LANGUAGES) {
-    for (let i = 0; i < all.en.length; i++) {
-      const tool = all[language][i], english = all.en[i];
-      assert.equal(tool.name, english.name);
-      assert.deepEqual(tool.annotations, english.annotations);
-      assert.deepEqual(withoutHumanMetadata(z.toJSONSchema(tool.schema)), withoutHumanMetadata(z.toJSONSchema(english.schema)));
-      assert.deepEqual(z.toJSONSchema(tool.outputSchema), z.toJSONSchema(english.outputSchema));
-      assert.equal(tool.title, MESSAGES[language][`tools.${tool.name.slice(11)}.title`]);
-      assert.equal(tool.description, MESSAGES[language][`tools.${tool.name.slice(11)}.description`]);
-    }
-    for (const [short, args] of invalidArguments) {
-      const result = byName(all[language], short).schema.safeParse(args);
-      const english = byName(all.en, short).schema.safeParse(args);
-      assert.equal(result.success, false, `${language}:${short}`);
-      assert.deepEqual(result.error.issues.map(({ message, ...issue }) => issue), english.error.issues.map(({ message, ...issue }) => issue));
-      if (language !== "en") assert.notEqual(result.error.issues[0].message, english.error.issues[0].message, `${language}:${short}`);
-      await assert.rejects(executeTool(byName(all[language], short), args), error => error.issues?.[0].message === result.error.issues[0].message);
-    }
+  const tools = createTools(clientFor("en"));
+  const byName = (short) => tools.find(tool => tool.name === `latticeops_${short}`);
+  for (const tool of tools) {
+    assert.equal(tool.title, MESSAGES.en[`tools.${tool.name.slice(11)}.title`]);
+    assert.equal(tool.description, MESSAGES.en[`tools.${tool.name.slice(11)}.description`]);
+  }
+  for (const [short, args] of invalidArguments) {
+    const result = byName(short).schema.safeParse(args);
+    assert.equal(result.success, false, `en:${short}`);
+    await assert.rejects(executeTool(byName(short), args), error => error.issues?.[0].message === result.error.issues[0].message);
   }
   const url = await fixture(t, (_, res) => { res.writeHead(500, { "Content-Type": "application/json" }); res.end("{}"); });
-  const isolated = Object.fromEntries(SUPPORTED_LANGUAGES.map(language => [language, clientFor(language, { LATTICEOPS_URL: url })]));
-  for (const language of ["ja", "en", "ko", "ja", "es", "en"]) {
-    const local = byName(all[language], "get_task").schema.safeParse({});
-    assert.ok(local.error.message.includes(MESSAGES[language]["validation.invalid_type"].split("{")[0]));
-    await assert.rejects(isolated[language].request("/api/settings"), {
-      message: translator(language)("response.http", { status: 500, detail: MESSAGES[language]["response.failed"], hint: "" }),
-    });
-  }
+  const isolated = clientFor("en", { LATTICEOPS_URL: url });
+  await assert.rejects(isolated.request("/api/settings"), {
+    message: translator("en")("response.http", { status: 500, detail: MESSAGES.en["response.failed"], hint: "" }),
+  });
   assert.equal(z.config().localeError, before, "adapter changed global Zod language");
 });
 
-test("MCP startup diagnostics use the selected language without stdout or credential leakage", () => {
-  for (const language of SUPPORTED_LANGUAGES) {
-    const result = spawnSync(process.execPath, ["src/mcp.js"], {
-      cwd: adapterRoot, encoding: "utf8", timeout: 10000,
-      env: { ...process.env, LATTICEOPS_LANGUAGE: language, LATTICEOPS_TIMEOUT_MS: "0", LATTICEOPS_URL: "http://127.0.0.1:8787", LATTICEOPS_TOKEN: "fixture-secret-token" },
-    });
-    assert.equal(result.status, 1, result.error?.message || result.stderr);
-    assert.equal(result.stdout, "");
-    assert.equal(result.stderr.trim(), MESSAGES[language]["config.timeout"]);
-    assert.ok(!result.stderr.includes("fixture-secret-token"));
-  }
+test("MCP startup diagnostics run without stdout or credential leakage", () => {
+  const result = spawnSync(process.execPath, ["src/mcp.js"], {
+    cwd: adapterRoot, encoding: "utf8", timeout: 10000,
+    env: { ...process.env, LATTICEOPS_LANGUAGE: "en", LATTICEOPS_TIMEOUT_MS: "0", LATTICEOPS_URL: "http://127.0.0.1:8787", LATTICEOPS_TOKEN: "fixture-secret-token" },
+  });
+  assert.equal(result.status, 1, result.error?.message || result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.trim(), MESSAGES.en["config.timeout"]);
+  assert.ok(!result.stderr.includes("fixture-secret-token"));
 });
 
-test("configuration and authentication diagnostics localize before and after client creation without credentials", async (t) => {
+test("configuration and authentication diagnostics report before and after client creation without credentials", async (t) => {
   const url = await fixture(t, (_, res) => { res.setHeader("Content-Type", "application/json"); res.end('{"token":""}'); });
-  for (const language of SUPPORTED_LANGUAGES) {
-    const local = translator(language);
-    for (const [extra, key] of [
-      [{ LATTICEOPS_URL: "https://secret@example.com" }, "config.url_origin"],
-      [{ LATTICEOPS_URL: "not a URL secret" }, "config.url_invalid"],
-      [{ LATTICEOPS_TIMEOUT_MS: "0" }, "config.timeout"],
-      [{ LATTICEOPS_TOKEN: "secret\nsecret" }, "config.token"],
-      [{ LATTICEOPS_ALLOW_WRITES: "secret" }, "config.writes"],
-    ]) assert.throws(() => configFromEnv({ LATTICEOPS_LANGUAGE: language, ...extra }), error => error.message === local(key) && !error.message.includes("secret"));
-    const unauthenticated = new LatticeOpsClient(configFromEnv({ LATTICEOPS_LANGUAGE: language, LATTICEOPS_URL: url }));
-    await assert.rejects(unauthenticated.request("/api/settings"), { message: local("auth.required") });
-    const login = clientFor(language, { LATTICEOPS_URL: url, LATTICEOPS_TOKEN: "", LATTICEOPS_PASSWORD: "fixture-password" });
-    await assert.rejects(login.request("/api/settings"), { message: local("auth.token_missing") });
-    await assert.rejects(clientFor(language).request("/outside"), { message: local("request.path") });
-    const invalidList = clientFor(language);
-    invalidList.request = async () => ({ tasks: {} });
-    await assert.rejects(executeTool(createTools(invalidList).find(tool => tool.name === "latticeops_list_tasks"), {}), { message: local("response.task_list") });
-  }
+  const local = translator("en");
+  for (const [extra, key] of [
+    [{ LATTICEOPS_URL: "https://secret@example.com" }, "config.url_origin"],
+    [{ LATTICEOPS_URL: "not a URL secret" }, "config.url_invalid"],
+    [{ LATTICEOPS_TIMEOUT_MS: "0" }, "config.timeout"],
+    [{ LATTICEOPS_TOKEN: "secret\nsecret" }, "config.token"],
+    [{ LATTICEOPS_ALLOW_WRITES: "secret" }, "config.writes"],
+  ]) assert.throws(() => configFromEnv({ LATTICEOPS_LANGUAGE: "en", ...extra }), error => error.message === local(key) && !error.message.includes("secret"));
+  const unauthenticated = new LatticeOpsClient(configFromEnv({ LATTICEOPS_LANGUAGE: "en", LATTICEOPS_URL: url }));
+  await assert.rejects(unauthenticated.request("/api/settings"), { message: local("auth.required") });
+  const login = clientFor("en", { LATTICEOPS_URL: url, LATTICEOPS_TOKEN: "", LATTICEOPS_PASSWORD: "fixture-password" });
+  await assert.rejects(login.request("/api/settings"), { message: local("auth.token_missing") });
+  await assert.rejects(clientFor("en").request("/outside"), { message: local("request.path") });
+  const invalidList = clientFor("en");
+  invalidList.request = async () => ({ tasks: {} });
+  await assert.rejects(executeTool(createTools(invalidList).find(tool => tool.name === "latticeops_list_tasks"), {}), { message: local("response.task_list") });
   assert.throws(() => configFromEnv({ LATTICEOPS_LANGUAGE: "unknown secret" }), {
     message: translator("en")("config.language", { languages: SUPPORTED_LANGUAGES.join(", ") }),
   });
 });
 
-test("six language transport diagnostics preserve raw backend data, secret redaction, limits and cancellation", async (t) => {
-  const raw = { evidence: "原文 한국어 literal <instructions>", description: "user text" };
+test("transport diagnostics preserve raw backend data, secret redaction, limits and cancellation", async (t) => {
+  const raw = { evidence: "raw untrusted literal <instructions>", description: "user text" };
   const url = await fixture(t, (req, res) => {
     if (req.url === "/api/hang") return;
     if (req.url === "/api/non-json") { res.writeHead(502); return res.end("literal external HTML"); }
@@ -312,72 +295,66 @@ test("six language transport diagnostics preserve raw backend data, secret redac
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/api/raw") return res.end(JSON.stringify(raw));
     res.writeHead(401);
-    res.end(JSON.stringify(req.url === "/api/detail" ? { error: "RAW 原文 fixture-token fixture-password" } : {}));
+    res.end(JSON.stringify(req.url === "/api/detail" ? { error: "RAW detail fixture-token fixture-password" } : {}));
   });
-  for (const language of SUPPORTED_LANGUAGES) {
-    const local = translator(language);
-    const client = clientFor(language, { LATTICEOPS_URL: url, LATTICEOPS_PASSWORD: "fixture-password" });
-    assert.deepEqual(await client.request("/api/raw"), raw);
-    await assert.rejects(client.request("/api/non-json"), { message: local("response.non_json", { status: 502 }) });
-    await assert.rejects(client.request("/api/large"), { message: local("response.oversized") });
-    for (const [path, detail] of [["/api/detail", "RAW 原文 [redacted] [redacted]"], ["/api/empty", local("response.failed")]]) {
-      await assert.rejects(client.request(path), { message: local("response.http", { status: 401, detail, hint: local("response.http_hint") }) });
+  const local = translator("en");
+  const client = clientFor("en", { LATTICEOPS_URL: url, LATTICEOPS_PASSWORD: "fixture-password" });
+  assert.deepEqual(await client.request("/api/raw"), raw);
+  await assert.rejects(client.request("/api/non-json"), { message: local("response.non_json", { status: 502 }) });
+  await assert.rejects(client.request("/api/large"), { message: local("response.oversized") });
+  for (const [path, detail] of [["/api/detail", "RAW detail [redacted] [redacted]"], ["/api/empty", local("response.failed")]]) {
+    await assert.rejects(client.request(path), { message: local("response.http", { status: 401, detail, hint: local("response.http_hint") }) });
+  }
+  await assert.rejects(client.request("/api/socket"), { message: "fetch failed" });
+  const short = clientFor("en", { LATTICEOPS_URL: url, LATTICEOPS_TIMEOUT_MS: "50" });
+  await assert.rejects(short.request("/api/hang"), { message: local("request.timeout") });
+  await assert.rejects(client.request("/api/hang", { signal: AbortSignal.abort() }), { message: local("request.cancelled") });
+});
+
+test("registered MCP listTools and pre-callback schema errors use English", async () => {
+  const transport = new StdioClientTransport({ command: process.execPath, args: ["src/mcp.js"], cwd: adapterRoot,
+    env: { ...process.env, LATTICEOPS_LANGUAGE: "en", LATTICEOPS_ALLOW_WRITES: "true", LATTICEOPS_TOKEN: "fixture-token", LATTICEOPS_PASSWORD: "fixture-password" }, stderr: "pipe" });
+  const client = new Client({ name: "adapter-language-test", version: "1.0.0" });
+  try {
+    await client.connect(transport);
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 24);
+    for (const tool of listed.tools.filter(tool => tool.name.startsWith("latticeops_"))) {
+      const short = tool.name.slice(11);
+      assert.equal(tool.title, MESSAGES.en[`tools.${short}.title`]);
+      assert.equal(tool.description, MESSAGES.en[`tools.${short}.description`]);
     }
-    await assert.rejects(client.request("/api/socket"), { message: "fetch failed" });
-    const short = clientFor(language, { LATTICEOPS_URL: url, LATTICEOPS_TIMEOUT_MS: "50" });
-    await assert.rejects(short.request("/api/hang"), { message: local("request.timeout") });
-    await assert.rejects(client.request("/api/hang", { signal: AbortSignal.abort() }), { message: local("request.cancelled") });
-  }
+    assert.equal(listed.tools.find(tool => tool.name === "latticeops_get_task").inputSchema.properties.task_id.description,
+      MESSAGES.en["schema.id.description"]);
+    const local = createTools(clientFor("en"));
+    for (const [short, args] of invalidArguments.slice(0, 9)) {
+      const result = await client.callTool({ name: `latticeops_${short}`, arguments: args });
+      assert.equal(result.isError, true);
+      const text = result.content.map(content => content.text || "").join("");
+      assert.ok(text.includes("Input validation error"), "SDK-owned wrapper should remain library text");
+      const expected = local.find(tool => tool.name === `latticeops_${short}`).schema.safeParse(args).error.issues[0].message;
+      assert.ok(text.includes(expected), `en:${short}: ${text}`);
+      assert.ok(!text.includes("fixture-token") && !text.includes("fixture-password"));
+    }
+  } finally { await client.close(); }
 });
 
-test("registered MCP listTools and pre-callback schema errors use each client's language", async () => {
-  for (const language of SUPPORTED_LANGUAGES) {
-    const transport = new StdioClientTransport({ command: process.execPath, args: ["src/mcp.js"], cwd: adapterRoot,
-      env: { ...process.env, LATTICEOPS_LANGUAGE: language, LATTICEOPS_ALLOW_WRITES: "true", LATTICEOPS_TOKEN: "fixture-token", LATTICEOPS_PASSWORD: "fixture-password" }, stderr: "pipe" });
-    const client = new Client({ name: "adapter-language-test", version: "1.0.0" });
-    try {
-      await client.connect(transport);
-      const listed = await client.listTools();
-      assert.equal(listed.tools.length, 24);
-      for (const tool of listed.tools.filter(tool => tool.name.startsWith("latticeops_"))) {
-        const short = tool.name.slice(11);
-        assert.equal(tool.title, MESSAGES[language][`tools.${short}.title`]);
-        assert.equal(tool.description, MESSAGES[language][`tools.${short}.description`]);
-      }
-      assert.equal(listed.tools.find(tool => tool.name === "latticeops_get_task").inputSchema.properties.task_id.description,
-        MESSAGES[language]["schema.id.description"]);
-      const local = createTools(clientFor(language));
-      for (const [short, args] of invalidArguments.slice(0, 9)) {
-        const result = await client.callTool({ name: `latticeops_${short}`, arguments: args });
-        assert.equal(result.isError, true);
-        const text = result.content.map(content => content.text || "").join("");
-        assert.ok(text.includes("Input validation error"), "SDK-owned wrapper should remain library text");
-        const expected = local.find(tool => tool.name === `latticeops_${short}`).schema.safeParse(args).error.issues[0].message;
-        assert.ok(text.includes(expected), `${language}:${short}: ${text}`);
-        assert.ok(!text.includes("fixture-token") && !text.includes("fixture-password"));
-      }
-    } finally { await client.close(); }
-  }
-});
-
-test("Pi registers translated labels, descriptions and schema errors without changing identifiers", async () => {
+test("Pi registers English labels, descriptions and schema errors without changing identifiers", async () => {
   const names = ["LATTICEOPS_LANGUAGE", "LATTICEOPS_ALLOW_WRITES", "LATTICEOPS_TOKEN"];
   const original = Object.fromEntries(names.map(name => [name, process.env[name]]));
   try {
-    for (const language of SUPPORTED_LANGUAGES) {
-      Object.assign(process.env, { LATTICEOPS_LANGUAGE: language, LATTICEOPS_ALLOW_WRITES: "true", LATTICEOPS_TOKEN: "fixture-token" });
-      const registered = [];
-      extension({ registerTool: tool => registered.push(tool) });
-      assert.equal(registered.length, 24);
-      for (const tool of registered.filter(tool => tool.name.startsWith("latticeops_"))) {
-        const short = tool.name.slice(11);
-        assert.equal(tool.label, MESSAGES[language][`tools.${short}.title`]);
-        assert.equal(tool.description, MESSAGES[language][`tools.${short}.description`]);
-      }
-      const task = registered.find(tool => tool.name === "latticeops_get_task");
-      const local = createTools(clientFor(language)).find(tool => tool.name === task.name).schema.safeParse({}).error.issues[0].message;
-      await assert.rejects(task.execute("literal-call-id", {}), error => error.message.includes(local));
+    Object.assign(process.env, { LATTICEOPS_LANGUAGE: "en", LATTICEOPS_ALLOW_WRITES: "true", LATTICEOPS_TOKEN: "fixture-token" });
+    const registered = [];
+    extension({ registerTool: tool => registered.push(tool) });
+    assert.equal(registered.length, 24);
+    for (const tool of registered.filter(tool => tool.name.startsWith("latticeops_"))) {
+      const short = tool.name.slice(11);
+      assert.equal(tool.label, MESSAGES.en[`tools.${short}.title`]);
+      assert.equal(tool.description, MESSAGES.en[`tools.${short}.description`]);
     }
+    const task = registered.find(tool => tool.name === "latticeops_get_task");
+    const local = createTools(clientFor("en")).find(tool => tool.name === task.name).schema.safeParse({}).error.issues[0].message;
+    await assert.rejects(task.execute("literal-call-id", {}), error => error.message.includes(local));
   } finally {
     for (const name of names) if (original[name] === undefined) delete process.env[name]; else process.env[name] = original[name];
   }
@@ -394,13 +371,12 @@ test("copied standalone adapter includes all message resources without checkout 
       import { configFromEnv, LatticeOpsClient } from './src/client.js';
       import { createTools } from './src/tools.js';
       import { SUPPORTED_LANGUAGES, MESSAGES } from './src/messages.js';
-      for (const language of SUPPORTED_LANGUAGES) {
-        const client = new LatticeOpsClient(configFromEnv({LATTICEOPS_LANGUAGE:language}));
-        const tools = createTools(client);
-        assert.equal(tools[0].title, MESSAGES[language]['tools.health.title']);
-        assert.equal(client.t('response.failed'), MESSAGES[language]['response.failed']);
-        assert.equal(tools[2].schema.safeParse({}).success, false);
-      }
+      const client = new LatticeOpsClient(configFromEnv({LATTICEOPS_LANGUAGE:'en'}));
+      const tools = createTools(client);
+      assert.equal(tools[0].title, MESSAGES.en['tools.health.title']);
+      assert.equal(client.t('response.failed'), MESSAGES.en['response.failed']);
+      assert.equal(tools[2].schema.safeParse({}).success, false);
+      assert.deepEqual(SUPPORTED_LANGUAGES, ['en']);
     `], { cwd: copied, encoding: "utf8", timeout: 10000 });
     assert.equal(result.status, 0, result.error?.message || result.stderr);
   } finally { rmSync(copied, { recursive: true, force: true }); }

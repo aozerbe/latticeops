@@ -41,7 +41,7 @@ type AskUserFunc func(ctx context.Context, q Question) Answer
 func NewAskUserQuestion(ask AskUserFunc) CoreTool {
 	return Build(Spec{
 		Name:        "AskUserQuestion",
-		Description: "Asks the user one or more multiple-choice questions and returns their answers. Use it when you genuinely need the user to decide between options to proceed — not for things you can determine yourself or sensible defaults.",
+		Description: "Asks the user one or more multiple-choice questions and returns their answers. Use it when you genuinely need the user to decide between options to proceed — not for things you can determine yourself or sensible defaults.\nUsage:\n1) Call only when blocked on an operator choice; provide 2-4 concise options per question.\n2) Example: {\"questions\":[{\"header\":\"Scope\",\"question\":\"Scan staging too?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
 		Prompt:      "Provide each question with a short header, the question text, and 2-4 concise options (label + one-line description). Set multiSelect when several options may apply. Ask only when blocked on a decision that is the user's to make.",
 		Schema: map[string]any{
 			"type": "object",

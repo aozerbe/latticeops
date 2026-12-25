@@ -53,7 +53,7 @@ func (s *TodoStore) set(items []Todo) {
 func (s *TodoStore) Tool() CoreTool {
 	return Build(Spec{
 		Name:        "TodoWrite",
-		Description: "Records and updates a structured todo list for the current task. Use it to plan multi-step work and to mark progress — replace the whole list each call, marking exactly one item in_progress while working.",
+		Description: "Records and updates a structured todo list for the current task. Use it to plan multi-step work and to mark progress — replace the whole list each call, marking exactly one item in_progress while working.\nUsage:\n1) Call when tracking multi-step tasks; pass the full updated todos array each time.\n2) Example: {\"todos\":[{\"content\":\"Check auth\",\"status\":\"in_progress\"}]}",
 		Prompt:      "status is one of: pending, in_progress, completed. Keep the list current: mark a task completed as soon as it's done; don't batch completions.",
 		Schema: map[string]any{
 			"type": "object",

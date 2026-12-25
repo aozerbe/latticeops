@@ -8,6 +8,8 @@ func TestValidateProxyURL(t *testing.T) {
 		"https://proxy.example.com:3128",
 		"socks5://10.0.0.1:1080",
 		"socks5://user:pass@10.0.0.1:1080",
+		"socks5h://10.0.0.1:1080",
+		"socks5h://user:pass@10.0.0.1:1080",
 	}
 	for _, raw := range ok {
 		if _, err := ValidateProxyURL(raw); err != nil {
@@ -18,11 +20,31 @@ func TestValidateProxyURL(t *testing.T) {
 		"127.0.0.1:8080",         // no scheme
 		"ftp://host:21",          // unsupported scheme
 		"http://",                // no host
+		"http://:8080",           // no hostname
 		"socks4://10.0.0.1:1080", // unsupported scheme
 	}
 	for _, raw := range bad {
 		if _, err := ValidateProxyURL(raw); err == nil {
 			t.Errorf("ValidateProxyURL(%q) expected error, got nil", raw)
+		}
+	}
+	portless := []struct {
+		raw  string
+		want string
+	}{
+		{"http://127.0.0.1", "127.0.0.1:80"},
+		{"https://proxy.example.com", "proxy.example.com:443"},
+		{"socks5://10.0.0.1", "10.0.0.1:1080"},
+		{"socks5h://[::1]", "[::1]:1080"},
+	}
+	for _, tc := range portless {
+		u, err := ValidateProxyURL(tc.raw)
+		if err != nil {
+			t.Errorf("ValidateProxyURL(%q) unexpected error: %v", tc.raw, err)
+			continue
+		}
+		if u.Host != tc.want {
+			t.Errorf("ValidateProxyURL(%q).Host = %q, want %q", tc.raw, u.Host, tc.want)
 		}
 	}
 }

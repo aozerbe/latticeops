@@ -192,7 +192,10 @@ export default function LogsPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-3">
-      <div>
+      <div className="border-l-2 border-cyan-500 pl-3">
+        <p className="font-mono text-[11px] uppercase tracking-widest text-cyan-600 dark:text-cyan-400">
+          {"//"} RUNTIME_LOGS
+        </p>
         <h1 className="font-semibold text-xl tracking-tight">{swt("interface.m1438")}</h1>
         <p className="text-muted-foreground text-sm">{swt("interface.m1439")}</p>
       </div>

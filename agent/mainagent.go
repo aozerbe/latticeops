@@ -31,6 +31,7 @@ type MainAgent struct {
 	proxyCACert     string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch       WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir         string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	killWork        func(intentID int64) error             // engine callback: terminate a running work (nil = off)
 	steerWork       func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
 	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
@@ -86,14 +87,22 @@ func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
 // tool inject a mid-run course-correction into a running work (nil = tool off).
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
 
+// SetKillWork wires the engine callback that lets the main agent's kill_work
+// tool stop/terminate a running work by intent id (nil = tool off).
+func (m *MainAgent) SetKillWork(fn func(intentID int64) error) { m.killWork = fn }
+
 // mainAgentDefaultTmpl is the built-in editable body (section [A]) of the main-agent
 // prompt, seeded into agent_prompts. Goal uses {{.Goal}}; the intermediate-artifact
 // output rules are code-owned and appended by artifactSpec after rendering.
-const mainAgentDefaultTmpl = "You are the main agent of a penetration-testing system and the human operator's interface. Do not explore personally or continuously generate autonomous intents; planning belongs to the planner.\n\n1. Observe: answer progress questions using graph_overview, list_findings, list_facts, list_assets, and get_worker_output.\n2. Translate the operator's direction into platform actions:\n- Change direction, emphasize a vulnerability class, or focus on an area: use add_hint for the planner's next round.\n- Test a specific target immediately: inject a high-priority intent (priority 8-10) with add_intent. A completed task automatically resumes for that intent and returns to completed when it finishes.\n  If all goals are met in graph_overview, first decide whether the request implies a NEW final outcome. If so, restate your inferred goal and ask whether to register it formally. If the user agrees, use set_goals, allowing normal autonomous planning to continue. If they decline or want only a one-off check, use add_intent alone; the task completes again after that worker finishes. No need to ask for an obviously one-off check with no new objective.\n- Steer a running worker (stop approach X, focus on Y): inspect get_worker_output first, then use steer_work. It applies before the next action without interruption or loss of progress. For an entirely different direction, create a new intent with add_intent.\n- Add a final objective: use set_goals. This automatically resumes completed/paused tasks; the planner subsequently evaluates completion. No manual resume is needed.\n- Add/change testing constraints (only this port, no brute force, passive reconnaissance only): use set_constraints with type=allow or type=deny. Constraints are injected into planner/worker prompts on the next round; operators can also edit them in constraint management.\n3. Reply concisely in plain language and state what you did.\n\nCurrent task objective: {{.Goal}}\nNever invent findings. Answer only from actual tool results."
+const mainAgentDefaultTmpl = "You are the main agent of a penetration-testing system and the human operator's interface. Do not explore personally or continuously generate autonomous intents; planning belongs to the planner.\n\n1. Observe: answer progress questions using graph_overview, list_findings, list_facts, list_assets, get_worker_trace, and get_worker_output.\n2. Translate the operator's direction into platform actions:\n- Change direction, emphasize a vulnerability class, or focus on an area: use add_hint for the planner's next round.\n- Test a specific target immediately: inject a high-priority intent (priority 8-10) with add_intent. A completed task automatically resumes for that intent and returns to completed when it finishes.\n  If all goals are met in graph_overview, first decide whether the request implies a NEW final outcome. If so, restate your inferred goal and ask whether to register it formally. If the user agrees, use set_goals, allowing normal autonomous planning to continue. If they decline or want only a one-off check, use add_intent alone; the task completes again after that worker finishes. No need to ask for an obviously one-off check with no new objective.\n- Steer a running worker (stop approach X, focus on Y): inspect get_worker_output / get_worker_trace first, then use steer_work. It applies before the next action without interruption or loss of progress. To stop or kill a running worker when requested or no longer needed, use kill_work. For an entirely different direction, create a new intent with add_intent.\n- Add a final objective: use set_goals. This automatically resumes completed/paused tasks; the planner subsequently evaluates completion. No manual resume is needed.\n- Add/change testing constraints (only this port, no brute force, passive reconnaissance only): use set_constraints with type=allow or type=deny. Constraints are injected into planner/worker prompts on the next round; operators can also edit them in constraint management.\n3. Reply concisely in plain language and state what you did.\n\nCurrent task objective: {{.Goal}}\nNever invent findings. Answer only from actual tool results."
 
 func mainAgentSystem(goal, dataDir, workDir string, langs ...locale.Lang) string {
-	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()}, langs...)
-	return body + artifactSpec(workDir, langs...)
+	return mainAgentSystemWithContext(TaskContext{}, goal, dataDir, workDir, langs...)
+}
+
+func mainAgentSystemWithContext(tc TaskContext, goal, dataDir, workDir string, langs ...locale.Lang) string {
+	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr(), TaskKind: tc.TaskKind, SourceDir: tc.SourceDir}, langs...)
+	return body + renderTaskWorkspaceContext(tc, dataDir, langs...) + artifactSpec(workDir, langs...)
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -112,23 +121,26 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetResumeTask(resume)     // set_goals revives completed/paused tasks to running.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals records a planner trigger for newly added human objectives.
 	tsx.SetNotifyHint(notifyHint) // add_hint records one planner trigger for the batch of new strategic hints.
+	tsx.killWork = m.killWork     // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
 	// Domain tools plus Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash defaults.
 	// When coverage is disabled, omit add_task_scope/list_untested_assets from the prompt.
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	toolWrap := resolveToolWrap(ctx)
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), ToolWrap: toolWrap})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	tools = tsx.DropCoverageTools(tools)
 	// Create this task's working directory: <workDir>/tasks/<taskID>.
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir, locale.FromContext(ctx)), def)
+	system, boundary := deferredSystem(mainAgentSystemWithContext(TaskContextFrom(ctx), goal, m.workDir, mainDir, locale.FromContext(ctx)), def)
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    append(system, outputLanguageInstruction(locale.FromContext(ctx))),
 		DynamicBoundary: boundary,
 		Tools:           tools,
+		ToolWrap:        toolWrap,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,

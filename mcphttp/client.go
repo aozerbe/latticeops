@@ -65,6 +65,7 @@ type Client struct {
 	http    *http.Client
 
 	mu        sync.Mutex
+	reinitMu  sync.Mutex
 	nextID    int
 	sessionID string
 
@@ -93,6 +94,24 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+func newHTTPTransport(insecure bool) *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	if insecure {
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{}
+		} else {
+			tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+		}
+		tr.TLSClientConfig.InsecureSkipVerify = true
+	}
+	return tr
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
@@ -102,9 +121,9 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{Timeout: 120 * time.Second}
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	hc := &http.Client{
+		Timeout:   120 * time.Second,
+		Transport: newHTTPTransport(insecure),
 	}
 	c := &Client{
 		server:   server,
@@ -127,10 +146,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{} // the SSE stream is intentionally long-lived.
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	}
+	hc := &http.Client{Transport: newHTTPTransport(insecure)} // the SSE stream is intentionally long-lived.
 	streamCtx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
@@ -192,42 +208,106 @@ func readSSEEndpoint(ctx context.Context, r *bufio.Reader, base string, closer i
 		case <-done:
 		}
 	}()
+	eventType := ""
+	var dataBuf strings.Builder
+	resolveEndpoint := func() (string, bool, error) {
+		if dataBuf.Len() == 0 {
+			eventType = ""
+			return "", false, nil
+		}
+		ev := eventType
+		candidate := strings.TrimSpace(dataBuf.String())
+		eventType = ""
+		dataBuf.Reset()
+		if candidate == "" {
+			return "", false, nil
+		}
+		if ev != "" && ev != "endpoint" {
+			return "", false, nil
+		}
+		u, err := url.Parse(candidate)
+		if err != nil {
+			return "", false, locale.Errorf("mcp sse endpoint URL: %w", err)
+		}
+		if !u.IsAbs() {
+			b, err := url.Parse(base)
+			if err != nil {
+				return "", false, err
+			}
+			candidate = b.ResolveReference(u).String()
+		}
+		return candidate, true, nil
+	}
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
+			if candidate, ok, rerr := resolveEndpoint(); rerr != nil {
+				return "", rerr
+			} else if ok {
+				return candidate, nil
+			}
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
 			return "", locale.Errorf("mcp sse endpoint: %w", err)
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		candidate := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if candidate == "" {
-			continue
-		}
-		u, err := url.Parse(candidate)
-		if err != nil {
-			return "", locale.Errorf("mcp sse endpoint URL: %w", err)
-		}
-		if !u.IsAbs() {
-			b, err := url.Parse(base)
-			if err != nil {
-				return "", err
+		if line == "" {
+			if candidate, ok, rerr := resolveEndpoint(); rerr != nil {
+				return "", rerr
+			} else if ok {
+				return candidate, nil
 			}
-			candidate = b.ResolveReference(u).String()
+			continue
 		}
-		return candidate, nil
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
 	}
 }
 
 func (c *Client) readLegacySSE(r *bufio.Reader) {
 	defer close(c.streamDone)
+	eventType := ""
+	var dataBuf strings.Builder
+	flush := func() {
+		if dataBuf.Len() == 0 {
+			eventType = ""
+			return
+		}
+		ev := eventType
+		payload := dataBuf.String()
+		eventType = ""
+		dataBuf.Reset()
+		if ev != "" && ev != "message" {
+			return
+		}
+		var response rpcResponse
+		if err := json.Unmarshal([]byte(strings.TrimSpace(payload)), &response); err != nil || response.ID == 0 {
+			return
+		}
+		c.pendingMu.Lock()
+		ch := c.pending[response.ID]
+		delete(c.pending, response.ID)
+		c.pendingMu.Unlock()
+		if ch != nil {
+			ch <- &response
+		}
+	}
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
+			flush()
 			if !errors.Is(err, context.Canceled) {
 				select {
 				case c.streamErr <- err:
@@ -237,19 +317,22 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 			return
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if !strings.HasPrefix(line, "data:") {
+		if line == "" {
+			flush()
 			continue
 		}
-		var response rpcResponse
-		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &response); err != nil || response.ID == 0 {
+		if strings.HasPrefix(line, ":") {
 			continue
 		}
-		c.pendingMu.Lock()
-		ch := c.pending[response.ID]
-		delete(c.pending, response.ID)
-		c.pendingMu.Unlock()
-		if ch != nil {
-			ch <- &response
+		if strings.HasPrefix(line, "event:") {
+			eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		}
 	}
 }
@@ -269,20 +352,36 @@ func (c *Client) initialize(ctx context.Context) error {
 	return c.notify(ctx, "notifications/initialized", map[string]any{})
 }
 
-// Tools lists the server's tools and adapts them to CoreTools.
+// Tools lists the server's tools (following nextCursor pagination) and adapts them to CoreTools.
 func (c *Client) Tools(ctx context.Context) ([]actool.CoreTool, error) {
-	raw, err := c.call(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		return nil, err
+	var all []remoteTool
+	cursor := ""
+	seenCursors := map[string]bool{}
+	for page := 0; page < 100; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		raw, err := c.call(ctx, "tools/list", params)
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Tools      []remoteTool `json:"tools"`
+			NextCursor string       `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return nil, err
+		}
+		all = append(all, res.Tools...)
+		if res.NextCursor == "" || seenCursors[res.NextCursor] {
+			break
+		}
+		seenCursors[res.NextCursor] = true
+		cursor = res.NextCursor
 	}
-	var res struct {
-		Tools []remoteTool `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, err
-	}
-	out := make([]actool.CoreTool, 0, len(res.Tools))
-	for _, rt := range res.Tools {
+	out := make([]actool.CoreTool, 0, len(all))
+	for _, rt := range all {
 		out = append(out, c.wrap(rt))
 	}
 	return out, nil
@@ -294,10 +393,66 @@ type remoteTool struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
+type contentBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data"`
+	Resource *struct {
+		URI      string `json:"uri"`
+		MimeType string `json:"mimeType"`
+		Text     string `json:"text"`
+		Blob     string `json:"blob"`
+	} `json:"resource"`
+}
+
+func formatContentBlocks(blocks []contentBlock) string {
+	parts := make([]string, 0, len(blocks))
+	for _, blk := range blocks {
+		switch blk.Type {
+		case "text", "":
+			if blk.Text != "" {
+				parts = append(parts, blk.Text)
+			}
+		case "image":
+			mime := blk.MimeType
+			if mime == "" {
+				mime = "image"
+			}
+			parts = append(parts, fmt.Sprintf("[image %s (%d bytes base64)]", mime, len(blk.Data)))
+		case "audio":
+			mime := blk.MimeType
+			if mime == "" {
+				mime = "audio"
+			}
+			parts = append(parts, fmt.Sprintf("[audio %s (%d bytes base64)]", mime, len(blk.Data)))
+		case "resource":
+			if blk.Resource != nil {
+				if blk.Resource.Text != "" {
+					if blk.Resource.URI != "" {
+						parts = append(parts, fmt.Sprintf("[resource %s]\n%s", blk.Resource.URI, blk.Resource.Text))
+					} else {
+						parts = append(parts, blk.Resource.Text)
+					}
+				} else {
+					parts = append(parts, fmt.Sprintf("[resource %s (%s, %d bytes base64)]", blk.Resource.URI, blk.Resource.MimeType, len(blk.Resource.Blob)))
+				}
+			}
+		default:
+			if blk.Text != "" {
+				parts = append(parts, blk.Text)
+			} else {
+				parts = append(parts, fmt.Sprintf("[%s content]", blk.Type))
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 	schema := rt.InputSchema
 	if schema == nil {
-		schema = map[string]any{"type": "object"}
+		schema = map[string]any{"type": "object", "properties": map[string]any{}}
 	}
 	full := ToolName(c.server, rt.Name)
 	return actool.Build(actool.Spec{
@@ -320,22 +475,13 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
 			var res struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				IsError bool `json:"isError"`
+				Content []contentBlock `json:"content"`
+				IsError bool           `json:"isError"`
 			}
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			parts := make([]string, 0, len(res.Content))
-			for _, blk := range res.Content {
-				if blk.Text != "" {
-					parts = append(parts, blk.Text)
-				}
-			}
-			text := strings.Join(parts, "\n")
+			text := formatContentBlocks(res.Content)
 			// Like built-in/custom tools, Capture truncates long output using the
 			// session MaxOutputChars (default 30000). With ToolOutputDir configured,
 			// spill the full result to disk and retain a head plus pointer in context.
@@ -349,28 +495,25 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 // from Tools(), this bypasses the agent permission (AskUser) layer — it is meant
 // for backend batch jobs (e.g. asset sync) that call MCP tools programmatically.
 func (c *Client) Call(ctx context.Context, tool string, args any) (string, error) {
+	if args == nil {
+		args = map[string]any{}
+	}
 	raw, err := c.call(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
 	if err != nil {
 		return "", err
 	}
 	var res struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		IsError bool `json:"isError"`
+		Content []contentBlock `json:"content"`
+		IsError bool           `json:"isError"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return "", locale.Errorf("bad MCP response: %w", err)
 	}
-	var text strings.Builder
-	for _, blk := range res.Content {
-		text.WriteString(blk.Text)
-	}
+	text := formatContentBlocks(res.Content)
 	if res.IsError {
-		return text.String(), locale.Errorf("mcp tool %q error: %s", tool, text.String())
+		return text, locale.Errorf("mcp tool %q error: %s", tool, text)
 	}
-	return text.String(), nil
+	return text, nil
 }
 
 // Close terminates the MCP session best-effort (DELETE with the session id, per the
@@ -436,18 +579,46 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 
 // roundTrip POSTs one JSON-RPC frame. When expectResp is false (a notification) the
 // server replies 202 Accepted with no body. Otherwise the reply is parsed from JSON
-// or from an SSE stream, whichever the server chose.
+// or from an SSE stream, whichever the server chose. If a stateful Streamable HTTP
+// session expires (HTTP 404/410 with an existing Mcp-Session-Id), it re-initializes
+// once and retries the request.
 func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
 	if c.legacySSE {
 		return c.legacyRoundTrip(ctx, body, expectResp)
 	}
+	resp, status, usedSID, err := c.roundTripHTTP(ctx, body, expectResp)
+	if err != nil && usedSID != "" && (status == http.StatusNotFound || status == http.StatusGone) &&
+		body.Method != "initialize" && body.Method != "notifications/initialized" {
+		if c.reinitializeSession(ctx, usedSID) == nil {
+			resp, _, _, err = c.roundTripHTTP(ctx, body, expectResp)
+			return resp, err
+		}
+	}
+	return resp, err
+}
+
+func (c *Client) reinitializeSession(ctx context.Context, expiredSID string) error {
+	c.reinitMu.Lock()
+	defer c.reinitMu.Unlock()
+	c.mu.Lock()
+	curSID := c.sessionID
+	if curSID != "" && curSID != expiredSID {
+		c.mu.Unlock()
+		return nil // another goroutine already refreshed the session
+	}
+	c.sessionID = ""
+	c.mu.Unlock()
+	return c.initialize(ctx)
+}
+
+func (c *Client) roundTripHTTP(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, int, string, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -468,7 +639,7 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, sid, err
 	}
 	defer resp.Body.Close()
 
@@ -482,19 +653,20 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, locale.Errorf("mcp http %d: %s", resp.StatusCode, readSnippet(resp.Body))
+		return nil, resp.StatusCode, sid, locale.Errorf("mcp http %d: %s", resp.StatusCode, readSnippet(resp.Body))
 	}
 	if !expectResp {
-		return nil, nil // notification — no JSON-RPC body to parse
+		return nil, resp.StatusCode, sid, nil // notification — no JSON-RPC body to parse
 	}
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "text/event-stream") {
-		return parseSSE(resp.Body, body.ID)
+		parsed, perr := parseSSE(resp.Body, body.ID)
+		return parsed, resp.StatusCode, sid, perr
 	}
 	var out rpcResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, locale.Errorf("mcp: decode json response: %w", err)
+		return nil, resp.StatusCode, sid, locale.Errorf("mcp: decode json response: %w", err)
 	}
-	return &out, nil
+	return &out, resp.StatusCode, sid, nil
 }
 
 // legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST

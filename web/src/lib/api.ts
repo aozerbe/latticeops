@@ -5,9 +5,15 @@ import { localizedUrl, translate as swt } from "@/i18n/runtime";
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import { approvalFilterParams } from "@/lib/approval-filter";
 import type { ChatMention } from "@/lib/chat-mentions";
+import { saveBlob, saveResponse } from "@/lib/download";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
+import { normalizeVPNStatus } from "@/lib/vpn-status";
+
+export { normalizeVPNStatus };
+
 import type {
   ActiveFindingRetest,
   Activity,
@@ -65,6 +71,10 @@ import type {
   LLMRetryPolicy,
   LLMTask,
   LLMTestResult,
+  MasterCapabilities,
+  MasterMessageResponse,
+  MasterSession,
+  MasterSessionDetail,
   MCPServer,
   MCPTool,
   MissingSkill,
@@ -91,10 +101,12 @@ import type {
   TaskCategory,
   TaskConstraint,
   TaskGoal,
+  TaskKind,
   TaskLLMResolutions,
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
+  TaskWorkspace,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -106,6 +118,8 @@ import type {
   TrafficResp,
   UpdateCheck,
   UsageStats,
+  VPNStatus,
+  WorkspaceContext,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -201,6 +215,22 @@ export function sseUrl(path: string): string {
   return localizedUrl(token ? `${base}${path}${sep}token=${encodeURIComponent(token)}` : `${base}${path}`);
 }
 
+export function wsUrl(path: string): string {
+  let base = process.env.NEXT_PUBLIC_SSE_BASE ?? "";
+  if (base) {
+    base = base.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
+  } else if (typeof window !== "undefined") {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    base =
+      process.env.NODE_ENV !== "production"
+        ? `${proto}//${window.location.hostname}:8787`
+        : `${proto}//${window.location.host}`;
+  }
+  const token = getToken();
+  const sep = path.includes("?") ? "&" : "?";
+  return localizedUrl(token ? `${base}${path}${sep}token=${encodeURIComponent(token)}` : `${base}${path}`);
+}
+
 const get = <T>(p: string) => http<T>(p);
 const post = <T>(p: string, body?: unknown) =>
   http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
@@ -230,9 +260,9 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
 }
 
 function interceptPageQuery(page: number, size: number, filter: InterceptApprovalFilter) {
-  const query = new URLSearchParams({ page: String(page), size: String(size) });
-  if (filter.status) query.set("status", filter.status);
-  if (filter.decision_source) query.set("decision_source", filter.decision_source);
+  const query = approvalFilterParams(filter);
+  query.set("page", String(page));
+  query.set("size", String(size));
   return query.toString();
 }
 
@@ -256,6 +286,13 @@ export const api = {
     categoryId?: number;
     description: string;
     goal: string;
+    taskKind?: TaskKind;
+    sourceDir?: string;
+    constraints?: { kind: "allow" | "deny"; text: string }[];
+    scope?: string[];
+    destructiveAllowed?: boolean;
+    scannersAllowed?: boolean;
+    reviewPolicy?: string;
     llmProfileIds?: number[];
     sourceTaskIds?: string[];
     companyIds?: number[];
@@ -270,6 +307,13 @@ export const api = {
       category_id: input.categoryId ?? null,
       description: input.description,
       goal: input.goal,
+      ...(input.taskKind ? { task_kind: input.taskKind } : {}),
+      ...(input.sourceDir ? { source_dir: input.sourceDir } : {}),
+      ...(input.constraints && input.constraints.length > 0 ? { constraints: input.constraints } : {}),
+      ...(input.scope && input.scope.length > 0 ? { scope: input.scope } : {}),
+      ...(input.destructiveAllowed !== undefined ? { destructive_allowed: input.destructiveAllowed } : {}),
+      ...(input.scannersAllowed !== undefined ? { scanners_allowed: input.scannersAllowed } : {}),
+      ...(input.reviewPolicy ? { review_policy: input.reviewPolicy } : {}),
       llm_profile_ids: input.llmProfileIds ?? [],
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
@@ -361,6 +405,14 @@ export const api = {
       accepted: true;
       request_id: string;
     }>(`/tasks/${taskId}/intents/${intentId}/messages`, { message, request_id: requestId }),
+  steerWorker: (taskId: string, intentId: string, message: string, requestId: string) =>
+    post<{
+      id: number;
+      state: "running";
+      accepted: true;
+      mode: "steer";
+      request_id: string;
+    }>(`/tasks/${taskId}/intents/${intentId}/steer`, { message, request_id: requestId }),
   taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
   // Reopen unsuccessful blocked/exhausted/stopped intents so Workers reclaim and restart them.
   rerunIntent: (taskId: string, intentId: string) =>
@@ -438,6 +490,22 @@ export const api = {
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
   workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
+  workspaceContext: (path = "") =>
+    get<WorkspaceContext>(`/workspace/context?path=${encodeURIComponent(path)}`).then((r) => ({
+      path: r.path ?? path,
+      tasks: arr(r.tasks),
+      conversations: arr(r.conversations),
+      stats: r.stats ?? { file_count: 0, total_bytes: 0, binary_count: 0 },
+    })),
+  taskWorkspace: (id: string) =>
+    get<TaskWorkspace>(`/tasks/${encodeURIComponent(id)}/workspace`).then((r) => ({
+      task_id: r.task_id ?? id,
+      workspace_root: r.workspace_root ?? "",
+      source_dir: r.source_dir ?? "",
+      entries: arr(r.entries),
+      conversations: arr(r.conversations),
+      stats: r.stats ?? { file_count: 0, total_bytes: 0, binary_count: 0 },
+    })),
   workspaceWrite: (path: string, content: string) =>
     post<{ ok: boolean; path: string }>(`/workspace/write`, { path, content }),
   workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>(`/workspace/mkdir`, { path }),
@@ -467,14 +535,7 @@ export const api = {
       if (!r.ok) throw new Error(swt("interface.m2417", { p0: r.status }));
       blob = await r.blob();
     }
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objUrl;
-    a.download = path.split("/").pop() || "download";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objUrl);
+    saveBlob(blob, path.split("/").pop() || "download");
   },
 
   // ---- assets ----
@@ -522,18 +583,7 @@ export const api = {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!r.ok) throw new Error(`export: ${r.status}`);
-    const blob = await r.blob();
-    const disp = r.headers.get("Content-Disposition") ?? "";
-    const m = disp.match(/filename="?([^"]+)"?/);
-    const filename = m?.[1] ?? `assets-export`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    await saveResponse(r, "assets-export");
   },
   attachTaskAssets: (taskId: string, assetIds: number[], sourceSummary: string) =>
     post<TaskAssetMutation>(`/tasks/${taskId}/assets`, {
@@ -612,19 +662,7 @@ export const api = {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!r.ok) throw new Error(`export: ${r.status}`);
-    const blob = await r.blob();
-    // Prefer the backend Content-Disposition filename, otherwise use the default.
-    const disp = r.headers.get("Content-Disposition") ?? "";
-    const m = disp.match(/filename="?([^"]+)"?/);
-    const filename = m?.[1] ?? `findings-export`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    await saveResponse(r, "findings-export");
   },
   getFinding: (id: string, contextTaskId?: string) =>
     get<Finding>(
@@ -847,6 +885,10 @@ export const api = {
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
 
+  // ---- vpn ----
+  vpnStatus: (): Promise<VPNStatus> => get<unknown>("/vpn/status").then(normalizeVPNStatus),
+  vpnVerify: (): Promise<VPNStatus> => post<unknown>("/vpn/verify", {}).then(normalizeVPNStatus),
+
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
@@ -1051,8 +1093,19 @@ export const api = {
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
-  createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
-    post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
+  createConversation: (
+    agent_key: string,
+    title = "",
+    llm_profile_id?: number | null,
+    opts?: { workspace_path?: string; context_task_id?: number | null },
+  ) =>
+    post<Conversation>("/conversations", {
+      agent_key,
+      title,
+      llm_profile_id: llm_profile_id ?? null,
+      ...(opts?.workspace_path ? { workspace_path: opts.workspace_path } : {}),
+      ...(opts?.context_task_id != null && opts.context_task_id > 0 ? { context_task_id: opts.context_task_id } : {}),
+    }),
   updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>
     patch<Conversation>(`/conversations/${id}`, input),
   renameConversation: (id: number, title: string) => patch<Conversation>(`/conversations/${id}`, { title }),
@@ -1285,6 +1338,24 @@ export const api = {
       total: r.total ?? r.items?.length ?? 0,
     })),
 
+  // exportIntercepts downloads every record matching the filter, not only the current page.
+  exportIntercepts: async (format: "csv" | "json", filter: InterceptApprovalFilter, taskId?: string) => {
+    const query = approvalFilterParams(filter);
+    query.set("format", format);
+    if (taskId) query.set("task_id", taskId);
+    if (MOCK) {
+      const text = await get<string>(`/intercept/export?${query}`);
+      saveBlob(new Blob([text]), `approvals-demo.${format}`);
+      return;
+    }
+    const token = getToken();
+    const r = await fetch(`/api/intercept/export?${query}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) throw new Error(swt("app.exportFailedStatus", { status: r.status }));
+    await saveResponse(r, `approvals.${format}`);
+  },
+
   // Global tool interception scope configuration.
   interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
     if (MOCK) return { enabled_tools: ["bash"] };
@@ -1359,4 +1430,66 @@ export const api = {
   // Return 202 immediately; download in the background and stream progress through /api/update/stream.
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+
+  // ---- Master Agent (/master) ----
+  masterCapabilities: () => get<MasterCapabilities>("/master/capabilities"),
+  masterSessions: () =>
+    get<MasterSession[] | { sessions?: MasterSession[] }>("/master/sessions").then((r) =>
+      arr(Array.isArray(r) ? r : r?.sessions),
+    ),
+  createMasterSession: (input?: {
+    title?: string;
+    model_profile_id?: number | null;
+    llm_profile_id?: number | null;
+    context_task_id?: number | null;
+    workspace_path?: string;
+  }) =>
+    post<MasterSession | { session: MasterSession }>("/master/sessions", input ?? {}).then((r) =>
+      "session" in r && r.session ? r.session : (r as MasterSession),
+    ),
+  masterSession: (id: number | string) =>
+    get<MasterSessionDetail | (MasterSession & { activities?: Activity[]; messages?: Activity[]; items?: Activity[] })>(
+      `/master/sessions/${encodeURIComponent(String(id))}`,
+    ).then((r): MasterSessionDetail => {
+      if ("session" in r && r.session) {
+        return {
+          session: r.session,
+          activities: arr(r.activities ?? (r as { messages?: Activity[] }).messages),
+          running: r.running ?? r.session.running,
+          active_run_id: r.active_run_id ?? r.session.active_run_id,
+          run_status: r.run_status ?? r.session.run_status ?? r.session.status,
+        };
+      }
+      const s = r as MasterSession & { activities?: Activity[]; messages?: Activity[]; items?: Activity[] };
+      return {
+        session: s,
+        activities: arr(s.activities ?? s.messages ?? s.items),
+        running: s.running,
+        active_run_id: s.active_run_id,
+        run_status: s.run_status ?? s.status,
+      };
+    }),
+  deleteMasterSession: (id: number | string) =>
+    del<{ deleted?: boolean; ok?: boolean }>(`/master/sessions/${encodeURIComponent(String(id))}`),
+  sendMasterMessage: (
+    id: number | string,
+    content: string,
+    opts?: { context_task_id?: number | null; workspace_path?: string | null; async?: boolean },
+  ) =>
+    post<MasterMessageResponse>(`/master/sessions/${encodeURIComponent(String(id))}/messages`, {
+      content,
+      ...(opts?.context_task_id !== undefined ? { context_task_id: opts.context_task_id ?? 0 } : {}),
+      ...(opts?.workspace_path !== undefined ? { workspace_path: opts.workspace_path ?? "" } : {}),
+      async: opts?.async ?? true,
+    }),
+  stopMasterSession: (id: number | string) =>
+    post<{ ok?: boolean; status?: string }>(`/master/sessions/${encodeURIComponent(String(id))}/stop`, {}),
+  masterEventsUrl: (id: number | string, since?: string | number) =>
+    sseUrl(
+      `/api/master/sessions/${encodeURIComponent(String(id))}/events${since ? `?since=${encodeURIComponent(String(since))}` : ""}`,
+    ),
+  masterWsUrl: (id: number | string, since?: string | number) =>
+    wsUrl(
+      `/api/master/sessions/${encodeURIComponent(String(id))}/ws${since ? `?since=${encodeURIComponent(String(since))}` : ""}`,
+    ),
 };

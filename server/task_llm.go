@@ -92,6 +92,8 @@ type taskLLMSelection struct {
 	profileID int64
 	revision  int64
 	provider  llm.Provider
+	cfg       agent.Config
+	hasCfg    bool
 	// retry contains the selected profile's resolved settings: profile overrides, then global policy, then built-in defaults.
 	// Same-provider safe-window retries use these settings, so switching profiles also changes retry timing.
 	retry agent.RetryConfig
@@ -125,7 +127,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
 	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		sel.provider, sel.retry = prov, cfg.Retry
+		sel.provider, sel.retry, sel.cfg, sel.hasCfg = prov, cfg.Retry, cfg, true
 		return sel, nil
 	}
 	if len(pt.LLMProfileIDs) > 0 {
@@ -138,14 +140,14 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 			return sel, locale.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
 		}
 		prov = r.s.poolForTaskChain(sel.profileID, pt.LLMProfileIDs, prov, cfg)
-		sel.provider, sel.retry = prov, cfg.Retry
+		sel.provider, sel.retry, sel.cfg, sel.hasCfg = prov, cfg.Retry, cfg, true
 		return sel, nil
 	}
 	prov, cfg, ok := r.s.globalProvider()
 	if !ok {
 		return sel, locale.Errorf("task %s has no available fallback LLM provider", r.taskID)
 	}
-	sel.provider, sel.retry = prov, cfg.Retry
+	sel.provider, sel.retry, sel.cfg, sel.hasCfg = prov, cfg.Retry, cfg, true
 	return sel, nil
 }
 
@@ -163,18 +165,77 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		return cfg, true
+	if id := r.s.effectiveProfileForAgent(r.agentKey, nil); id != nil {
+		if _, cfg, ok := r.s.providerForProfile(*id); ok {
+			return r.healthyProfileConfig(*id, cfg, nil, r.s.m.LLMPoolBindFallback()), true
+		}
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
 		if _, cfg, ok := r.s.providerForProfile(*pt.ActiveLLMProfileID); ok {
-			return cfg, true
+			allowGlobal := len(pt.LLMProfileIDs) <= 1 && r.s.m.LLMPoolBindFallback()
+			return r.healthyProfileConfig(*pt.ActiveLLMProfileID, cfg, pt.LLMProfileIDs, allowGlobal), true
 		}
 	}
 	if _, cfg, ok := r.s.globalProvider(); ok {
+		if r.s.m.LLMPoolEnabled() && r.s.m.pg != nil {
+			if p, err := r.s.m.pg.ActiveProfile(); err == nil && p != nil {
+				return r.healthyProfileConfig(p.ID, cfg, nil, true), true
+			}
+		}
 		return cfg, true
 	}
 	return agent.Config{}, false
+}
+
+func (r *taskLLMRuntime) isProfileTripped(id int64, baseURL string) bool {
+	if r.s == nil || r.s.llmHealth == nil {
+		return false
+	}
+	if r.s.llmHealth.IsOpen(id) {
+		return true
+	}
+	if ep := normalizeEndpointKey(baseURL); ep != "" && r.s.llmHealth.IsEndpointOpen(ep) {
+		return true
+	}
+	return false
+}
+
+func (r *taskLLMRuntime) healthyProfileConfig(primaryID int64, primaryCfg agent.Config, chainIDs []int64, allowGlobal bool) agent.Config {
+	if r.s == nil || r.s.m == nil || !r.s.m.LLMPoolEnabled() || !r.isProfileTripped(primaryID, primaryCfg.BaseURL) {
+		return primaryCfg
+	}
+	if len(chainIDs) > 1 {
+		for _, pid := range chainIDs {
+			if pid == primaryID {
+				continue
+			}
+			if _, cfg, ok := r.s.providerForProfile(pid); ok && !r.isProfileTripped(pid, cfg.BaseURL) {
+				return cfg
+			}
+		}
+	}
+	if allowGlobal && r.s.m.pg != nil {
+		if profs, err := r.s.m.pg.PoolProfiles(); err == nil {
+			var head *db.LLMProfile
+			for _, p := range profs {
+				if p.ID == primaryID {
+					head = p
+					break
+				}
+			}
+			if head == nil {
+				head, _ = r.s.m.pg.ProfileByID(primaryID)
+			}
+			if head != nil {
+				for _, fb := range rankFallbacks(head, profs) {
+					if _, cfg, ok := r.s.providerForProfile(fb.p.ID); ok && !r.isProfileTripped(fb.p.ID, cfg.BaseURL) {
+						return cfg
+					}
+				}
+			}
+		}
+	}
+	return primaryCfg
 }
 
 // nonStreaming reports whether the task's currently-active LLM source is set to
@@ -244,13 +305,51 @@ func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest
 	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
 
+func applyTaskSelectionRequestOptions(req llm.CompletionRequest, sel taskLLMSelection, switched bool) llm.CompletionRequest {
+	if sel.hasCfg && sel.cfg.MaxTokens > 0 && (switched || req.MaxTokens == 0 || req.MaxTokens > sel.cfg.MaxTokens) {
+		req.MaxTokens = sel.cfg.MaxTokens
+	}
+	return req
+}
+
+func taskCompleteToStreamEvents(msg llm.Message, stopReason string, usage llm.Usage) []llm.StreamEvent {
+	evs := []llm.StreamEvent{{Type: llm.SEMessageStart}}
+	for _, b := range msg.Content {
+		switch b.Type {
+		case llm.BlockThinking:
+			if b.Thinking != "" {
+				evs = append(evs, llm.StreamEvent{Type: llm.SEThinkingDelta, Text: b.Thinking})
+			}
+			if b.Signature != "" {
+				evs = append(evs, llm.StreamEvent{Type: llm.SEThinkingSignature, Text: b.Signature})
+			}
+		case llm.BlockText:
+			if b.Text != "" {
+				evs = append(evs, llm.StreamEvent{Type: llm.SETextDelta, Text: b.Text})
+			}
+		case llm.BlockToolUse:
+			evs = append(evs, llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: b.ID, ToolName: b.Name})
+			raw := strings.TrimSpace(string(b.Input))
+			if raw == "" {
+				raw = "{}"
+			}
+			evs = append(evs, llm.StreamEvent{Type: llm.SEToolInputJSON, ToolID: b.ID, Text: raw})
+		}
+	}
+	evs = append(evs, llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: stopReason, Usage: usage})
+	evs = append(evs, llm.StreamEvent{Type: llm.SEMessageStop})
+	return evs
+}
+
 func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) (llm.Message, string, llm.Usage, error) {
+	switched := false
 	for {
 		selection, err := hooks.current()
 		if err != nil {
 			intercept.SetProviderError(ctx, err)
 			return llm.Message{}, "", llm.Usage{}, err
 		}
+		callReq := applyTaskSelectionRequestOptions(req, selection, switched)
 		var (
 			msg     llm.Message
 			sr      string
@@ -261,7 +360,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		// with no partially delivered output, so transient failures can replay the original request.
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
 		for attempt := 0; ; attempt++ {
-			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
+			msg, sr, usage, callErr = selection.provider.Complete(ctx, callReq)
 			if callErr != nil && ctx.Err() == nil &&
 				attempt < retries && isRetryableStreamError(callErr) {
 				backoff := backoffOf(attempt)
@@ -291,12 +390,14 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		if !transition.Stale && transition.NextProfileID == nil {
 			return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
 		}
+		switched = true
 		// No output reached the caller, so replaying the same logical request on the next profile is safe.
 	}
 }
 
 func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
+		switched := false
 		for {
 			selection, err := hooks.current()
 			if err != nil {
@@ -304,6 +405,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				yield(llm.StreamEvent{}, err)
 				return
 			}
+			callReq := applyTaskSelectionRequestOptions(req, selection, switched)
 			committed := false
 			var pending []llm.StreamEvent
 			var streamErr error
@@ -315,26 +417,35 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				committed = false
 				pending = nil
 				streamErr = nil
-				for event, err := range selection.provider.Stream(ctx, req) {
-					if err != nil {
-						streamErr = err
-						break
+				if selection.hasCfg && !selection.cfg.Stream {
+					msg, sr, usage, cerr := selection.provider.Complete(ctx, callReq)
+					if cerr != nil {
+						streamErr = cerr
+					} else {
+						pending = taskCompleteToStreamEvents(msg, sr, usage)
 					}
-					if !committed && !streamEventCommitsOutput(event) {
-						pending = append(pending, event)
-						continue
-					}
-					if !committed {
-						for _, buffered := range pending {
-							if !yield(buffered, nil) {
-								return
-							}
+				} else {
+					for event, err := range selection.provider.Stream(ctx, callReq) {
+						if err != nil {
+							streamErr = err
+							break
 						}
-						pending = nil
-						committed = true
-					}
-					if !yield(event, nil) {
-						return
+						if !committed && !streamEventCommitsOutput(event) {
+							pending = append(pending, event)
+							continue
+						}
+						if !committed {
+							for _, buffered := range pending {
+								if !yield(buffered, nil) {
+									return
+								}
+							}
+							pending = nil
+							committed = true
+						}
+						if !yield(event, nil) {
+							return
+						}
 					}
 				}
 				if streamErr != nil && !committed && ctx.Err() == nil &&
@@ -389,6 +500,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: streamErr})
 				return
 			}
+			switched = true
 			// No event reached the caller, so replaying the same logical request on
 			// the next profile cannot duplicate model output or tool execution.
 		}
@@ -613,6 +725,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // Experimental noa compaction: platform-level flag read once per run.
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	main.SetWebSearch(s.webSearchFor("mainagent"))
+	main.SetKillWork(s.engine.KillWork)   // kill_work lets the operator stop a running worker via MainAgent.
 	main.SetSteerWork(s.engine.SteerWork) // steer_work lets the user correct running work in real time.
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
@@ -690,7 +803,7 @@ func llmAuditProfileLabel(profile *llmAuditProfile, langs ...locale.Lang) string
 	if len(detail) == 0 {
 		return name
 	}
-	return fmt.Sprintf("%s（%s）", name, strings.Join(detail, " / "))
+	return fmt.Sprintf("%s (%s)", name, strings.Join(detail, " / "))
 }
 
 func sameOptionalID(a, b *int64) bool {

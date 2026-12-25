@@ -1,8 +1,10 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -78,7 +80,7 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 		body.Reasoning = &orReasoning{Effort: p.cfg.ReasoningEffort}
 	}
 	for _, t := range req.Tools {
-		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.InputSchema})
+		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: normalizeToolSchema(t.InputSchema)})
 	}
 	return json.Marshal(body)
 }
@@ -120,6 +122,37 @@ func toResponsesInput(msgs []Message) []orInputItem {
 		}
 		flushText()
 	}
+	return sanitizeResponsesInput(out)
+}
+
+// sanitizeResponsesInput drops orphaned function_call and function_call_output
+// items (missing pair or out-of-order) so /v1/responses never 400s after
+// truncation or cross-provider failover.
+func sanitizeResponsesInput(items []orInputItem) []orInputItem {
+	seenCalls := map[string]bool{}
+	paired := map[string]bool{}
+	for _, it := range items {
+		switch it.Type {
+		case "function_call":
+			if it.CallID != "" {
+				seenCalls[it.CallID] = true
+			}
+		case "function_call_output":
+			if it.CallID != "" && seenCalls[it.CallID] {
+				paired[it.CallID] = true
+			}
+		}
+	}
+	out := make([]orInputItem, 0, len(items))
+	for _, it := range items {
+		switch it.Type {
+		case "function_call", "function_call_output":
+			if it.CallID == "" || !paired[it.CallID] {
+				continue
+			}
+		}
+		out = append(out, it)
+	}
 	return out
 }
 
@@ -129,6 +162,8 @@ func (p *openaiResponsesProvider) setHeaders(r *http.Request) {
 }
 
 // ---- streaming ----
+
+var errResponsesStreamTruncated = errors.New("openai-responses: stream ended before completion marker")
 
 func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
@@ -146,51 +181,118 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			return
 		}
 		defer resp.Body.Close()
-		scan := newSSEScanner(resp.Body)
+		rawJSON, isJSON, bodyReader, perr := peekLeadingJSON(resp.Body)
+		if perr != nil {
+			yield(StreamEvent{}, perr)
+			return
+		}
+		if isJSON {
+			if err := parseResponsesErrorBody(rawJSON); err != nil {
+				yield(StreamEvent{}, err)
+				return
+			}
+			yield(StreamEvent{}, errResponsesStreamTruncated)
+			return
+		}
+		scan := newSSEScanner(bodyReader)
+		state := newResponsesStreamState()
+		terminated := false
 		for {
 			event, data, serr := scan.next()
 			if serr == io.EOF {
+				if !terminated {
+					yield(StreamEvent{}, errResponsesStreamTruncated)
+				}
 				return
 			}
 			if serr != nil {
 				yield(StreamEvent{}, serr)
 				return
 			}
-			if data == "" {
+			data = strings.TrimSpace(data)
+			if data == "" || data == "[DONE]" {
 				continue
 			}
-			ev, ok, perr := parseResponsesFrame(event, data)
+			evs, done, perr := parseResponsesFrameState(event, data, state)
 			if perr != nil {
 				yield(StreamEvent{}, perr)
 				return
 			}
-			if !ok {
-				continue
+			if done {
+				terminated = true
 			}
-			if !yield(ev, nil) {
-				return
+			for _, ev := range evs {
+				if !yield(ev, nil) {
+					return
+				}
 			}
 		}
 	}
 }
 
+type responsesStreamState struct {
+	itemToCall  map[string]string
+	startedCall map[string]bool
+	gotArgs     map[string]bool
+	hasToolCall bool
+}
+
+func newResponsesStreamState() *responsesStreamState {
+	return &responsesStreamState{
+		itemToCall:  map[string]string{},
+		startedCall: map[string]bool{},
+		gotArgs:     map[string]bool{},
+	}
+}
+
+func parseResponsesErrorBody(raw []byte) error {
+	var f struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return fmt.Errorf("openai-responses: unexpected JSON stream body: %s", truncate(string(bytes.TrimSpace(raw)), 500))
+	}
+	if f.Error != nil {
+		msg := strings.TrimSpace(f.Error.Message)
+		if msg == "" {
+			msg = "stream error"
+		}
+		return fmt.Errorf("openai-responses: %s", msg)
+	}
+	return nil
+}
+
 // parseResponsesFrame maps one named Responses SSE event to a neutral
-// StreamEvent. Unrecognized events (response.created, *.in_progress, item.done,
+// StreamEvent. Unrecognized events (response.created, *.in_progress,
 // content_part.*, etc.) return ok=false and are skipped.
 func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
+	evs, _, err := parseResponsesFrameState(event, data, newResponsesStreamState())
+	if err != nil || len(evs) == 0 {
+		return StreamEvent{}, false, err
+	}
+	return evs[0], true, nil
+}
+
+func parseResponsesFrameState(event, data string, state *responsesStreamState) ([]StreamEvent, bool, error) {
 	// The event name is authoritative; some gateways omit the SSE `event:` line
 	// and put the discriminator only in the JSON `type` field, so fall back to it.
 	var f struct {
-		Type string `json:"type"`
-		// output_item.added: item carries the function_call id/name.
+		Type   string `json:"type"`
+		ItemID string `json:"item_id"`
+		CallID string `json:"call_id"`
+		// output_item.added / output_item.done: item carries the function_call id/name/arguments.
 		Item struct {
+			ID        string `json:"id"`
 			Type      string `json:"type"`
 			CallID    string `json:"call_id"`
 			Name      string `json:"name"`
 			Arguments string `json:"arguments"`
 		} `json:"item"`
-		Delta    string `json:"delta"` // *_text.delta / function_call_arguments.delta
-		Response struct {
+		Delta     string `json:"delta"`     // *_text.delta / function_call_arguments.delta
+		Arguments string `json:"arguments"` // function_call_arguments.done
+		Response  struct {
 			Status            string `json:"status"`
 			IncompleteDetails *struct {
 				Reason string `json:"reason"`
@@ -202,7 +304,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
-		return StreamEvent{}, false, nil // tolerate keepalives / non-JSON
+		return nil, false, nil // tolerate keepalives / non-JSON
 	}
 	kind := event
 	if kind == "" {
@@ -211,37 +313,134 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 	switch kind {
 	case "response.output_item.added":
 		if f.Item.Type == "function_call" {
-			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name}, true, nil
+			callID := f.Item.CallID
+			if callID == "" {
+				callID = f.CallID
+			}
+			if callID == "" {
+				callID = f.Item.ID
+			}
+			if f.Item.ID != "" && callID != "" {
+				state.itemToCall[f.Item.ID] = callID
+			}
+			var evs []StreamEvent
+			if callID == "" || !state.startedCall[callID] {
+				if callID != "" {
+					state.startedCall[callID] = true
+				}
+				state.hasToolCall = true
+				evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: callID, ToolName: f.Item.Name})
+			}
+			if f.Item.Arguments != "" {
+				if callID != "" {
+					state.gotArgs[callID] = true
+				}
+				if f.Item.ID != "" {
+					state.gotArgs[f.Item.ID] = true
+				}
+				evs = append(evs, StreamEvent{Type: SEToolInputJSON, ToolID: callID, Text: f.Item.Arguments})
+			}
+			return evs, false, nil
 		}
 	case "response.output_text.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SETextDelta, Text: f.Delta}, true, nil
+			return []StreamEvent{{Type: SETextDelta, Text: f.Delta}}, false, nil
 		}
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SEThinkingDelta, Text: f.Delta}, true, nil
+			return []StreamEvent{{Type: SEThinkingDelta, Text: f.Delta}}, false, nil
 		}
 	case "response.function_call_arguments.delta":
 		if f.Delta != "" {
-			return StreamEvent{Type: SEToolInputJSON, Text: f.Delta}, true, nil
+			toolID := f.CallID
+			if toolID == "" && f.ItemID != "" {
+				toolID = state.itemToCall[f.ItemID]
+				if toolID == "" {
+					toolID = f.ItemID
+				}
+			}
+			if toolID != "" {
+				state.gotArgs[toolID] = true
+			}
+			if f.ItemID != "" {
+				state.gotArgs[f.ItemID] = true
+			}
+			return []StreamEvent{{Type: SEToolInputJSON, ToolID: toolID, Text: f.Delta}}, false, nil
+		}
+	case "response.function_call_arguments.done":
+		toolID := f.CallID
+		if toolID == "" && f.ItemID != "" {
+			toolID = state.itemToCall[f.ItemID]
+			if toolID == "" {
+				toolID = f.ItemID
+			}
+		}
+		if f.Arguments != "" && !state.gotArgs[toolID] && !state.gotArgs[f.ItemID] {
+			if toolID != "" {
+				state.gotArgs[toolID] = true
+			}
+			if f.ItemID != "" {
+				state.gotArgs[f.ItemID] = true
+			}
+			return []StreamEvent{{Type: SEToolInputJSON, ToolID: toolID, Text: f.Arguments}}, false, nil
+		}
+	case "response.output_item.done":
+		if f.Item.Type == "function_call" {
+			callID := f.Item.CallID
+			if callID == "" {
+				callID = f.CallID
+			}
+			if callID == "" && f.Item.ID != "" {
+				callID = state.itemToCall[f.Item.ID]
+			}
+			if callID == "" {
+				callID = f.Item.ID
+			}
+			if callID == "" {
+				callID = f.ItemID
+			}
+			if f.Item.ID != "" && callID != "" {
+				state.itemToCall[f.Item.ID] = callID
+			}
+			var evs []StreamEvent
+			if callID == "" || !state.startedCall[callID] {
+				if callID != "" {
+					state.startedCall[callID] = true
+				}
+				state.hasToolCall = true
+				evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: callID, ToolName: f.Item.Name})
+			}
+			if f.Item.Arguments != "" && !state.gotArgs[callID] && !state.gotArgs[f.Item.ID] {
+				if callID != "" {
+					state.gotArgs[callID] = true
+				}
+				if f.Item.ID != "" {
+					state.gotArgs[f.Item.ID] = true
+				}
+				evs = append(evs, StreamEvent{Type: SEToolInputJSON, ToolID: callID, Text: f.Item.Arguments})
+			}
+			return evs, false, nil
 		}
 	case "response.completed", "response.incomplete":
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: "end_turn"}
+		if state.hasToolCall {
+			ev.StopReason = "tool_use"
+		}
 		if f.Response.IncompleteDetails != nil && f.Response.IncompleteDetails.Reason == "max_output_tokens" {
 			ev.StopReason = "max_tokens"
 		}
 		if f.Response.Usage != nil {
 			ev.Usage = f.Response.Usage.norm()
 		}
-		return ev, true, nil
+		return []StreamEvent{ev}, true, nil
 	case "response.failed", "error":
 		msg := "stream error"
-		if f.Error != nil {
-			msg = f.Error.Message
+		if f.Error != nil && strings.TrimSpace(f.Error.Message) != "" {
+			msg = strings.TrimSpace(f.Error.Message)
 		}
-		return StreamEvent{}, false, fmt.Errorf("openai-responses: %s", msg)
+		return nil, false, fmt.Errorf("openai-responses: %s", msg)
 	}
-	return StreamEvent{}, false, nil
+	return nil, false, nil
 }
 
 // ---- non-streaming ----

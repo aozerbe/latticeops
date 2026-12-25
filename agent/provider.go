@@ -409,13 +409,16 @@ func IsQuotaExhaustedError(err error) bool {
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
 // billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
 // authentication failures, network errors, and server failures are excluded.
-var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
+var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|50[13-9]|5[1-9]\d)\b`)
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+var quotaExhaustedPhrase = regexp.MustCompile(`quota(?:[\s_-]+(?:has[\s_]+been|is|was))?[\s_-]+exhausted`)
 
 func IsQuotaExhaustedMessage(message string) bool {
 	message = strings.ToLower(message)
-	// Authentication/authorization and provider-side 5xx failures never rotate,
-	// even when a gateway happens to echo a quota-looking phrase in the body.
+	// Authentication/authorization and non-body 5xx (501, 503+) failures never
+	// rotate, even when a gateway echoes a quota-looking phrase in the body.
+	// 500/502 are inspected because adapters/proxies (e.g. devin-acp) may wrap
+	// an upstream quota exhaustion inside HTTP 500/502.
 	if nonFailoverHTTPStatus.MatchString(message) {
 		return false
 	}
@@ -425,8 +428,12 @@ func IsQuotaExhaustedMessage(message string) bool {
 	if transientQuotaLimit.MatchString(message) {
 		return false
 	}
+	if quotaExhaustedPhrase.MatchString(message) {
+		return true
+	}
 	markers := []string{
 		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
+		"quota has been exhausted",
 		"exceeded your current quota", "billing_hard_limit_reached",
 		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
 		"insufficient balance", "balance is too low", "payment required", "status 402",
@@ -646,7 +653,7 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// transport success. A sufficient budget lets the model emit OK and stop cleanly.
 	// Keep EscalateMaxTokens false to avoid wasteful retry/resume loops after truncation.
 	maxTokens := 8192
-	if c.Provider() == opencodesdk.Format && c.MaxTokens > 0 {
+	if c.MaxTokens > 0 {
 		maxTokens = c.MaxTokens
 	}
 	reply, err := agentcore.Run(ctx, agentcore.Options{

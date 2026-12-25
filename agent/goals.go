@@ -87,7 +87,9 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// Description rides in the user message (same channel as the goal), NOT via the
 	// {{.EngagementDescription}} template var — else a prompt that references the var
 	// would inject the description twice. System prompt stays pure static instructions.
-	sys := renderSystem("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()}, locale.FromContext(ctx))
+	tc := TaskContextFrom(ctx)
+	sys := renderSystem("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr(), TaskKind: tc.TaskKind, SourceDir: tc.SourceDir}, locale.FromContext(ctx))
+	sys += renderTaskWorkspaceContext(tc, dataDir, locale.FromContext(ctx))
 	// set_constraints is always available without an asset store. The editable body
 	// already instructs constraint extraction before goal decomposition; wire the tool here.
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
@@ -114,6 +116,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		Provider:               prov,
 		SystemPrompt:           []string{sys, outputLanguageInstruction(locale.FromContext(ctx))},
 		Tools:                  tools,
+		ToolWrap:               resolveToolWrap(ctx),
 		PermissionMode:         acperm.ModeBypass,
 		DisableBackgroundTasks: true,
 		// Allow enough turns for constraints, scope, and goals so set_goals is not missed before settlement.

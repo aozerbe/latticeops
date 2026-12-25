@@ -3,9 +3,17 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
-	"github.com/aozerbe/latticeops/locale"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"path"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/aozerbe/latticeops/locale"
 )
 
 // Task is a row in the task registry (1:1 with an exploration).
@@ -48,8 +56,17 @@ type Task struct {
 	// auto-accumulate task_scope(source=auto), expose add_task_scope/list_untested_assets to agents,
 	// or inject the coverage block into the situation (scope remains). Company links
 	// (task_scope kind=company) are independent and never affected. See db/task_scope.go.
-	CoverageEnabled bool `json:"coverage_enabled"`
+	CoverageEnabled bool   `json:"coverage_enabled"`
+	TaskKind        string `json:"task_kind"`
+	SourceDir       string `json:"source_dir"`
 }
+
+const (
+	TaskKindPentest            = "pentest"
+	TaskKindReverseEngineering = "reverse_engineering"
+	TaskKindSourceAudit        = "source_audit"
+	TaskKindGeneral            = "general"
+)
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
 // transaction as the task/exploration delete.
@@ -97,7 +114,124 @@ const taskCompanyAssetSource = "company"
 var (
 	ErrTaskCompanyIDsInvalid = locale.NewError("invalid task company ids")
 	ErrTaskCompanyNotFound   = locale.NewError("task company not found")
+	ErrTaskKindInvalid       = errors.New("invalid task_kind")
+	ErrSourceDirInvalid      = errors.New("invalid source_dir")
+	ErrConstraintInvalid     = errors.New("invalid task constraint")
+	ErrTaskScopeInvalid      = errors.New("invalid task scope")
 )
+
+// NormalizeTaskKind validates and defaults a task_kind value.
+func NormalizeTaskKind(kind string) (string, error) {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == "" {
+		return TaskKindPentest, nil
+	}
+	switch k {
+	case TaskKindPentest, TaskKindReverseEngineering, TaskKindSourceAudit, TaskKindGeneral:
+		return k, nil
+	default:
+		return "", fmt.Errorf("%w: %q (must be pentest, reverse_engineering, source_audit, or general)", ErrTaskKindInvalid, kind)
+	}
+}
+
+// NormalizeTaskSourceDir validates a workspace-relative source_dir path.
+func NormalizeTaskSourceDir(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.Contains(trimmed, "\\") || strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("%w: invalid path characters", ErrSourceDirInvalid)
+	}
+	if strings.HasPrefix(trimmed, "/") || filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("%w: source_dir must be workspace-relative", ErrSourceDirInvalid)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: path traversal is not allowed", ErrSourceDirInvalid)
+		}
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." {
+		return "", nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("%w: path traversal is not allowed", ErrSourceDirInvalid)
+	}
+	return cleaned, nil
+}
+
+// TaskConstraintInput represents an initial operator constraint passed at task creation.
+// Both "kind" and "type" are accepted as polarity aliases ("allow" | "deny").
+// Plain JSON strings (defaulting to kind="deny") and objects using "summary" as
+// an alias for "text" are also accepted.
+type TaskConstraintInput struct {
+	Kind    string `json:"kind"`
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Summary string `json:"summary"`
+}
+
+func (c *TaskConstraintInput) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return err
+		}
+		c.Kind = "deny"
+		c.Text = raw
+		return nil
+	}
+	type alias TaskConstraintInput
+	var obj alias
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	*c = TaskConstraintInput(obj)
+	if strings.TrimSpace(c.Text) == "" && strings.TrimSpace(c.Summary) != "" {
+		c.Text = c.Summary
+	}
+	return nil
+}
+
+// TaskScopeInput represents an initial task scope entry passed at task creation.
+// It accepts either a plain string (domain, IP, CIDR, URL, or keyword) or a structured object.
+type TaskScopeInput struct {
+	Kind      string `json:"kind"`
+	Value     string `json:"value"`
+	Domain    string `json:"domain"`
+	Net       string `json:"net"`
+	CompanyID *int64 `json:"company_id,omitempty"`
+	Reason    string `json:"reason"`
+	Raw       string `json:"-"`
+}
+
+func (s *TaskScopeInput) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return err
+		}
+		s.Raw = raw
+		s.Value = raw
+		return nil
+	}
+	type alias TaskScopeInput
+	var obj alias
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	*s = TaskScopeInput(obj)
+	return nil
+}
 
 // NormalizeTaskCompanyIDs validates IDs and removes duplicates while retaining
 // the user's first-seen order.
@@ -157,6 +291,14 @@ type TaskCreateOptions struct {
 	CoverageEnabled *bool
 	// InterceptRules are task-level asset rules inserted into task_intercept_rules in the task-creation transaction.
 	InterceptRules []TaskInterceptRuleInput
+	TaskKind       string
+	SourceDir      string
+	Constraints    []TaskConstraintInput
+	Scope          []TaskScopeInput
+	// Optional policy flags mapped into initial operator task_constraints rows.
+	DestructiveAllowed *bool
+	ScannersAllowed    *bool
+	ReviewPolicy       string
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -164,6 +306,18 @@ type TaskCreateOptions struct {
 func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOptions) (*Task, error) {
 	if opts.Language != "" && !locale.Supported(opts.Language) {
 		return nil, locale.Errorf("language must be one of %s", locale.SupportedLanguageNames())
+	}
+	taskKind, err := NormalizeTaskKind(opts.TaskKind)
+	if err != nil {
+		return nil, err
+	}
+	sourceDir, err := NormalizeTaskSourceDir(opts.SourceDir)
+	if err != nil {
+		return nil, err
+	}
+	resolvedConstraints, err := buildInitialTaskConstraints(opts.Constraints, opts.DestructiveAllowed, opts.ScannersAllowed, opts.ReviewPolicy)
+	if err != nil {
+		return nil, err
 	}
 	if len(opts.SourceTaskIDs) > MaxTaskSourceCount {
 		return nil, locale.Errorf("too many source tasks: got %d, maximum is %d", len(opts.SourceTaskIDs), MaxTaskSourceCount)
@@ -191,6 +345,8 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 		"summary":     locale.Text(opts.Language, "Task starting point: ") + description + locale.Text(opts.Language, "; objective: ") + goal,
 		"description": description,
 		"goal":        goal,
+		"task_kind":   taskKind,
+		"source_dir":  sourceDir,
 	})
 	if _, err := tx.Exec(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
@@ -228,11 +384,13 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		CoverageEnabled: coverageEnabled,
+		TaskKind:        taskKind,
+		SourceDir:       sourceDir,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, task_kind, source_dir)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, taskKind, sourceDir).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if opts.Language != "" {
@@ -252,12 +410,187 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
 		return nil, err
 	}
+	if err := insertTaskConstraints(tx, expID, resolvedConstraints); err != nil {
+		return nil, err
+	}
+	if err := d.insertInitialTaskScopes(tx, t.ID, opts.Language, opts.Scope); err != nil {
+		return nil, err
+	}
 	if len(opts.LLMProfileIDs) == 0 {
 		t.LLMFailoverState = "default"
 	} else {
 		t.LLMFailoverState = "ready"
 	}
 	return t, tx.Commit()
+}
+
+func buildInitialTaskConstraints(inputs []TaskConstraintInput, destructiveAllowed, scannersAllowed *bool, reviewPolicy string) ([]Constraint, error) {
+	out := make([]Constraint, 0, len(inputs)+3)
+	for _, in := range inputs {
+		kind := strings.ToLower(strings.TrimSpace(in.Kind))
+		if kind == "" {
+			kind = strings.ToLower(strings.TrimSpace(in.Type))
+		}
+		text := strings.TrimSpace(in.Text)
+		if text == "" {
+			text = strings.TrimSpace(in.Summary)
+		}
+		if kind != "allow" && kind != "deny" {
+			return nil, fmt.Errorf("%w: constraint kind/type must be allow or deny (got %q)", ErrConstraintInvalid, kind)
+		}
+		if text == "" {
+			return nil, fmt.Errorf("%w: constraint text is required", ErrConstraintInvalid)
+		}
+		out = append(out, Constraint{Kind: kind, Text: text, Origin: "operator"})
+	}
+	if destructiveAllowed != nil {
+		if *destructiveAllowed {
+			out = append(out, Constraint{Kind: "allow", Text: "Destructive testing actions are allowed within task scope", Origin: "operator"})
+		} else {
+			out = append(out, Constraint{Kind: "deny", Text: "Destructive testing or state-mutating actions are disallowed", Origin: "operator"})
+		}
+	}
+	if scannersAllowed != nil {
+		if *scannersAllowed {
+			out = append(out, Constraint{Kind: "allow", Text: "Automated scanners and active enumeration tools are allowed within task scope", Origin: "operator"})
+		} else {
+			out = append(out, Constraint{Kind: "deny", Text: "Automated bulk scanners are disallowed; prefer targeted manual verification", Origin: "operator"})
+		}
+	}
+	if rp := strings.TrimSpace(reviewPolicy); rp != "" {
+		switch strings.ToLower(rp) {
+		case "manual", "ask", "require_review", "strict", "human":
+			out = append(out, Constraint{Kind: "deny", Text: "Do not execute high-impact or exploit actions without operator review (review_policy=" + rp + ")", Origin: "operator"})
+		default:
+			out = append(out, Constraint{Kind: "allow", Text: "Review policy: " + rp, Origin: "operator"})
+		}
+	}
+	return out, nil
+}
+
+func insertTaskConstraints(tx *sql.Tx, expID int64, constraints []Constraint) error {
+	for _, c := range constraints {
+		origin := c.Origin
+		if origin == "" {
+			origin = "operator"
+		}
+		if _, err := tx.Exec(`
+INSERT INTO task_constraints(exploration_id, kind, text, origin)
+VALUES ($1,$2,$3,$4)`, expID, c.Kind, c.Text, origin); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseScopeEntry(in TaskScopeInput) (kind, value, reason string, err error) {
+	reason = strings.TrimSpace(in.Reason)
+	if reason == "" {
+		reason = "Scope defined at task creation"
+	}
+	kind = strings.ToLower(strings.TrimSpace(in.Kind))
+	value = strings.TrimSpace(in.Value)
+	if value == "" {
+		value = strings.TrimSpace(in.Domain)
+	}
+	if value == "" {
+		value = strings.TrimSpace(in.Net)
+	}
+	if value == "" && in.CompanyID != nil && *in.CompanyID > 0 {
+		value = strconv.FormatInt(*in.CompanyID, 10)
+		if kind == "" {
+			kind = "company"
+		}
+	}
+	if kind != "" {
+		if value == "" {
+			return "", "", "", fmt.Errorf("%w: value is required for scope kind %q", ErrTaskScopeInvalid, kind)
+		}
+		return kind, value, reason, nil
+	}
+	raw := strings.TrimSpace(in.Raw)
+	if raw == "" {
+		raw = value
+	}
+	if raw == "" {
+		return "", "", "", fmt.Errorf("%w: empty scope entry", ErrTaskScopeInvalid)
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if u, uerr := url.Parse(raw); uerr == nil && u.Hostname() != "" {
+			host := strings.TrimSpace(u.Hostname())
+			if net.ParseIP(host) != nil {
+				return "ip", host, reason, nil
+			}
+			d := DomainKey(host)
+			if d != "" {
+				if root, _ := RootDomain(d); root != "" && root == d {
+					return "root_domain", d, reason, nil
+				}
+				return "subdomain", d, reason, nil
+			}
+		}
+	}
+	if strings.Contains(raw, "/") {
+		if _, _, cerr := net.ParseCIDR(raw); cerr == nil {
+			return "cidr", raw, reason, nil
+		}
+	}
+	if host := stripHostPort(raw); net.ParseIP(host) != nil {
+		return "ip", host, reason, nil
+	}
+	if d := DomainKey(stripHostPort(raw)); d != "" && strings.Contains(d, ".") {
+		if root, _ := RootDomain(d); root != "" && root == d {
+			return "root_domain", d, reason, nil
+		}
+		return "subdomain", d, reason, nil
+	}
+	return "keyword", raw, reason, nil
+}
+
+func (d *DB) insertInitialTaskScopes(tx *sql.Tx, taskID int64, lang locale.Lang, entries []TaskScopeInput) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if lang == "" {
+		lang = locale.ServerDefault()
+	}
+	as := &AssetStore{db: d, company: d.Companies(), tx: tx}
+	for _, entry := range entries {
+		kind, value, reason, err := parseScopeEntry(entry)
+		if err != nil {
+			return err
+		}
+		if _, err := as.AddAgentScopeForLanguage(lang, taskID, kind, value, reason, "manual"); err != nil {
+			return fmt.Errorf("%w: %v", ErrTaskScopeInvalid, err)
+		}
+	}
+	return nil
+}
+
+// TaskWorkspaceMeta holds task_kind and source_dir for efficient DTO enrichment.
+type TaskWorkspaceMeta struct {
+	TaskKind  string
+	SourceDir string
+}
+
+// TaskWorkspaceMetaAll returns task_kind and source_dir for all live tasks.
+func (d *DB) TaskWorkspaceMetaAll() (map[int64]TaskWorkspaceMeta, error) {
+	rows, err := d.Query(`SELECT id, COALESCE(NULLIF(task_kind,''),'pentest'), COALESCE(source_dir,'') FROM tasks WHERE deleted_at IS NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]TaskWorkspaceMeta{}
+	for rows.Next() {
+		var id int64
+		var meta TaskWorkspaceMeta
+		if err := rows.Scan(&id, &meta.TaskKind, &meta.SourceDir); err != nil {
+			return nil, err
+		}
+		out[id] = meta
+	}
+	return out, rows.Err()
 }
 
 func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64, lang locale.Lang) error {
@@ -353,11 +686,11 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(NULLIF(task_kind,''),'pentest'), COALESCE(source_dir,''), first_run_at, deadline_at`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.TaskKind, &t.SourceDir, &t.FirstRunAt, &t.DeadlineAt); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil
@@ -482,29 +815,53 @@ func (d *DB) SetQueued(id int64, queued bool) error {
 	return d.Dequeue(id, true)
 }
 
-// SetStatus updates a task's lifecycle status. Entering a terminal state
-// (done/failed/timeout) stamps completed_at once (COALESCE keeps the first stamp
-// stable); moving back to a non-terminal state clears it, so a re-run has no stale
-// finish time.
+// SetStatus updates a task's lifecycle status and keeps explorations.status
+// synchronized ('done'->'achieved', 'failed'/'timeout'->'failed', others->'open').
+// Entering a terminal state (done/failed/timeout) stamps completed_at once
+// (COALESCE keeps the first stamp stable); moving back to a non-terminal state
+// clears it, so a re-run has no stale finish time.
 func (d *DB) SetStatus(id int64, status string) error {
 	_, err := d.Exec(`
-UPDATE tasks
-   SET status = $1,
-       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
- WHERE id = $2`, status, id)
+WITH updated AS (
+	UPDATE tasks
+	   SET status = $1,
+	       completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END
+	 WHERE id = $2
+	RETURNING exploration_id
+)
+UPDATE explorations e
+   SET status = CASE
+       WHEN $1 = 'done' THEN 'achieved'
+       WHEN $1 IN ('failed','timeout') THEN 'failed'
+       ELSE 'open'
+   END
+  FROM updated u
+ WHERE e.id = u.exploration_id`, status, id)
 	return err
 }
 
 // SetTerminalStatusGuarded sets a terminal status only when the task is NOT already
-// terminal, so a completed↔timeout race resolves to the first writer (won=true).
-// Returns won=false (no error) when another terminal status already stuck — the
-// caller then leaves it alone. Non-terminal transitions / re-run still use SetStatus.
+// terminal, so a completed↔timeout race resolves to the first writer (won=true),
+// and synchronizes explorations.status atomically. Returns won=false (no error)
+// when another terminal status already stuck — the caller then leaves it alone.
+// Non-terminal transitions / re-run still use SetStatus.
 func (d *DB) SetTerminalStatusGuarded(id int64, status string) (won bool, err error) {
 	res, err := d.Exec(`
-UPDATE tasks
-   SET status = $1,
-       completed_at = COALESCE(completed_at, now())
- WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id)
+WITH updated AS (
+	UPDATE tasks
+	   SET status = $1,
+	       completed_at = COALESCE(completed_at, now())
+	 WHERE id = $2 AND status NOT IN ('done','failed','timeout')
+	RETURNING exploration_id
+)
+UPDATE explorations e
+   SET status = CASE
+       WHEN $1 = 'done' THEN 'achieved'
+       WHEN $1 IN ('failed','timeout') THEN 'failed'
+       ELSE 'open'
+   END
+  FROM updated u
+ WHERE e.id = u.exploration_id`, status, id)
 	if err != nil {
 		return false, err
 	}

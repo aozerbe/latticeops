@@ -448,12 +448,9 @@ func TestNativeHTTPFailureClassification(t *testing.T) {
 			if !errors.As(err, &status) || status.StatusCode != tc.status {
 				t.Fatalf("typed status lost: %v", err)
 			}
-			ko := locale.ErrorMessage(locale.Ko, err)
-			if (tc.status == 404 || tc.status == 405) && ko == err.Error() {
-				t.Fatalf("error not localized: %s", ko)
-			}
-			if strings.Contains(ko, "ollama pull") != tc.pull {
-				t.Fatalf("localized hint=%s", ko)
+			en := locale.ErrorMessage(locale.En, err)
+			if strings.Contains(en, "ollama pull") != tc.pull {
+				t.Fatalf("hint=%s", en)
 			}
 		})
 	}

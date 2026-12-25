@@ -23,12 +23,14 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  MasterSession,
   ScopeRow,
   Task,
   TaskArchive,
   TaskAssetMutation,
   TaskAssetScopeMutation,
   TaskCategory,
+  TaskConstraint,
   TaskLLMResolution,
   TaskScopeRow,
   TaskTemplate,
@@ -271,6 +273,46 @@ const mockTaskArchives: MockTaskArchive[] = [];
 let nextMockTaskArchiveID = 1;
 const mockTaskAssetIDs = new Map(D.tasks.map((task, index) => [task.id, index + 1]));
 const mockTaskScopes = new Map<string, TaskScopeRow[]>();
+const mockTaskConstraints = new Map<string, TaskConstraint[]>();
+const mockSettings = cloneDemoFixture(D.settings);
+const mockMasterSessions: MasterSession[] = [
+  {
+    id: 1,
+    title: "Mock Master Session",
+    agent_key: "master",
+    kind: "master",
+    llm_profile_id: 1,
+    context_task_id: null,
+    workspace_path: "",
+    running: false,
+    run_status: "idle",
+    status: "idle",
+    message_count: 2,
+    last_message_preview: "LatticeOps Master Agent ready in mock mode.",
+    created_at: new Date(Date.now() - 3600_000).toISOString(),
+    updated_at: new Date(Date.now() - 1800_000).toISOString(),
+  },
+];
+const mockMasterActivities: Record<number, Activity[]> = {
+  1: [
+    {
+      seq: 1,
+      worker: "operator",
+      ts: new Date(Date.now() - 3600_000).toISOString(),
+      kind: "user",
+      summary: "Check system status",
+      detail: "Check system status",
+    },
+    {
+      seq: 2,
+      worker: "master",
+      ts: new Date(Date.now() - 1800_000).toISOString(),
+      kind: "text",
+      summary: "LatticeOps Master Agent ready in mock mode.",
+      detail: "LatticeOps Master Agent ready in mock mode.",
+    },
+  ],
+};
 type MockTaskAssetSource = Pick<Asset, "task_source" | "task_source_summary" | "task_source_node_id">;
 const mockTaskAssetSources = new Map<string, MockTaskAssetSource>();
 let nextMockTaskAssetID = D.tasks.length + 1;
@@ -990,6 +1032,73 @@ function sendMockWorkerMessage(
   };
 }
 
+const mockWorkerSteers = new Map<string, MockWorkerMessage>();
+
+function steerMockWorker(
+  id: string,
+  message: string,
+  requestId: string,
+): MockIntentControlResult & { activitySeq?: number; requestId?: string } {
+  const normalizedMessage = message.trim();
+  const normalizedRequestId = requestId.trim() || `worker-steer-${Date.now().toString(36)}`;
+  const cacheKey = `${id}:${normalizedRequestId}`;
+  const previous = mockWorkerSteers.get(cacheKey);
+  if (previous) {
+    if (previous.message !== normalizedMessage) {
+      return { ok: false, error: "request_id was already used with a different message" };
+    }
+    return {
+      ok: true,
+      state: "running",
+      activitySeq: previous.activitySeq,
+      requestId: normalizedRequestId,
+    };
+  }
+  const intent = mockIntents.find((item) => item.id === id);
+  if (!intent) return { ok: false, error: "Intent not found" };
+  if (intent.inherited) {
+    return {
+      ok: false,
+      state: intent.state,
+      error: "Inherited intents are read-only and cannot receive worker steering",
+    };
+  }
+  if (intent.state === "paused") {
+    return { ok: false, state: intent.state, error: "Worker is paused; send a message directly to resume it" };
+  }
+  if (intent.state !== "running") {
+    return { ok: false, state: intent.state, error: `Worker is no longer running (state: ${intent.state})` };
+  }
+  if (!normalizedMessage) return { ok: false, state: intent.state, error: "Message cannot be empty" };
+  if (Array.from(normalizedMessage).length > 4000) {
+    return { ok: false, state: intent.state, error: "Message cannot exceed 4000 characters" };
+  }
+
+  const activitySeq = nextMockWorkerMessageActivitySeq++;
+  const entry: MockWorkerMessage = {
+    intentId: id,
+    message: normalizedMessage,
+    state: "running",
+    activitySeq,
+  };
+  mockWorkerSteers.set(cacheKey, entry);
+  mockActivity.push({
+    seq: activitySeq,
+    intent_id: id,
+    worker: "user",
+    ts: new Date().toISOString(),
+    kind: "steer",
+    summary: normalizedMessage,
+    detail: normalizedMessage,
+  } satisfies Activity);
+  return {
+    ok: true,
+    state: "running",
+    activitySeq,
+    requestId: normalizedRequestId,
+  };
+}
+
 function controlMockTask(id: string, action: "pause" | "resume"): BatchControlItem {
   const task = mockTasks.find((item) => item.id === id);
   if (!task) return { id, ok: false, error: swt("interface.m2774") };
@@ -1051,6 +1160,45 @@ function parseBody(body?: BodyInit | null): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+// filterMockApprovals mirrors the backend approval filters for lists and exports.
+function filterMockApprovals(q: URLSearchParams, taskId: string) {
+  const status = q.get("status") || "";
+  const decisionSource = q.get("decision_source") || "";
+  if (status && !["pending", "allowed", "denied", "timeout"].includes(status)) throw new Error(swt("interface.m2839"));
+  if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource)) throw new Error(swt("interface.m2840"));
+  const text = (q.get("q") ?? "").trim().toLowerCase();
+  const from = Date.parse(q.get("from") ?? "");
+  const to = Date.parse(q.get("to") ?? "");
+  return mockInterceptHistory.filter((row) => {
+    const source =
+      row.decision_source ||
+      (row.rule_id ? "rule" : row.reason?.startsWith(swt("interface.m2044")) ? "model" : "unknown");
+    const requested = Date.parse(row.created_at);
+    const searchable = [
+      row.tool_name,
+      row.agent_name,
+      row.task_id,
+      row.reason,
+      row.rule_name,
+      ...Object.values(row.tool_input),
+    ];
+    return (
+      (!taskId || row.task_id === taskId) &&
+      (!status || row.status === status) &&
+      (!decisionSource || source === decisionSource) &&
+      !(requested < from) &&
+      !(requested >= to) &&
+      (!text ||
+        text.replace(/^#/, "") === String(row.id) ||
+        searchable.some((value) =>
+          String(value ?? "")
+            .toLowerCase()
+            .includes(text),
+        ))
+    );
+  });
 }
 
 export async function mockHandle<T>(method: string, rawPath: string, body?: BodyInit | null): Promise<T> {
@@ -1271,9 +1419,82 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       llm_failover_state: profileIDs.length ? "ready" : "default",
       source_task_ids: sourceTaskIDs,
       company_ids: companyIDs,
+      task_kind: (typeof b.task_kind === "string" ? b.task_kind : "pentest") as Task["task_kind"],
+      source_dir: typeof b.source_dir === "string" ? b.source_dir : "",
     };
     const numericTaskID = nextMockTaskAssetID++;
     mockTaskAssetIDs.set(id, numericTaskID);
+    const initialConstraints: TaskConstraint[] = [];
+    if (Array.isArray(b.constraints)) {
+      for (const item of b.constraints) {
+        if (!item || typeof item !== "object") continue;
+        const c = item as { kind?: unknown; type?: unknown; text?: unknown };
+        const text = String(c.text ?? "").trim();
+        if (!text) continue;
+        const kind = c.kind === "allow" || c.type === "allow" ? "allow" : "deny";
+        initialConstraints.push({
+          id: `c-${numericTaskID}-${initialConstraints.length + 1}`,
+          kind,
+          text,
+          origin: "operator",
+          ts: now.toISOString(),
+        });
+      }
+    }
+    if (b.destructive_allowed === true) {
+      initialConstraints.push({
+        id: `c-${numericTaskID}-destructive`,
+        kind: "allow",
+        text: "Destructive / modifying actions explicitly allowed by operator",
+        origin: "operator",
+        ts: now.toISOString(),
+      });
+    }
+    if (b.scanners_allowed === false) {
+      initialConstraints.push({
+        id: `c-${numericTaskID}-scanners`,
+        kind: "deny",
+        text: "Active network scanners prohibited by operator",
+        origin: "operator",
+        ts: now.toISOString(),
+      });
+    }
+    if (typeof b.review_policy === "string" && b.review_policy.trim()) {
+      initialConstraints.push({
+        id: `c-${numericTaskID}-review`,
+        kind: "deny",
+        text: `Review policy: ${b.review_policy.trim()}`,
+        origin: "operator",
+        ts: now.toISOString(),
+      });
+    }
+    if (initialConstraints.length > 0) {
+      mockTaskConstraints.set(id, initialConstraints);
+    }
+    if (Array.isArray(b.scope) && b.scope.length > 0) {
+      const scopeRows: TaskScopeRow[] = [];
+      for (const entry of b.scope) {
+        const rawVal = typeof entry === "string" ? entry.trim() : "";
+        if (!rawVal) continue;
+        const parsed = classifyCompanyScopeLine(rawVal, scopeRows.length + 1).rule;
+        if (!parsed) continue;
+        const norm = normalizeCompanyScopeValue(parsed);
+        const row: TaskScopeRow = {
+          id: Date.now() + scopeRows.length,
+          task_id: numericTaskID,
+          kind: parsed.kind === "domain" ? "root_domain" : parsed.kind === "host" ? "subdomain" : parsed.kind,
+          source: "manual",
+        };
+        if (parsed.kind === "domain" || parsed.kind === "host") row.domain = norm;
+        else if (parsed.kind === "ip") row.net = `${norm}/${norm.includes(":") ? 128 : 32}`;
+        else if (parsed.kind === "cidr") row.net = norm;
+        else row.value = norm;
+        scopeRows.push(row);
+      }
+      if (scopeRows.length > 0) {
+        mockTaskScopes.set(id, scopeRows);
+      }
+    }
     const selectedCompanies = new Set(companyIDs);
     for (const asset of mockAssets) {
       if (asset.company_id === undefined || !selectedCompanies.has(asset.company_id)) continue;
@@ -1563,6 +1784,18 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       request_id: result.requestId ?? "",
     };
   }
+  if (seg[0] === "tasks" && seg[2] === "intents" && seg[4] === "steer" && m === "POST") {
+    const id = seg[3];
+    const result = steerMockWorker(id, String(b.message ?? ""), String(b.request_id ?? ""));
+    if (!result.ok) throw new Error(result.error ?? "Failed to steer worker");
+    return {
+      id: Number(id.replace(/\D/g, "")) || 0,
+      state: "running",
+      accepted: true,
+      mode: "steer",
+      request_id: result.requestId ?? "",
+    };
+  }
   if (seg[0] === "tasks" && seg.length === 3 && seg[2] === "control" && m === "POST") {
     const action = b.action === "resume" ? "resume" : "pause";
     const result = controlMockTask(seg[1], action);
@@ -1585,6 +1818,41 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "tasks" && seg[2] === "coverage" && seg.length === 3) return D.coverage;
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
+
+  // Task constraints create/update/delete/read operations.
+  if (seg[0] === "tasks" && seg[2] === "constraints" && seg.length === 3 && m === "GET") {
+    return { constraints: mockTaskConstraints.get(seg[1]) ?? [] };
+  }
+  if (seg[0] === "tasks" && seg[2] === "constraints" && seg.length === 3 && m === "POST") {
+    const current = mockTaskConstraints.get(seg[1]) ?? [];
+    const kind = b.kind === "allow" ? "allow" : "deny";
+    const text = String(b.text ?? "").trim();
+    if (!text) throw new Error("constraint text is required");
+    const row: TaskConstraint = {
+      id: `c-${Date.now()}-${current.length + 1}`,
+      kind,
+      text,
+      origin: "operator",
+      ts: new Date().toISOString(),
+    };
+    mockTaskConstraints.set(seg[1], [...current, row]);
+    return row;
+  }
+  if (seg[0] === "tasks" && seg[2] === "constraints" && seg.length === 4 && m === "PATCH") {
+    const current = mockTaskConstraints.get(seg[1]) ?? [];
+    const item = current.find((c) => c.id === seg[3]);
+    if (!item) throw new Error("constraint not found");
+    if (typeof b.text === "string" && b.text.trim()) item.text = b.text.trim();
+    if (b.kind === "allow" || b.kind === "deny") item.kind = b.kind;
+    return item;
+  }
+  if (seg[0] === "tasks" && seg[2] === "constraints" && seg.length === 4 && m === "DELETE") {
+    mockTaskConstraints.set(
+      seg[1],
+      (mockTaskConstraints.get(seg[1]) ?? []).filter((c) => c.id !== seg[3]),
+    );
+    return { ok: true };
+  }
 
   // Task scope create/delete/read operations.
   if (seg[0] === "tasks" && seg[2] === "scope" && seg.length === 3 && m === "GET") {
@@ -1686,6 +1954,123 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // Demo workspace uses a static tree; writes/create/delete use the successful write fallback below.
   if (path === "/workspace/list") return D.workspaceList(q.get("path") ?? "");
   if (path === "/workspace/read") return D.workspaceRead(q.get("path") ?? "");
+  if (path === "/workspace/context") {
+    const rel = (q.get("path") ?? "").replace(/^\/+|\/+$/g, "");
+    const listing = D.workspaceList(rel);
+    const matchingTasks = mockTasks.filter((t) => {
+      const root = (t.source_dir || `tasks/${t.id}`).replace(/^\/+|\/+$/g, "");
+      return root === rel || (rel !== "" && root.startsWith(`${rel}/`));
+    });
+    const matchingTaskIDs = new Set(matchingTasks.map((t) => Number(t.id)).filter(Number.isFinite));
+    const linkedConversations: Conversation[] = [
+      ...mockConversations.filter(
+        (c) =>
+          (rel !== "" && c.workspace_path === rel) ||
+          (c.context_task_id != null && matchingTaskIDs.has(c.context_task_id)),
+      ),
+      ...mockMasterSessions
+        .filter(
+          (s) =>
+            (rel !== "" && s.workspace_path === rel) ||
+            (s.context_task_id != null && matchingTaskIDs.has(s.context_task_id)),
+        )
+        .map((s) => ({
+          id: s.id,
+          agent_key: "master",
+          title: s.title,
+          llm_profile_id: s.llm_profile_id ?? undefined,
+          workspace_path: s.workspace_path,
+          context_task_id: s.context_task_id,
+          running: s.running,
+          created_at: s.created_at,
+          updated_at: s.updated_at,
+        })),
+    ];
+    const binaryCount = listing.entries.filter(
+      (e) => !e.dir && /\.(elf|so|dll|exe|bin|dylib|apk)$/i.test(e.name),
+    ).length;
+    return {
+      path: rel,
+      tasks: matchingTasks,
+      conversations: linkedConversations,
+      stats: {
+        file_count: listing.entries.filter((e) => !e.dir).length,
+        total_bytes: listing.entries.reduce((acc, e) => acc + (e.dir ? 0 : e.size), 0),
+        binary_count: binaryCount,
+      },
+    };
+  }
+  if (seg[0] === "tasks" && seg[2] === "workspace" && seg.length === 3 && m === "GET") {
+    const taskObj = mockTasks.find((item) => item.id === seg[1]);
+    const root = taskObj?.source_dir || `tasks/${seg[1]}`;
+    const listing = D.workspaceList("");
+    const numericTaskId = Number(seg[1]);
+    const linkedConversations: Conversation[] = [
+      ...mockConversations.filter(
+        (c) =>
+          (taskObj?.source_dir && c.workspace_path === taskObj.source_dir) ||
+          c.workspace_path === root ||
+          (Number.isFinite(numericTaskId) && c.context_task_id === numericTaskId),
+      ),
+      ...mockMasterSessions
+        .filter(
+          (s) =>
+            (taskObj?.source_dir && s.workspace_path === taskObj.source_dir) ||
+            s.workspace_path === root ||
+            (Number.isFinite(numericTaskId) && s.context_task_id === numericTaskId),
+        )
+        .map((s) => ({
+          id: s.id,
+          agent_key: "master",
+          title: s.title,
+          llm_profile_id: s.llm_profile_id ?? undefined,
+          workspace_path: s.workspace_path,
+          context_task_id: s.context_task_id,
+          running: s.running,
+          created_at: s.created_at,
+          updated_at: s.updated_at,
+        })),
+    ];
+    const binaryCount = listing.entries.filter(
+      (e) => !e.dir && /\.(elf|so|dll|exe|bin|dylib|apk)$/i.test(e.name),
+    ).length;
+    return {
+      task_id: seg[1],
+      workspace_root: root,
+      source_dir: taskObj?.source_dir ?? "",
+      entries: listing.entries,
+      conversations: linkedConversations,
+      stats: {
+        file_count: listing.entries.filter((e) => !e.dir).length,
+        total_bytes: listing.entries.reduce((acc, e) => acc + (e.dir ? 0 : e.size), 0),
+        binary_count: binaryCount,
+      },
+    };
+  }
+  if (path === "/vpn/status" || path === "/vpn/verify") {
+    const enabled = Boolean(mockSettings.vpn_only_mode);
+    const requested = String(mockSettings.vpn_interface ?? "auto") || "auto";
+    return {
+      enabled,
+      ready: false,
+      interface: "",
+      requested_interface: requested,
+      addresses: [],
+      egress_gate_required: Boolean(mockSettings.vpn_require_egress_gate),
+      egress_gate_active: false,
+      exempt_cidrs: mockSettings.vpn_exempt_cidrs ?? ["127.0.0.0/8", "::1/128"],
+      message: enabled
+        ? `VPN-only work mode is active, but VPN tunnel '${requested}' is down or has no routable non-link-local IP address.`
+        : "VPN-only work mode is disabled",
+      ...(enabled
+        ? {
+            error: `VPN-only work mode is active, but VPN tunnel '${requested}' is down or has no routable non-link-local IP address.`,
+          }
+        : {}),
+      checked_at: new Date().toISOString(),
+      interfaces: [],
+    };
+  }
 
   // ── stats ──
   if (path === "/stats") {
@@ -2293,8 +2678,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
   if (path === "/traffic") return D.traffic;
   if (path === "/traffic/exchange") return D.trafficDetail;
-  if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/settings" && m === "GET") return cloneDemoFixture(mockSettings);
+  if (path === "/settings" && m === "PUT") {
+    Object.assign(mockSettings, b);
+    return cloneDemoFixture(mockSettings);
+  }
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat") return { reply: swt("interface.m2830"), mode: "hint" };
@@ -2359,6 +2747,128 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { rendered: String(b.template ?? "").replace(/\{\{\.(\w+)\}\}/g, "«$1»") };
   if (seg[0] === "agents" && seg[2] === "visibility" && m === "GET") return D.agentDetail(seg[1]).visibility;
 
+  // ── master agent ──
+  if (path === "/master/capabilities" && m === "GET") {
+    return {
+      agent: {
+        key: "master",
+        name: "Master Agent",
+        description: "Full-control LatticeOps orchestrator",
+        llm_profile_id: 1,
+        interactive_shell: false,
+        max_turns: 24,
+      },
+      llm_profile_id: 1,
+      llm_profile_name: D.llmProfiles[0]?.name ?? "default",
+      model: D.llmConfig.model,
+      tools: [
+        "manage_task",
+        "latticeops_api",
+        "latticeops_api_catalog",
+        "inspect_logs",
+        "manage_settings",
+        "manage_agent",
+      ],
+      catalog: [
+        { method: "GET", path: "/api/tasks", category: "tasks", summary: "List all tasks" },
+        { method: "POST", path: "/api/tasks", category: "tasks", summary: "Create a new task" },
+        { method: "GET", path: "/api/vpn/status", category: "vpn", summary: "Inspect VPN-only work mode status" },
+        { method: "POST", path: "/api/vpn/verify", category: "vpn", summary: "Verify VPN tunnel health" },
+      ],
+    };
+  }
+  if (path === "/master/sessions" && m === "GET") {
+    const sorted = [...mockMasterSessions].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id);
+    return { sessions: cloneDemoFixture(sorted) };
+  }
+  if (path === "/master/sessions" && m === "POST") {
+    const now = new Date().toISOString();
+    const id = mockMasterSessions.reduce((max, item) => Math.max(max, item.id), 0) + 1;
+    const rawTaskID = typeof b.context_task_id === "number" && b.context_task_id > 0 ? b.context_task_id : null;
+    const rawProfileID =
+      typeof b.llm_profile_id === "number"
+        ? b.llm_profile_id
+        : typeof b.model_profile_id === "number"
+          ? b.model_profile_id
+          : null;
+    const session: MasterSession = {
+      id,
+      title: String(b.title ?? "").trim() || `Master Session #${id}`,
+      agent_key: "master",
+      kind: "master",
+      llm_profile_id: rawProfileID,
+      context_task_id: rawTaskID,
+      workspace_path: typeof b.workspace_path === "string" ? b.workspace_path.trim() : "",
+      running: false,
+      run_status: "idle",
+      status: "idle",
+      message_count: 0,
+      last_message_preview: "",
+      created_at: now,
+      updated_at: now,
+    };
+    mockMasterSessions.unshift(session);
+    mockMasterActivities[id] = [];
+    return { session: cloneDemoFixture(session) };
+  }
+  if (seg[0] === "master" && seg[1] === "sessions" && seg.length === 3 && m === "GET") {
+    const id = Number(seg[2]);
+    const session = mockMasterSessions.find((item) => item.id === id);
+    if (!session) throw new Error("Master session not found");
+    return {
+      session: cloneDemoFixture(session),
+      activities: cloneDemoFixture(mockMasterActivities[id] ?? []),
+      running: Boolean(session.running),
+      active_run_id: session.active_run_id ?? "",
+      run_status: session.run_status ?? "idle",
+    };
+  }
+  if (seg[0] === "master" && seg[1] === "sessions" && seg.length === 3 && m === "DELETE") {
+    const id = Number(seg[2]);
+    const index = mockMasterSessions.findIndex((item) => item.id === id);
+    if (index >= 0) mockMasterSessions.splice(index, 1);
+    delete mockMasterActivities[id];
+    return { deleted: true, ok: true };
+  }
+  if (seg[0] === "master" && seg[1] === "sessions" && seg[3] === "messages" && seg.length === 4 && m === "POST") {
+    const id = Number(seg[2]);
+    const session = mockMasterSessions.find((item) => item.id === id);
+    if (!session) throw new Error("Master session not found");
+    const content = String(b.content ?? "").trim();
+    if (!content) throw new Error("content is required");
+    if (b.context_task_id !== undefined) {
+      const n = Number(b.context_task_id);
+      session.context_task_id = Number.isFinite(n) && n > 0 ? n : null;
+    }
+    if (typeof b.workspace_path === "string") {
+      session.workspace_path = b.workspace_path.trim();
+    }
+    const now = new Date().toISOString();
+    const list = mockMasterActivities[id] ?? [];
+    const nextSeq = list.reduce((max, item) => Math.max(max, item.seq), 0) + 1;
+    const replyText = `(mock) Received Master prompt${session.workspace_path ? ` [workspace: ${session.workspace_path}]` : ""}${session.context_task_id ? ` [task #${session.context_task_id}]` : ""}: ${content}`;
+    list.push(
+      { seq: nextSeq, worker: "operator", ts: now, kind: "user", summary: content, detail: content },
+      { seq: nextSeq + 1, worker: "master", ts: now, kind: "text", summary: replyText, detail: replyText },
+    );
+    mockMasterActivities[id] = list;
+    session.message_count = list.length;
+    session.last_message_preview = replyText;
+    session.updated_at = now;
+    session.running = false;
+    session.run_status = "idle";
+    return { run_id: `mock-run-${Date.now()}`, message_id: nextSeq, status: "done" };
+  }
+  if (seg[0] === "master" && seg[1] === "sessions" && seg[3] === "stop" && seg.length === 4 && m === "POST") {
+    const id = Number(seg[2]);
+    const session = mockMasterSessions.find((item) => item.id === id);
+    if (session) {
+      session.running = false;
+      session.run_status = "idle";
+    }
+    return { ok: true, status: "idle" };
+  }
+
   // ── conversations ──
   if (path === "/conversations" && m === "GET") {
     sortMockConversations();
@@ -2381,6 +2891,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       agent_key: String(b.agent_key ?? "mainagent"),
       title,
       llm_profile_id: typeof b.llm_profile_id === "number" ? b.llm_profile_id : undefined,
+      ...(typeof b.workspace_path === "string" && b.workspace_path.trim()
+        ? { workspace_path: b.workspace_path.trim() }
+        : {}),
+      ...(typeof b.context_task_id === "number" && b.context_task_id > 0 ? { context_task_id: b.context_task_id } : {}),
       pinned: false,
       created_at: now,
       updated_at: now,
@@ -2500,25 +3014,38 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "intercept" && seg[1] === "pending" && seg.length === 3 && m === "GET")
     return mockInterceptPending.find((p) => p.id === Number(seg[2])) ?? null;
-  if (path === "/intercept/history" || (seg[0] === "intercept" && seg[1] === "task")) {
-    const status = q.get("status") || "";
-    const decisionSource = q.get("decision_source") || "";
-    if (status && !["pending", "allowed", "denied", "timeout"].includes(status))
-      throw new Error(swt("interface.m2839"));
-    if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource))
-      throw new Error(swt("interface.m2840"));
-    const filtered = mockInterceptHistory.filter((row) => {
-      const source =
-        row.decision_source ||
-        (row.rule_id ? "rule" : row.reason?.startsWith(swt("interface.m2044")) ? "model" : "unknown");
-      return (
-        (seg[1] !== "task" || row.task_id === decodeURIComponent(seg[2])) &&
-        (!status || row.status === status) &&
-        (!decisionSource || source === decisionSource)
+  if (path === "/intercept/export" && m === "GET") {
+    const rows = filterMockApprovals(q, q.get("task_id") ?? "");
+    if (q.get("format") === "json")
+      return JSON.stringify(
+        rows.map((row) => ({ ...row, audit: mockInterceptDetails[row.id] ?? null })),
+        null,
+        2,
       );
-    });
-    if (!q.has("page") && !q.has("size") && !status && !decisionSource)
-      return { items: filtered, total: filtered.length };
+    const cell = (value: unknown) => `"${String(value ?? "").replaceAll('"', '""')}"`;
+    return [
+      "ID,Requested at,Decided at,Status,Tool,Parameters,Matched rule,Reason,Task,Agent",
+      ...rows.map((r) =>
+        [
+          r.id,
+          r.created_at,
+          r.decided_at,
+          r.status,
+          r.tool_name,
+          JSON.stringify(r.tool_input),
+          r.rule_name,
+          r.reason,
+          r.task_id,
+          r.agent_name,
+        ]
+          .map(cell)
+          .join(","),
+      ),
+    ].join("\n");
+  }
+  if (path === "/intercept/history" || (seg[0] === "intercept" && seg[1] === "task")) {
+    const filtered = filterMockApprovals(q, seg[1] === "task" ? decodeURIComponent(seg[2]) : "");
+    if (![...q.keys()].some((key) => key !== "lang")) return { items: filtered, total: filtered.length };
     const page = Math.max(1, Number(q.get("page")) || 1);
     const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
     const offset = (page - 1) * size;

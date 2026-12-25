@@ -132,7 +132,7 @@ const (
 // TrafficSearchDescription is persisted into the tool catalog for new and
 // upgraded installations. Keep it in the traffic package so the runtime tool
 // and the catalog migration cannot drift apart.
-const TrafficSearchDescription = "Search captured target traffic. host is required: bare hostname, host:port, or full URL; optionally filter by URL substring or body keyword. A specified port restricts results to that service, avoiding cross-port evidence mixing. body_contains searches captured request/response headers and bodies, supports arbitrary substrings and Unicode, and requires at least 3 characters. Returns only lightweight id/method/url/status/resp_len indexes, no response content. Verify every candidate with traffic_get before passing IDs that actually support the finding to bind_finding_traffic. Default 3 results, maximum 10 per page; use page for more."
+const TrafficSearchDescription = "Search captured target traffic. host is required: bare hostname, host:port, or full URL; optionally filter by URL substring or body keyword. A specified port restricts results to that service, avoiding cross-port evidence mixing. body_contains searches captured request/response headers and bodies, supports arbitrary substrings and Unicode, and requires at least 3 characters. Returns only lightweight id/method/url/status/resp_len indexes, no response content. Verify every candidate with traffic_get before passing IDs that actually support the finding to bind_finding_traffic. Default 3 results, maximum 10 per page; use page for more.\nUsage:\n1) Call to find recorded HTTP exchanges before repeating requests or binding evidence.\n2) Example: {\"host\":\"127.0.0.1:8080\",\"contains\":\"/api\",\"page\":0}"
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
@@ -168,9 +168,10 @@ type Traffic struct {
 	pass sync.Map // hostname(string) -> struct{}
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
-	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
-	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
+	// transparent-passthrough paths honor it, so no host escapes it.
+	// Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	bridge   *upstreamBridge
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -211,6 +212,12 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
+	bridge, err := newUpstreamBridge(func() *url.URL { return t.upstream.Load() })
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	t.bridge = bridge
 	// Upstream selection. By default (no global egress proxy set) targets are
 	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
 	// http.ProxyFromEnvironment, so an HTTP_PROXY/HTTPS_PROXY in the environment
@@ -219,7 +226,20 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// CONNECT tunnels route through the internal loopback bridge to avoid
+	// go-mitmproxy v1.9.2's GetProxyConn bugs (no-auth SOCKS5 0x02 offer &
+	// nil-deref panic, missing socks5h, percent-encoded Basic auth). Plain HTTP
+	// uses go-mitmproxy's separate stdlib http.Client (see sink.Requestheaders).
+	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		u := t.upstream.Load()
+		if u == nil {
+			return nil, nil
+		}
+		if req != nil && req.Method == http.MethodConnect && t.bridge != nil {
+			return t.bridge.url(), nil
+		}
+		return u, nil
+	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -328,8 +348,40 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	return nil
 }
 
+func defaultProxyPort(scheme string) string {
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	case "socks5", "socks5h":
+		return "1080"
+	default:
+		return ""
+	}
+}
+
+func normalizeProxyHost(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		port = defaultProxyPort(u.Scheme)
+	}
+	if port == "" {
+		return u.Host
+	}
+	return net.JoinHostPort(host, port)
+}
+
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
-// user:pass), returning the parsed URL. Exposed so callers can validate a global
+// user:pass), returning the parsed URL with an explicit port (defaulting to
+// 80/443/1080 by scheme when omitted). Exposed so callers can validate a global
 // proxy before persisting it even when the traffic proxy itself is disabled.
 func ValidateProxyURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
@@ -338,15 +390,16 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 		return nil, locale.Errorf("Parse proxy address %q: %w", raw, err)
 	}
 	switch u.Scheme {
-	case "http", "https", "socks5":
+	case "http", "https", "socks5", "socks5h":
 	case "":
-		return nil, locale.Errorf("Proxy %q has no scheme; use http://, https://, or socks5://", raw)
+		return nil, locale.Errorf("Proxy %q has no scheme; use http://, https://, socks5://, or socks5h://", raw)
 	default:
-		return nil, locale.Errorf("Unsupported proxy scheme %q; use http, https, or socks5", u.Scheme)
+		return nil, locale.Errorf("Unsupported proxy scheme %q; use http, https, socks5, or socks5h", u.Scheme)
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return nil, locale.Errorf("Proxy %q has no hostname", raw)
 	}
+	u.Host = normalizeProxyHost(u)
 	return u, nil
 }
 
@@ -368,6 +421,12 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	if t.bridge != nil {
+		_ = t.bridge.Close()
+	}
+	if t.proxy != nil {
+		_ = t.proxy.Close()
+	}
 	t.reaping.Wait()
 	return t.db.Close()
 }
@@ -388,6 +447,16 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+// Requestheaders forces plain HTTP requests through go-mitmproxy's stdlib
+// http.Client when an upstream proxy is active so Go's http.Transport sends
+// standard HTTP proxy requests instead of tunneling via CONNECT on port 80
+// (which Squid/tinyproxy and many corporate routing proxies reject with 403).
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if s.t.upstream.Load() != nil && f != nil && f.Request != nil && f.Request.URL != nil && f.Request.URL.Scheme == "http" {
+		f.UseSeparateClient = true
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -2057,7 +2126,7 @@ func (t *Traffic) Tools(langs ...locale.Lang) []actool.CoreTool {
 
 	get := actool.Build(actool.Spec{
 		Name:        "traffic_get",
-		Description: locale.Text(locale.First(langs), "Read one captured request/response by ID; oversized content is truncated. Use with traffic_search rather than repeating curl requests."),
+		Description: locale.Text(locale.First(langs), "Read one captured request/response by ID; oversized content is truncated. Use with traffic_search rather than repeating curl requests.\nUsage:\n1) Call with an ID from traffic_search to inspect headers and body preview.\n2) Example: {\"id\":\"1700000000-0001\"}"),
 		Schema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"id": map[string]any{"type": "string", "description": locale.Text(locale.First(langs), "ID returned by traffic_search")}},
@@ -2078,7 +2147,7 @@ func (t *Traffic) Tools(langs ...locale.Lang) []actool.CoreTool {
 
 	blob := actool.Build(actool.Spec{
 		Name:        "traffic_blob",
-		Description: locale.Text(locale.First(langs), "Read oversized request/response bodies in segments. traffic_get marks them with '…[truncated] @blob sha256:<hash>'; provide that hash to read full content. Up to 8KB per call; continue with offset, using the returned total length. Useful for large backup files, source disclosures, or JSON exports."),
+		Description: locale.Text(locale.First(langs), "Read oversized request/response bodies in segments. traffic_get marks them with '…[truncated] @blob sha256:<hash>'; provide that hash to read full content. Up to 8KB per call; continue with offset, using the returned total length. Useful for large backup files, source disclosures, or JSON exports.\nUsage:\n1) Call when traffic_get shows @blob sha256:<hash> and you need the full body.\n2) Example: {\"hash\":\"<64-hex>\",\"offset\":0,\"length\":8192}"),
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

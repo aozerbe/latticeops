@@ -18,7 +18,7 @@ func TestParseTarget(t *testing.T) {
 		{name: "domain", text: "probe Example.COM", wantScheme: "https", wantHost: "example.com", wantPort: 443, wantOK: true},
 		{name: "domain port", text: "probe example.com:8080", wantScheme: "http", wantHost: "example.com", wantPort: 8080, wantOK: true},
 		{name: "CIDR description does not seed scanner or gateway IP", text: "scan 192.168.31.0/24 from 192.168.31.20 through gateway 192.168.31.1", wantOK: false},
-		// Target seed regression: prose punctuation must never enter the host,
+		// CipherHeart regression: prose punctuation must never enter the host,
 		// and the explicit host:port target beats the port-less reference URL.
 		{name: "parenthesized URL keeps no punctuation", text: "service on pentest-ground.com:6379 (https://pentest-ground.com). rebuilt often", wantScheme: "", wantHost: "pentest-ground.com", wantPort: 6379, wantOK: true},
 		{name: "non-web port has no guessed scheme", text: "probe example.com:6379", wantScheme: "", wantHost: "example.com", wantPort: 6379, wantOK: true},

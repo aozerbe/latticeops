@@ -1,12 +1,23 @@
 "use client";
 
-import { translate as swt } from "@/i18n/runtime";
-import { useI18n } from "@/i18n";
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, HardDriveIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon, ZapIcon } from "lucide-react";
+import {
+  CpuIcon,
+  FlaskConicalIcon,
+  HardDriveIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  ShieldOffIcon,
+  ZapIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -14,15 +25,18 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { useI18n } from "@/i18n";
+import { translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { Settings, VPNStatus } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 import { UpdateCard } from "./_components/update-card";
 
 export default function SystemSettingsPage() {
   "use no memo";
-  const { t: swt, rich, locale: swLocale } = useI18n();
+  const { t: swt, rich } = useI18n();
 
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
@@ -55,6 +69,14 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // Experimental noa context compression, off by default.
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // VPN-only work mode settings & live status.
+  const [vpnOnlyMode, setVpnOnlyMode] = React.useState(false);
+  const [vpnInterface, setVpnInterface] = React.useState("auto");
+  const [vpnRequireGate, setVpnRequireGate] = React.useState(false);
+  const [vpnExemptCidrs, setVpnExemptCidrs] = React.useState("127.0.0.0/8\n::1/128");
+  const [savingVpn, setSavingVpn] = React.useState(false);
+  const [verifyingVpn, setVerifyingVpn] = React.useState(false);
+  const [vpnStatus, setVpnStatus] = React.useState<VPNStatus | null>(null);
   // Browser-only preference stored directly in localStorage, not /api/settings.
   const sendMode = useChatSendMode();
 
@@ -75,6 +97,10 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    setVpnOnlyMode(!!s.vpn_only_mode);
+    setVpnInterface(s.vpn_interface ?? "auto");
+    setVpnRequireGate(!!s.vpn_require_egress_gate);
+    setVpnExemptCidrs((s.vpn_exempt_cidrs ?? ["127.0.0.0/8", "::1/128"]).join("\n"));
   }, []);
 
   const saveWorkers = () => {
@@ -153,7 +179,63 @@ export default function SystemSettingsPage() {
       .then(apply)
       .catch(() => undefined)
       .finally(() => setLoaded(true));
+    api
+      .vpnStatus()
+      .then(setVpnStatus)
+      .catch(() => setVpnStatus(null));
+    const onVpnChanged = (event: Event) => {
+      const detail = (event as CustomEvent<VPNStatus | undefined>).detail;
+      if (detail && typeof detail.enabled === "boolean") {
+        setVpnStatus(detail);
+        setVpnOnlyMode(detail.enabled);
+      }
+    };
+    window.addEventListener("latticeops:vpn-changed", onVpnChanged);
+    return () => window.removeEventListener("latticeops:vpn-changed", onVpnChanged);
   }, [apply]);
+
+  const saveVpnSettings = (
+    patch: Pick<Partial<Settings>, "vpn_only_mode" | "vpn_interface" | "vpn_require_egress_gate" | "vpn_exempt_cidrs">,
+    successMsg: string,
+  ) => {
+    setSavingVpn(true);
+    api
+      .setSettings(patch)
+      .then((s) => {
+        apply(s);
+        toast.success(successMsg);
+        return api
+          .vpnStatus()
+          .then((st) => {
+            setVpnStatus(st);
+            window.dispatchEvent(new CustomEvent("latticeops:vpn-changed", { detail: st }));
+          })
+          .catch(() => {
+            window.dispatchEvent(new Event("latticeops:vpn-changed"));
+          });
+      })
+      .catch((e) => toast.error(swt("interface.m1450") + (e as Error).message))
+      .finally(() => setSavingVpn(false));
+  };
+
+  const verifyVpnTunnel = () => {
+    setVerifyingVpn(true);
+    api
+      .vpnVerify()
+      .then((res) => {
+        setVpnStatus(res);
+        window.dispatchEvent(new CustomEvent("latticeops:vpn-changed", { detail: res }));
+        if (res.ready) {
+          toast.success(res.message || swt("settings.vpnVerifySuccess"));
+        } else if (res.enabled) {
+          toast.error(res.error || res.message || swt("settings.vpnVerifyFailed"));
+        } else {
+          toast.info(swt("settings.vpnVerifyDisabledNoTunnel"));
+        }
+      })
+      .catch((e) => toast.error(`${swt("settings.vpnVerifyFailed")}: ${(e as Error).message}`))
+      .finally(() => setVerifyingVpn(false));
+  };
 
   const toggleTraffic = (v: boolean) => {
     setTrafficCapture(v); // optimistic
@@ -304,7 +386,10 @@ export default function SystemSettingsPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div>
+      <div className="border-l-2 border-cyan-500 pl-3">
+        <p className="font-mono text-[11px] uppercase tracking-widest text-cyan-600 dark:text-cyan-400">
+          {"//"} SETTINGS
+        </p>
         <h1 className="text-xl font-semibold tracking-tight">{swt("interface.m1644")}</h1>
         <p className="text-muted-foreground text-sm">{swt("interface.m1645")}</p>
       </div>
@@ -313,14 +398,151 @@ export default function SystemSettingsPage() {
       <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
         <UpdateCard />
 
+        <Card id="vpn" className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2 text-base">
+                {vpnOnlyMode ? (
+                  vpnStatus?.ready ? (
+                    <ShieldCheckIcon className="size-4 text-emerald-500" />
+                  ) : (
+                    <ShieldAlertIcon className="size-4 text-red-500" />
+                  )
+                ) : (
+                  <ShieldOffIcon className="size-4" />
+                )}
+                {swt("settings.vpnTitle")}
+              </CardTitle>
+              {vpnStatus && (
+                <Badge
+                  variant={vpnStatus.enabled && !vpnStatus.ready ? "destructive" : "outline"}
+                  className={cn(
+                    "font-mono text-[10px] uppercase",
+                    vpnStatus.enabled &&
+                      vpnStatus.ready &&
+                      "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                  )}
+                >
+                  {vpnStatus.enabled
+                    ? vpnStatus.ready
+                      ? swt("app.vpnProtected")
+                      : swt("app.vpnDegraded")
+                    : swt("app.vpnOff")}
+                </Badge>
+              )}
+            </div>
+            <CardDescription>{swt("settings.vpnDesc")}</CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="vpn-only-mode" className="font-normal text-sm">
+                {swt("settings.vpnToggle")}
+              </Label>
+              <Switch
+                id="vpn-only-mode"
+                checked={vpnOnlyMode}
+                disabled={!loaded || savingVpn}
+                onCheckedChange={(v) => {
+                  setVpnOnlyMode(v);
+                  saveVpnSettings(
+                    { vpn_only_mode: v },
+                    swt(v ? "settings.vpnEnabledToast" : "settings.vpnDisabledToast"),
+                  );
+                }}
+              />
+            </div>
+
+            {vpnStatus?.enabled && vpnStatus?.error && (
+              <div className="rounded-md border border-red-500/35 bg-red-500/10 p-2.5 text-xs text-red-700 dark:text-red-300">
+                {vpnStatus.error}
+              </div>
+            )}
+
+            <div className="grid gap-2">
+              <Label htmlFor="vpn-interface" className="text-sm">
+                {swt("settings.vpnInterfaceLabel")}
+              </Label>
+              <Input
+                id="vpn-interface"
+                className="font-mono text-sm"
+                placeholder="auto"
+                value={vpnInterface}
+                disabled={!loaded || savingVpn}
+                onChange={(e) => setVpnInterface(e.target.value)}
+              />
+              <p className="text-muted-foreground text-xs">{swt("settings.vpnInterfaceHelp")}</p>
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="vpn-require-gate" className="font-normal text-sm">
+                {swt("settings.vpnRequireGate")}
+              </Label>
+              <Switch
+                id="vpn-require-gate"
+                checked={vpnRequireGate}
+                disabled={!loaded || savingVpn}
+                onCheckedChange={(v) => {
+                  setVpnRequireGate(v);
+                  saveVpnSettings({ vpn_require_egress_gate: v }, swt("settings.vpnSaved"));
+                }}
+              />
+            </div>
+
+            <div className="grid gap-2">
+              <Label htmlFor="vpn-exempt-cidrs" className="text-sm">
+                {swt("settings.vpnExemptCidrsLabel")}
+              </Label>
+              <Textarea
+                id="vpn-exempt-cidrs"
+                rows={3}
+                className="font-mono text-sm"
+                placeholder={"127.0.0.0/8\n::1/128"}
+                value={vpnExemptCidrs}
+                disabled={!loaded || savingVpn}
+                onChange={(e) => setVpnExemptCidrs(e.target.value)}
+              />
+              <p className="text-muted-foreground text-xs">{swt("settings.vpnExemptCidrsHelp")}</p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Button
+                type="button"
+                disabled={!loaded || savingVpn}
+                onClick={() =>
+                  saveVpnSettings(
+                    {
+                      vpn_interface: vpnInterface.trim() || "auto",
+                      vpn_exempt_cidrs: vpnExemptCidrs.split(/[\s,]+/).filter(Boolean),
+                    },
+                    swt("settings.vpnSaved"),
+                  )
+                }
+              >
+                {swt("interface.m0273")}
+              </Button>
+              <Button type="button" variant="outline" disabled={!loaded || verifyingVpn} onClick={verifyVpnTunnel}>
+                <RefreshCwIcon className={cn("size-3.5", verifyingVpn && "animate-spin")} />
+                {verifyingVpn ? swt("app.vpnVerifying") : swt("settings.vpnVerifyBtn")}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <RadioTowerIcon className="size-4" />
-              {swt("interface.m0209")}</CardTitle>
+              {swt("interface.m0209")}
+            </CardTitle>
             <CardDescription>
-              {swt("interface.m1646")}<br />
-              {rich("settings.captureDisabled", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {swt("interface.m1646")}
+              <br />
+              {rich(
+                "settings.captureDisabled",
+                {},
+                { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> },
+              )}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
@@ -339,11 +561,13 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <RadioTowerIcon className="size-4" />
-              {swt("interface.m1654")}</CardTitle>
+              {swt("interface.m1654")}
+            </CardTitle>
             <CardDescription id="agent-traffic-binding-description">
               {rich("settings.binding", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
               <br />
-              {swt("interface.m1657")}</CardDescription>
+              {swt("interface.m1657")}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="agent-traffic-binding" className="text-sm font-normal text-muted-foreground">
@@ -363,15 +587,20 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <RadioTowerIcon className="size-4" />
-              {swt("interface.m1660")}</CardTitle>
+              {swt("interface.m1660")}
+            </CardTitle>
             <CardDescription>
-              {rich("settings.proxy", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}<br />
-              {rich("settings.proxyCapture", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}<br />
-              {rich("settings.proxySocks", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {rich("settings.proxy", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+              <br />
+              {rich("settings.proxyCapture", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+              <br />
+              {rich("settings.proxySocks", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
             <Label htmlFor="global-proxy" className="text-sm font-normal text-muted-foreground">
-              {swt("interface.m1673")}</Label>
+              {swt("interface.m1673")}
+            </Label>
             <div className="flex items-center gap-2">
               <Input
                 id="global-proxy"
@@ -382,7 +611,8 @@ export default function SystemSettingsPage() {
                 onChange={(e) => setGlobalProxyInput(e.target.value)}
               />
               <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
-                {swt("interface.m0273")}</Button>
+                {swt("interface.m0273")}
+              </Button>
             </div>
             <p className="text-muted-foreground text-xs">
               {globalProxyInput.trim() ? swt("interface.m1675") : swt("interface.m1676")}
@@ -394,15 +624,22 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <ShieldAlertIcon className="size-4" />
-              {swt("interface.m1677")}</CardTitle>
+              {swt("interface.m1677")}
+            </CardTitle>
             <CardDescription>
-              {rich("settings.constraints", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}<br />
-              {rich("settings.constraintTargets", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {rich("settings.constraints", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+              <br />
+              {rich(
+                "settings.constraintTargets",
+                {},
+                { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> },
+              )}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="inject-planner" className="text-sm font-normal text-muted-foreground">
-                {swt("interface.m1685")}{" "}{injectPlanner ? swt("interface.m1686") : swt("interface.m1687")}
+                {swt("interface.m1685")} {injectPlanner ? swt("interface.m1686") : swt("interface.m1687")}
               </Label>
               <Switch
                 id="inject-planner"
@@ -413,7 +650,7 @@ export default function SystemSettingsPage() {
             </div>
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="inject-worker" className="text-sm font-normal text-muted-foreground">
-                {swt("interface.m1688")}{" "}{injectWorker ? swt("interface.m1686") : swt("interface.m1687")}
+                {swt("interface.m1688")} {injectWorker ? swt("interface.m1686") : swt("interface.m1687")}
               </Label>
               <Switch
                 id="inject-worker"
@@ -429,14 +666,17 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <FlaskConicalIcon className="size-4" />
-              {swt("interface.m1689")}</CardTitle>
+              {swt("interface.m1689")}
+            </CardTitle>
             <CardDescription>
-              {swt("interface.m1690")}<br />
-              {rich("settings.compression", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {swt("interface.m1690")}
+              <br />
+              {rich("settings.compression", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              {swt("interface.m1691")}{" "}{noaCompaction ? swt("interface.m1686") : swt("interface.m1687")}
+              {swt("interface.m1691")} {noaCompaction ? swt("interface.m1686") : swt("interface.m1687")}
             </Label>
             <Switch
               id="noa-compaction"
@@ -451,10 +691,13 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <SearchIcon className="size-4" />
-              {swt("interface.m1187")}</CardTitle>
+              {swt("interface.m1187")}
+            </CardTitle>
             <CardDescription>
-              {rich("settings.webSearch", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}<br />
-              {rich("settings.searchSources", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {rich("settings.webSearch", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+              <br />
+              {rich("settings.searchSources", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
@@ -500,18 +743,28 @@ export default function SystemSettingsPage() {
               <div className="border-border/60 bg-muted/30 flex flex-col gap-2 rounded-md border p-3">
                 <p className="text-sm font-medium">{swt("interface.m1717")}</p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
-                  {rich("settings.deepseekRequirements", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</p>
+                  {rich(
+                    "settings.deepseekRequirements",
+                    {},
+                    { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> },
+                  )}
+                </p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
-                  {rich("settings.deepseekBehavior", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  {swt("interface.m1734")}</p>
+                  {rich(
+                    "settings.deepseekBehavior",
+                    {},
+                    { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> },
+                  )}
+                </p>
+                <p className="text-muted-foreground text-xs leading-relaxed">{swt("interface.m1734")}</p>
               </div>
             )}
 
             {webSearch && backend === "brave-free" && (
               <div className="flex flex-col gap-2">
                 <Label htmlFor="brave-key" className="text-sm font-normal text-muted-foreground">
-                  {swt("english.e130")}{" "}{braveKeySet && <span className="ml-2 text-xs text-emerald-500">{swt("interface.m0207")}</span>}
+                  {swt("english.e130")}{" "}
+                  {braveKeySet && <span className="ml-2 text-xs text-emerald-500">{swt("interface.m0207")}</span>}
                 </Label>
                 <div className="flex items-center gap-2">
                   <Input
@@ -528,21 +781,19 @@ export default function SystemSettingsPage() {
                     onClick={saveBraveKey}
                     disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
                   >
-                    {swt("interface.m0273")}</Button>
+                    {swt("interface.m0273")}
+                  </Button>
                 </div>
-                {braveNeedsKey && (
-                  <p className="text-xs text-amber-500">
-                    {swt("interface.m1737")}</p>
-                )}
-                <p className="text-muted-foreground text-xs">
-                  {swt("interface.m1738")}</p>
+                {braveNeedsKey && <p className="text-xs text-amber-500">{swt("interface.m1737")}</p>}
+                <p className="text-muted-foreground text-xs">{swt("interface.m1738")}</p>
               </div>
             )}
 
             {webSearch && backend === "tavily" && (
               <div className="flex flex-col gap-2">
                 <Label htmlFor="tavily-key" className="text-sm font-normal text-muted-foreground">
-                  {swt("english.e131")}{" "}{tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">{swt("interface.m0207")}</span>}
+                  {swt("english.e131")}{" "}
+                  {tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">{swt("interface.m0207")}</span>}
                 </Label>
                 <div className="flex items-center gap-2">
                   <Input
@@ -559,11 +810,11 @@ export default function SystemSettingsPage() {
                     onClick={saveTavilyKey}
                     disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
                   >
-                    {swt("interface.m0273")}</Button>
+                    {swt("interface.m0273")}
+                  </Button>
                 </div>
                 {webSearch && backend === "tavily" && !tavilyKeySet && (
-                  <p className="text-xs text-amber-500">
-                    {swt("interface.m1740")}</p>
+                  <p className="text-xs text-amber-500">{swt("interface.m1740")}</p>
                 )}
                 <p className="text-muted-foreground text-xs">{swt("interface.m1741")}</p>
               </div>
@@ -572,7 +823,8 @@ export default function SystemSettingsPage() {
             {webSearch && (
               <div className="flex flex-col gap-2">
                 <Label htmlFor="ws-proxy" className="text-sm font-normal text-muted-foreground">
-                  {swt("interface.m1742")}</Label>
+                  {swt("interface.m1742")}
+                </Label>
                 <div className="flex items-center gap-2">
                   <Input
                     id="ws-proxy"
@@ -583,17 +835,16 @@ export default function SystemSettingsPage() {
                     onChange={(e) => setProxyInput(e.target.value)}
                   />
                   <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
-                    {swt("interface.m0273")}</Button>
+                    {swt("interface.m0273")}
+                  </Button>
                 </div>
-                <p className="text-muted-foreground text-xs">
-                  {swt("interface.m1744")}</p>
+                <p className="text-muted-foreground text-xs">{swt("interface.m1744")}</p>
               </div>
             )}
 
             {webSearch && (
               <div className="flex items-center justify-between gap-4 border-t pt-4">
-                <p className="text-muted-foreground text-xs">
-                  {swt("interface.m1745")}</p>
+                <p className="text-muted-foreground text-xs">{swt("interface.m1745")}</p>
                 <Button
                   type="button"
                   variant="outline"
@@ -612,9 +863,11 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <RadioTowerIcon className="size-4" />
-              {swt("interface.m1747")}</CardTitle>
+              {swt("interface.m1747")}
+            </CardTitle>
             <CardDescription>
-              {rich("settings.python", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {rich("settings.python", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
@@ -626,9 +879,11 @@ export default function SystemSettingsPage() {
                 onChange={(e) => setPyInterp(e.target.value)}
               />
               <Button variant="outline" onClick={detectPython} disabled={!loaded || saving}>
-                {swt("interface.m1750")}</Button>
+                {swt("interface.m1750")}
+              </Button>
               <Button onClick={savePython} disabled={!loaded || saving}>
-                {swt("interface.m0273")}</Button>
+                {swt("interface.m0273")}
+              </Button>
             </div>
           </CardContent>
         </Card>
@@ -637,9 +892,11 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <CpuIcon className="size-4" />
-              {swt("interface.m1751")}</CardTitle>
+              {swt("interface.m1751")}
+            </CardTitle>
             <CardDescription>
-              {rich("settings.workers", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {rich("settings.workers", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
@@ -653,7 +910,8 @@ export default function SystemSettingsPage() {
                 onChange={(e) => setWorkers(e.target.value)}
               />
               <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
-                {swt("interface.m0273")}</Button>
+                {swt("interface.m0273")}
+              </Button>
             </div>
           </CardContent>
         </Card>
@@ -662,9 +920,15 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <ZapIcon className="size-4" />
-              {swt("settings.maxConcurrentTitle")}</CardTitle>
+              {swt("settings.maxConcurrentTitle")}
+            </CardTitle>
             <CardDescription>
-              {rich("settings.maxConcurrentDesc", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {rich(
+                "settings.maxConcurrentDesc",
+                {},
+                { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> },
+              )}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
@@ -678,7 +942,8 @@ export default function SystemSettingsPage() {
                 onChange={(e) => setMaxConcurrent(e.target.value)}
               />
               <Button onClick={saveMaxConcurrent} disabled={!loaded || savingMaxConcurrent}>
-                {swt("interface.m0273")}</Button>
+                {swt("interface.m0273")}
+              </Button>
             </div>
           </CardContent>
         </Card>
@@ -687,14 +952,17 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <HardDriveIcon className="size-4" />
-              {swt("settings.localOnlyTitle")}</CardTitle>
+              {swt("settings.localOnlyTitle")}
+            </CardTitle>
             <CardDescription>
-              {rich("settings.localOnlyDesc", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {rich("settings.localOnlyDesc", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="local-llm-only" className="font-normal text-sm">
-                {swt("settings.localOnlyToggle")}</Label>
+                {swt("settings.localOnlyToggle")}
+              </Label>
               <Switch
                 id="local-llm-only"
                 checked={localOnly}
@@ -706,7 +974,8 @@ export default function SystemSettingsPage() {
             </div>
             <p className="text-muted-foreground text-xs">{swt("settings.localOnlyEnv")}</p>
             <Label htmlFor="local-llm-cidrs" className="text-sm">
-              {swt("settings.allowlistLabel")}</Label>
+              {swt("settings.allowlistLabel")}
+            </Label>
             <Textarea
               id="local-llm-cidrs"
               rows={3}
@@ -727,7 +996,8 @@ export default function SystemSettingsPage() {
                   )
                 }
               >
-                {swt("interface.m0273")}</Button>
+                {swt("interface.m0273")}
+              </Button>
             </div>
           </CardContent>
         </Card>
@@ -736,14 +1006,18 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <KeyboardIcon className="size-4" />
-              {swt("interface.m1755")}</CardTitle>
+              {swt("interface.m1755")}
+            </CardTitle>
             <CardDescription>
-              {swt("interface.m1756")}<br />
-              {rich("settings.sendPreference", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}</CardDescription>
+              {swt("interface.m1756")}
+              <br />
+              {rich("settings.sendPreference", {}, { b: (text) => <b>{text}</b>, code: (text) => <code>{text}</code> })}
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="chat-send-mode" className="text-sm font-normal text-muted-foreground">
-              {swt("interface.m1760")}</Label>
+              {swt("interface.m1760")}
+            </Label>
             <Select value={sendMode} onValueChange={(v) => setChatSendMode(v as ChatSendMode)}>
               <SelectTrigger id="chat-send-mode" className="w-72">
                 <SelectValue />

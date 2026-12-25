@@ -126,7 +126,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 		locale.Text(t.language, "Register newly discovered assets in a batch; types may be mixed (see type enum).\n")+
 			locale.Text(t.language, "Required fields: root_domain -> domain; ip -> IPv4/IPv6 ip, not a hostname; subdomain -> domain; app -> app_name; HTTP service -> url; non-HTTP service -> service_name + port and at least ip or domain; endpoint -> url + method. See individual field descriptions.\n")+
 			locale.Text(t.language, "auth/technologies/params append and merge without overwriting existing values.\n")+
-			locale.Text(t.language, "Returns {results:[{index,id,type}], errors:[{index,error}]}"),
+			locale.Text(t.language, "Returns {results:[{index,id,type}], errors:[{index,error}]}\n")+
+			locale.Text(t.language, "Usage:\n1) Call as soon as recon finds domains, IPs, ports, HTTP services, apps, or endpoints.\n2) Example: {\"assets\":[{\"type\":\"service\",\"url\":\"http://10.0.0.5:8080\",\"service_ip\":\"10.0.0.5\",\"status_code\":200}]}\n3) Pitfall: never put hostnames in ip (use subdomain+domain); use list_assets to query stored IDs."),
 		obj(map[string]any{
 			// Do not expose task_id to the model; SetTaskID authoritatively supplies worker ownership.
 			"assets": map[string]any{
@@ -171,6 +172,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					"company_id":  intp(locale.Text(t.language, "Optional owning company ID for apps. Apps cannot be attributed automatically from scope; explicitly supply an ID returned by add_company_scope.")),
 					// service (http)
 					"url":         str(locale.Text(t.language, "Full URL with scheme and port; required for HTTP services (service_type becomes http)")),
+					"service_ip":  str(locale.Text(t.language, "Optional enrichment IP associated with an HTTP service or endpoint")),
 					"status_code": intp(locale.Text(t.language, "Optional HTTP response status, such as 200/301/403/404")),
 					"content_length": map[string]any{
 						"type":        "integer",
@@ -186,17 +188,29 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					"auth": map[string]any{
 						"type":        "array",
 						"description": locale.Text(t.language, "Optional discovered authentication entries with type/username/password, etc.; appended without overwriting"),
-						"items":       map[string]any{"type": "object"},
+						"items": obj(map[string]any{
+							"type":     str(locale.Text(t.language, "Auth type/scheme, e.g. basic/bearer/form/cookie/ssh")),
+							"username": str(locale.Text(t.language, "Optional username or principal")),
+							"password": str(locale.Text(t.language, "Optional password or secret")),
+							"token":    str(locale.Text(t.language, "Optional token or API key")),
+							"note":     str(locale.Text(t.language, "Optional context note")),
+						}),
 					},
 					// Non-HTTP service.
 					"service_name": str(locale.Text(t.language, "Service name such as ssh/mysql/redis; required for non-HTTP services")),
 					"port":         intp(locale.Text(t.language, "Port number; required for non-HTTP services")),
+					"proto":        str(locale.Text(t.language, "Optional transport protocol for non-HTTP services, such as tcp or udp")),
 					// endpoint
 					"method": str(locale.Text(t.language, "HTTP method such as GET/POST/PUT/PATCH/DELETE; required for endpoints")),
 					"params": map[string]any{
 						"type":        "array",
 						"description": locale.Text(t.language, "Optional request parameters with location(query/body/header/path)/name/value/type; appended without overwriting"),
-						"items":       map[string]any{"type": "object"},
+						"items": obj(map[string]any{
+							"location": map[string]any{"type": "string", "enum": []string{"query", "body", "header", "path", "cookie"}, "description": locale.Text(t.language, "Parameter location")},
+							"name":     str(locale.Text(t.language, "Parameter name")),
+							"value":    str(locale.Text(t.language, "Observed or sample value")),
+							"type":     str(locale.Text(t.language, "Optional parameter data type")),
+						}, "name"),
 					},
 				}, "type"),
 			},
@@ -387,13 +401,14 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 			locale.Text(t.language, "Company names are unique: create if missing, otherwise reuse and merge scope.\n")+
 			locale.Text(t.language, "One scope entry per line, automatically detected as root domain, URL, IP, CIDR, ICP registration, or company keyword.\n")+
 			locale.Text(t.language, "Always provide reason with attribution evidence such as whois, certificate, or ASN.\n")+
-			locale.Text(t.language, "Guardrails reject bare TLDs and overly broad networks (IPv4 /16-/32, IPv6 /32-/128 only). Invalid lines are skipped and returned in errors."),
+			locale.Text(t.language, "Guardrails reject bare TLDs and overly broad networks (IPv4 /16-/32, IPv6 /32-/128 only). Invalid lines are skipped and returned in errors.\n")+
+			locale.Text(t.language, "Usage:\n1) Call when attributing verified domains/CIDRs/ICPs to an organization.\n2) Example: {\"company\":\"Acme Corp\",\"scope\":\"acme.example\\n198.51.100.0/24\",\"reason\":\"ASN WHOIS match\"}"),
 		obj(map[string]any{
 			"company": str(locale.Text(t.language, "Unique company name: create if missing, reuse if present")),
 			"scope":   str(locale.Text(t.language, "One scope entry per line: domain/URL/IP/CIDR/ICP registration/company keyword")),
 			"reason":  str(locale.Text(t.language, "Required attribution reason with evidence/source")),
 			"logo":    str(locale.Text(t.language, "Optional company icon URL; applies only when creating a company")),
-		}, "company", "scope"),
+		}, "company", "scope", "reason"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.cs == nil {
 				return actool.Errorf(locale.Text(locale.FromContext(ctx), "add_company_scope unavailable: CompanyStore is not initialized")), nil
@@ -441,13 +456,32 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			locale.Text(t.language, "Kinds: company (all company assets), root_domain (entire domain and subdomains), subdomain (one exact hostname), ip, cidr, icp, keyword.\n")+
 			locale.Text(t.language, "Allowed hosts encountered by workers are added automatically as exact subdomains. Add only the minimum scope explicitly requested by the user; never expand it on your own.\n")+
 			locale.Text(t.language, "value: existing company name/ID for company; domain for root_domain/subdomain; IP/network for ip/cidr; registration number/company keyword for icp/keyword.\n")+
-			locale.Text(t.language, "Always provide an auditable reason. Use entries for multiple scope items."),
+			locale.Text(t.language, "Always provide an auditable reason. Use entries for multiple scope items.\n")+
+			locale.Text(t.language, "Usage:\n1) Call only for user-authorized scope not yet anchored on this task.\n2) Example: {\"kind\":\"root_domain\",\"value\":\"example.com\",\"reason\":\"User requested full domain\"}"),
 		obj(map[string]any{
-			"entries": map[string]any{"type": "array", "description": locale.Text(t.language, "Batch [{kind,value}], with kind company/root_domain/subdomain/ip/cidr/icp/keyword"), "items": map[string]any{"type": "object"}},
-			"kind":    str(locale.Text(t.language, "Single item: company/root_domain/subdomain/ip/cidr/icp/keyword")),
-			"value":   str(locale.Text(t.language, "Single item: company name/ID, domain, IP, CIDR, ICP, or keyword")),
-			"reason":  str(locale.Text(t.language, "Required auditable reason for adding scope")),
-		}),
+			"entries": map[string]any{
+				"type":        "array",
+				"description": locale.Text(t.language, "Batch [{kind,value,reason}], with kind company/root_domain/subdomain/ip/cidr/icp/keyword"),
+				"items": obj(map[string]any{
+					"kind": map[string]any{
+						"type":        "string",
+						"enum":        []string{"company", "root_domain", "subdomain", "ip", "cidr", "icp", "keyword"},
+						"description": locale.Text(t.language, "Scope entry kind"),
+					},
+					"value":  str(locale.Text(t.language, "Company name/ID, domain, IP, CIDR, ICP, or keyword")),
+					"domain": str(locale.Text(t.language, "Optional domain alias for value")),
+					"net":    str(locale.Text(t.language, "Optional IP/CIDR alias for value")),
+					"reason": str(locale.Text(t.language, "Optional per-entry auditable reason (falls back to top-level reason)")),
+				}, "kind"),
+			},
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"company", "root_domain", "subdomain", "ip", "cidr", "icp", "keyword"},
+				"description": locale.Text(t.language, "Single item: company/root_domain/subdomain/ip/cidr/icp/keyword"),
+			},
+			"value":  str(locale.Text(t.language, "Single item: company name/ID, domain, IP, CIDR, ICP, or keyword")),
+			"reason": str(locale.Text(t.language, "Required auditable reason for adding scope")),
+		}, "reason"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf(locale.Text(locale.FromContext(ctx), "add_task_scope unavailable: AssetStore is not initialized")), nil
@@ -456,8 +490,11 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				return actool.Errorf(locale.Text(locale.FromContext(ctx), "add_task_scope requires task context; no current task")), nil
 			}
 			type scopeEntry struct {
-				Kind  string `json:"kind"`
-				Value string `json:"value"`
+				Kind   string `json:"kind"`
+				Value  string `json:"value"`
+				Domain string `json:"domain"`
+				Net    string `json:"net"`
+				Reason string `json:"reason"`
 			}
 			var a struct {
 				Entries    []scopeEntry `json:"entries"`
@@ -472,7 +509,18 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			var added []map[string]any
 			errs := map[string]string{}
 			for i, e := range items {
-				ts, err := t.as.AddAgentScopeForLanguage(locale.FromContext(ctx), t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, "agent")
+				val := strings.TrimSpace(e.Value)
+				if val == "" {
+					val = strings.TrimSpace(e.Domain)
+				}
+				if val == "" {
+					val = strings.TrimSpace(e.Net)
+				}
+				rsn := strings.TrimSpace(e.Reason)
+				if rsn == "" {
+					rsn = strings.TrimSpace(a.Reason)
+				}
+				ts, err := t.as.AddAgentScopeForLanguage(locale.FromContext(ctx), t.taskID, strings.TrimSpace(e.Kind), val, rsn, "agent")
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
@@ -495,9 +543,10 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 		"list_untested_assets",
 		locale.Text(t.language, "Find assets within this task's and directly associated tasks' scopes that are not covered by fact anchors. Associated scope is read-only. Use the result to decide whether more tests are needed; it does not decide for you.\n")+
 			locale.Text(t.language, "Optional asset-type filter: root_domain/subdomain/service/app/endpoint/ip.\n")+
-			locale.Text(t.language, "Pagination starts at page 1; page_size defaults to 10. Returns {assets:[{id,type,label}],total,page,page_size}. Requires task context."),
+			locale.Text(t.language, "Pagination starts at page 1; page_size defaults to 10. Returns {assets:[{id,type,label}],total,page,page_size}. Requires task context.\n")+
+			locale.Text(t.language, "Usage:\n1) Call when checking coverage gaps in a scoped engagement.\n2) Example: {\"type\":\"endpoint\",\"page\":1,\"page_size\":10}"),
 		obj(map[string]any{
-			"type":      str(locale.Text(t.language, "Optional asset type: root_domain/subdomain/service/app/endpoint/ip")),
+			"type":      map[string]any{"type": "string", "enum": []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"}, "description": locale.Text(t.language, "Optional asset type: root_domain/subdomain/service/app/endpoint/ip")},
 			"page":      intp(locale.Text(t.language, "Page number, starting at 1 (default 1)")),
 			"page_size": intp(locale.Text(t.language, "Page size, default 10")),
 		}),
@@ -540,10 +589,11 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			locale.Text(t.language, "DSL: field=value fuzzy (ILIKE), field==value exact, field!=value exclusion; numeric fields support > >= < <=; bare terms search all text. Combine AND/OR (AND binds tighter), with parentheses for groups. Supply asset type separately, not in DSL.\n")+
 			locale.Text(t.language, "Without id/ids, dsl must be nonempty; unfiltered full-store queries are prohibited.\n")+
 			locale.Text(t.language, "Fields: domain (root/subdomain/service hostname), root_domain, ip, url, page_title, icp, service_name, app_name, method (GET/POST), service_type (http or other), record_type (A/CNAME), technology (array: = fuzzy, == exact), and integer port/status_code/company_id.\n")+
-			locale.Text(t.language, "Examples: status_code>=400 AND technology=shiro; (port==80 OR port==443) AND technology=nginx"),
+			locale.Text(t.language, "Examples: status_code>=400 AND technology=shiro; (port==80 OR port==443) AND technology=nginx\n")+
+			locale.Text(t.language, "Usage:\n1) Call to look up scoped asset IDs or filter endpoints/services before creating intents or reporting findings.\n2) Example: {\"dsl\":\"port==8080\",\"type\":\"service\",\"limit\":10}"),
 		obj(map[string]any{
 			"dsl":    str(locale.Text(t.language, "DSL expression; see tool description for syntax/fields. Required when id/ids are omitted.")),
-			"type":   str(locale.Text(t.language, "Asset type filter: root_domain, ip, subdomain, app, service, endpoint. Combines with dsl; type alone is insufficient, dsl is still required.")),
+			"type":   map[string]any{"type": "string", "enum": []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"}, "description": locale.Text(t.language, "Asset type filter: root_domain, ip, subdomain, app, service, endpoint. Combines with dsl; type alone is insufficient, dsl is still required.")},
 			"id":     intp(locale.Text(t.language, "Optional single asset ID; mutually exclusive with dsl/type")),
 			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": locale.Text(t.language, "Optional multiple asset IDs; mutually exclusive with dsl/type")},
 			"limit":  intp(locale.Text(t.language, "Optional result limit, default 10")),
@@ -595,7 +645,8 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 		"list_companies",
 		locale.Text(t.language, "List companies in the asset store with their scope and attributed asset counts. Use this to inspect companies and ")+
 			locale.Text(t.language, "obtain company_id for app association in insert_assets or company filtering in list_assets.")+
-			locale.Text(t.language, "Optional search filters company names case-insensitively; empty returns all."),
+			locale.Text(t.language, "Optional search filters company names case-insensitively; empty returns all.\n")+
+			locale.Text(t.language, "Usage:\n1) Call before add_company_scope or insert_assets(type=\"app\") to look up existing company_id.\n2) Example: {\"search\":\"acme\"}"),
 		obj(map[string]any{
 			"search": str(locale.Text(t.language, "Optional case-insensitive company-name filter; empty returns all")),
 		}),
@@ -652,7 +703,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// Keep list_findings so workers can check existing confirmed findings before reporting duplicates.
 		t.listFindings(),
 		t.addFinding(), t.recordFact(),
-		// asset management (handlers guard nil store internally)。
+		// asset management (handlers guard nil store internally).
 		// Workers do not get add_company_scope; defining company scope belongs to planner/main/Auto.
 		t.insertAssets(), t.listAssets(),
 		// Workers may reuse other work traces to avoid duplicate exploration.
@@ -673,7 +724,9 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		// steer_work lets humans correct a running worker without interruption or progress loss.
+		// kill_work lets humans stop/terminate a running worker when requested.
 		t.steerWorkTool(),
+		t.killWorkTool(),
 		// set_goals lets humans add final objectives at runtime for planner reassessment.
 		t.setGoals(),
 		// set_constraints lets humans add/change allow/deny boundaries for planner/worker exploration.

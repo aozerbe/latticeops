@@ -13,7 +13,7 @@ import (
 func NewTaskOutput() CoreTool {
 	return Build(Spec{
 		Name:        "TaskOutput",
-		Description: "Reads the output of a background task started by Bash (run_in_background) or Monitor. You can also Read the task's output-file path directly. Set block=true to wait for the task to finish first.",
+		Description: "Reads the output of a background task started by Bash (run_in_background) or Monitor. You can also Read the task's output-file path directly. Set block=true to wait for the task to finish first.\nUsage:\n1) Pairs with Bash(run_in_background=true) and Monitor using the returned task_id.\n2) Example: {\"task_id\":\"task_1\",\"block\":true,\"timeout_ms\":30000}",
 		Prompt:      "Provide the task_id. With block=true the call waits until the task reaches a terminal state (up to timeout_ms) before returning its output.",
 		Schema: map[string]any{
 			"type": "object",

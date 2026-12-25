@@ -56,7 +56,7 @@ test("host values normalize like domains", () => {
   assert.equal(normalizeCompanyScopeValue({ kind: "host", value: "https://CMS.example.no:8443/x" }), "cms.example.no");
 });
 
-test("host labels and hints translate in every shipped locale", () => {
+test("host labels and hints resolve in English", () => {
   for (const locale of LOCALES) {
     for (const key of ["interface.m2883", "interface.m2884", "interface.m2885"]) {
       const text = translateIn(locale, key);

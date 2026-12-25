@@ -67,7 +67,7 @@ Required/optional environment variables:
 | --- | --- | --- |
 | `DEVIN_BRIDGE_TOKEN` | required | Bearer token; minimum 32 non-whitespace characters |
 | `DEVIN_BRIDGE_BIND` | `127.0.0.1:4098` | Loopback host/port only (`127.0.0.1`, `::1`, or `localhost`) |
-| `DEVIN_CLI_PATH` | `devin` on `PATH` / `~/.local/bin/devin` | Devin CLI executable |
+| `DEVIN_CLI_PATH` | `/home/boris/.local/bin/devin` | Devin CLI executable |
 | `DEVIN_BRIDGE_MAX_SESSIONS` | `6` | Maximum concurrent kept-alive ACP sessions |
 | `DEVIN_BRIDGE_IDLE_TTL` | `600` | Idle session TTL in seconds |
 | `DEVIN_BRIDGE_TIMEOUT_SECONDS` | `600` | Maximum ACP turn wait |
@@ -86,8 +86,7 @@ actively locked.
 
 ## systemd
 
-`deploy/systemd/devin-acp-bridge.service` is a template rendered by
-`scripts/deploy-devin-bridge.sh --bridge-user <user>` to run the bridge from
+`deploy/systemd/devin-acp-bridge.service` runs the bridge as user `boris` from
 `/opt/latticeops-src/adapters/devin-acp` with secrets supplied through
 `/etc/devin-acp-bridge/bridge.env`. Installation and activation are deployment
 steps, not part of repository unit testing.

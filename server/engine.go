@@ -97,8 +97,9 @@ type Engine struct {
 
 	bc *Broadcaster // live activity pub/sub (SSE)
 
-	started  sync.Map // taskID -> bool, so Run is idempotent per task
-	lastAct  sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
+	started       sync.Map // taskID -> bool, so Run is idempotent per task
+	bootstrapping sync.Map // taskID -> bool, Round 0 goal decomposition in progress
+	lastAct       sync.Map // taskID -> int64 unix, last planner/worker activity (heartbeat)
 	llmCalls sync.Map // taskID -> *int64, actual planner/worker/main-agent LLM calls
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
@@ -130,11 +131,12 @@ type Engine struct {
 	workMu sync.Mutex
 	work   map[int64]*workExecution
 
-	// steerBox queues planner course-corrections for a running work (keyed by intent
-	// id). The worker's PreToolUse hook drains it before its next tool call and hands
-	// the message to the model (blocking that call) so it re-plans — no kill needed.
-	steerMu  sync.Mutex
-	steerBox map[int64][]string
+	// steerBox queues live course-corrections (from planner or operator) for a running
+	// work (keyed by intent id). The worker's PreToolUse/Stop hooks drain it and hand
+	// the message to the model so it re-plans — no kill needed.
+	steerMu   sync.Mutex
+	steerBox  map[int64][]steerItem
+	steerReqs map[steerReqKey]steerReqEntry
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
@@ -281,6 +283,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.runtimeMu.Unlock()
 
 	e.started.Delete(taskID)
+	e.bootstrapping.Delete(taskID)
 	e.lastAct.Delete(taskID)
 	e.llmCalls.Delete(taskID)
 	e.paused.Delete(taskID)
@@ -347,12 +350,18 @@ func (e *Engine) execContextFor(parent context.Context, taskID string) context.C
 
 // IsPaused reports whether a task is user-paused.
 func (e *Engine) IsPaused(taskID string) bool {
+	if e == nil {
+		return false
+	}
 	v, ok := e.paused.Load(taskID)
 	return ok && v.(bool)
 }
 
 // Started reports whether the engine loops are running for a task.
 func (e *Engine) Started(taskID string) bool {
+	if e == nil {
+		return false
+	}
 	_, ok := e.started.Load(taskID)
 	return ok
 }
@@ -360,6 +369,9 @@ func (e *Engine) Started(taskID string) bool {
 // LastActivity returns the unix time of the last planner/worker activity for a
 // task (0 if none yet).
 func (e *Engine) LastActivity(taskID string) int64 {
+	if e == nil {
+		return 0
+	}
 	if v, ok := e.lastAct.Load(taskID); ok {
 		return v.(int64)
 	}
@@ -384,6 +396,9 @@ func (e *Engine) EndLLMCall(taskID string) {
 }
 
 func (e *Engine) ActiveLLMCalls(taskID string) int64 {
+	if e == nil {
+		return 0
+	}
 	if v, ok := e.llmCalls.Load(taskID); ok {
 		return atomic.LoadInt64(v.(*int64))
 	}
@@ -392,11 +407,39 @@ func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 
 func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
 
+type steerItem struct {
+	Source  string // "operator" | "planner"
+	Message string
+}
+
+type steerReqKey struct {
+	intentID  int64
+	requestID string
+}
+
+type steerReqEntry struct {
+	message string
+	at      time.Time
+}
+
+const (
+	maxSteerReqCacheSize = 1024
+	steerReqCacheTTL     = 15 * time.Minute
+)
+
+func normalizeSteerSource(source string) string {
+	if strings.EqualFold(strings.TrimSpace(source), "operator") {
+		return "operator"
+	}
+	return "planner"
+}
+
 func NewEngine(m *Manager) *Engine {
 	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
-		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
-		runtimes: map[string]*taskRuntime{}}
+		work: map[int64]*workExecution{}, steerBox: map[int64][]steerItem{},
+		steerReqs: map[steerReqKey]steerReqEntry{},
+		runtimes:  map[string]*taskRuntime{}}
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -410,6 +453,11 @@ func (e *Engine) registerWork(intentID int64, cancel context.CancelCauseFunc) {
 // must be called after the final intent state write so a waiting cancel handler can
 // safely delete the worker's blackboard output without racing a late write.
 func (e *Engine) detachWork(intentID int64) (action string, complete func(error)) {
+	action, _, complete = e.detachWorkAndDrain(intentID)
+	return action, complete
+}
+
+func (e *Engine) detachWorkAndDrain(intentID int64) (action string, undelivered []steerItem, complete func(error)) {
 	e.workMu.Lock()
 	run := e.work[intentID]
 	if run != nil {
@@ -419,12 +467,20 @@ func (e *Engine) detachWork(intentID int64) (action string, complete func(error)
 	}
 	e.workMu.Unlock()
 	e.steerMu.Lock()
+	if q := e.steerBox[intentID]; len(q) > 0 {
+		undelivered = append([]steerItem(nil), q...)
+	}
 	delete(e.steerBox, intentID) // drop any undelivered steering for a finished work
+	for k := range e.steerReqs {
+		if k.intentID == intentID {
+			delete(e.steerReqs, k)
+		}
+	}
 	e.steerMu.Unlock()
 	if run == nil {
-		return action, func(error) {}
+		return action, undelivered, func(error) {}
 	}
-	return action, func(err error) { run.done <- err }
+	return action, undelivered, func(err error) { run.done <- err }
 }
 
 // ControlWork requests a user-visible pause or cancellation and waits until the
@@ -493,50 +549,110 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 	return nil
 }
 
-// SteerWork queues a mid-run course-correction for the work running intentID (the
-// planner's steer_work tool). The worker delivers it before its next tool call and
-// re-plans — no kill. Errors if no work is currently running that intent.
+// SteerWork queues a planner mid-run course-correction for the work running intentID.
+// The worker delivers it before its next tool call (or before completing a text-only turn)
+// and re-plans — no kill. Errors if no work is currently running that intent.
 func (e *Engine) SteerWork(intentID int64, msg string) error {
-	if strings.TrimSpace(msg) == "" {
-		return locale.Errorf("Steering message cannot be empty")
-	}
-	e.workMu.Lock()
-	running := e.work[intentID] != nil
-	e.workMu.Unlock()
-	if !running {
-		return locale.Errorf("Intent %d has no running worker (it may have finished or not yet been claimed)", intentID)
-	}
-	e.steerMu.Lock()
-	e.steerBox[intentID] = append(e.steerBox[intentID], msg)
-	e.steerMu.Unlock()
-	return nil
+	return e.SteerWorkFrom(intentID, "planner", msg)
 }
 
-// drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
-func (e *Engine) drainSteer(intentID int64) (string, bool) {
+// SteerWorkFrom queues a mid-run steering instruction attributed to source ("operator" or "planner").
+func (e *Engine) SteerWorkFrom(intentID int64, source, msg string) error {
+	_, err := e.SteerWorkWithRequest(intentID, source, msg, "")
+	return err
+}
+
+// SteerWorkWithRequest atomically checks that intentID has a live non-stopping worker,
+// enforces (intentID, requestID) idempotency when requestID is non-empty, and queues
+// the steer item into steerBox under lock.
+func (e *Engine) SteerWorkWithRequest(intentID int64, source, msg, requestID string) (deduped bool, err error) {
+	if strings.TrimSpace(msg) == "" {
+		return false, locale.Errorf("Steering message cannot be empty")
+	}
+	src := normalizeSteerSource(source)
+	e.workMu.Lock()
+	defer e.workMu.Unlock()
+	run := e.work[intentID]
+	if run == nil {
+		return false, locale.Errorf("%w: intent %d has no running worker (it may have finished or not yet been claimed)", errWorkControlConflict, intentID)
+	}
+	if run.action != "" {
+		return false, locale.Errorf("%w: intent %d is stopping (%s)", errWorkControlConflict, intentID, run.action)
+	}
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	if e.steerBox == nil {
+		e.steerBox = map[int64][]steerItem{}
+	}
+	if requestID != "" {
+		if e.steerReqs == nil {
+			e.steerReqs = map[steerReqKey]steerReqEntry{}
+		}
+		key := steerReqKey{intentID: intentID, requestID: requestID}
+		if prev, ok := e.steerReqs[key]; ok {
+			if prev.message != msg {
+				return false, locale.Errorf("%w: request_id %q was already used with a different message", errWorkControlConflict, requestID)
+			}
+			return true, nil
+		}
+		now := time.Now()
+		if len(e.steerReqs) >= maxSteerReqCacheSize {
+			for k, v := range e.steerReqs {
+				if now.Sub(v.at) > steerReqCacheTTL || e.work[k.intentID] == nil {
+					delete(e.steerReqs, k)
+				}
+			}
+			for k := range e.steerReqs {
+				if len(e.steerReqs) < maxSteerReqCacheSize {
+					break
+				}
+				delete(e.steerReqs, k)
+			}
+		}
+		e.steerReqs[key] = steerReqEntry{message: msg, at: now}
+	}
+	e.steerBox[intentID] = append(e.steerBox[intentID], steerItem{Source: src, Message: msg})
+	return false, nil
+}
+
+// peekSteer inspects the oldest queued steering message for intentID without removing it.
+func (e *Engine) peekSteer(intentID int64) (steerItem, bool) {
 	e.steerMu.Lock()
 	defer e.steerMu.Unlock()
 	q := e.steerBox[intentID]
 	if len(q) == 0 {
-		return "", false
+		return steerItem{}, false
 	}
-	msg := q[0]
+	return q[0], true
+}
+
+// drainSteer pops the oldest queued steering message for intentID (FIFO), if any.
+func (e *Engine) drainSteer(intentID int64) (steerItem, bool) {
+	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	q := e.steerBox[intentID]
+	if len(q) == 0 {
+		return steerItem{}, false
+	}
+	item := q[0]
 	if len(q) == 1 {
 		delete(e.steerBox, intentID)
 	} else {
 		e.steerBox[intentID] = q[1:]
 	}
-	return msg, true
+	return item, true
 }
 
-// steerHooks wraps the guard's hook runner so the planner can steer a running work:
+// steerHooks wraps the guard's hook runner so the planner or operator can steer a running work:
 // before each tool call it drains a queued course-correction (if any) and blocks the
 // call, handing the message back to the model — which re-plans its next step instead
 // of running the tool. No queued message → the guard behaves exactly as before.
-// It also resumes empty turns; see Stop.
+// It also delivers queued steers on text-only turns and resumes empty turns; see Stop.
 type steerHooks struct {
-	inner harness.HookRunner
-	drain func() (string, bool)
+	inner    harness.HookRunner
+	peek     func() (steerItem, bool)
+	drain    func() (steerItem, bool)
+	canSteer func() bool
 	// nudges counts empty-turn continuations for this intent, bounded by limit. It is a pointer because
 	// the harness copies steerHooks by value and all copies must share the count.
 	nudges *atomic.Int64
@@ -545,8 +661,8 @@ type steerHooks struct {
 	limit int
 	// label resembles "worker-1 · #42" and is used only for logging.
 	label string
-	// emit records a terminal diagnostic in the task transcript when the continuation
-	// budget is exhausted. It is nil in focused hook unit tests.
+	// emit records delivery confirmations and terminal diagnostics in the task transcript.
+	// It is nil in focused hook unit tests.
 	emit func(db.Activity)
 }
 
@@ -629,10 +745,70 @@ func hasUnparsedToolMarkup(messages []llm.Message) bool {
 	return false
 }
 
+func formatSteerPreToolInstruction(ctx context.Context, item steerItem) string {
+	if item.Source == "operator" {
+		return locale.Text(locale.FromContext(ctx), "[Live operator steer] ") + item.Message +
+			locale.Text(locale.FromContext(ctx), "\n(This is the operator's immediate instruction for this intent. The current tool call was not executed. Adjust the next action; this takes precedence over your current plan.)")
+	}
+	return locale.Text(locale.FromContext(ctx), "[Live planner correction] ") + item.Message +
+		locale.Text(locale.FromContext(ctx), "\n(This is the planner's immediate instruction for this intent. The current tool call was not executed. Adjust the next action; this takes precedence over your current plan.)")
+}
+
+func formatSteerStopInstruction(ctx context.Context, item steerItem) string {
+	if item.Source == "operator" {
+		return locale.Text(locale.FromContext(ctx), "[Live operator steer] ") + item.Message +
+			locale.Text(locale.FromContext(ctx), "\n(This is the operator's immediate instruction for this intent. Do not finish yet; act on this instruction before concluding.)")
+	}
+	return locale.Text(locale.FromContext(ctx), "[Live planner correction] ") + item.Message +
+		locale.Text(locale.FromContext(ctx), "\n(This is the planner's immediate instruction for this intent. Do not finish yet; act on this instruction before concluding.)")
+}
+
+func steerAppliedSummary(source, toolName string) string {
+	prefix := "planner correction"
+	if source == "operator" {
+		prefix = "operator steering"
+	}
+	if toolName != "" {
+		return fmt.Sprintf("Applied %s before %s tool call", prefix, toolName)
+	}
+	return fmt.Sprintf("Applied %s before worker completion", prefix)
+}
+
+func isReadOnlyDiagnosticTool(name string) bool {
+	switch name {
+	case "Read", "Grep", "LS", "Glob",
+		"get_worker_trace", "get_worker_output", "list_worker_traces", "search_all_worker_traces",
+		"traffic_get", "traffic_search", "traffic_blob",
+		"graph_overview", "list_findings", "list_facts", "list_assets", "list_companies", "list_goals", "list_untested_assets",
+		"node_detail", "expand_digest",
+		"get_task_graph", "get_task_node_detail", "list_task_findings", "get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
+		"get_finding_traffic", "get_finding_retest_context",
+		"SearchExtraTools", "ToolSearch":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
-	if msg, ok := h.drain(); ok {
-		return true, locale.Text(locale.FromContext(ctx), "[Live planner correction]") + msg +
-			locale.Text(locale.FromContext(ctx), "\n(This is the planner's immediate instruction for this intent. The current tool call was not executed. Adjust the next action; this takes precedence over your current plan.)"), nil
+	if h.peek != nil {
+		if item, ok := h.peek(); ok {
+			if item.Source == "operator" && isReadOnlyDiagnosticTool(name) {
+				if h.inner != nil {
+					return h.inner.PreToolUse(ctx, name, input)
+				}
+				return false, "", nil
+			}
+		}
+	}
+	if h.drain != nil {
+		if item, ok := h.drain(); ok {
+			if h.emit != nil {
+				summary := steerAppliedSummary(item.Source, name)
+				h.emit(db.Activity{Kind: "system", Summary: summary, Detail: summary})
+			}
+			return true, formatSteerPreToolInstruction(ctx, item), nil
+		}
 	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
@@ -646,7 +822,8 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 	}
 }
 
-// Stop extends the guard with empty-turn continuation. Thinking without text or tool calls otherwise
+// Stop delivers queued steering instructions on text-only turns and extends the guard
+// with empty-turn continuation. Thinking without text or tool calls otherwise
 // appears to the harness as natural completion with an empty summary (ReasonCompleted + asst.Text()
 // in query.go), leaving unfinished intent work stranded. Inject a continuation instruction
 // so the model proceeds using its existing reasoning.
@@ -658,6 +835,31 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	)
 	if h.inner != nil {
 		prevent, blocking, msg = h.inner.Stop(ctx, messages)
+	}
+	if !prevent && len(blocking) == 0 && ctx.Err() == nil && h.drain != nil && (h.canSteer == nil || h.canSteer()) {
+		var steerPrompts []string
+		hasOperator := false
+		for {
+			item, ok := h.drain()
+			if !ok {
+				break
+			}
+			if item.Source == "operator" {
+				hasOperator = true
+			}
+			steerPrompts = append(steerPrompts, formatSteerStopInstruction(ctx, item))
+		}
+		if len(steerPrompts) > 0 {
+			if h.emit != nil {
+				src := "planner"
+				if hasOperator {
+					src = "operator"
+				}
+				summary := steerAppliedSummary(src, "")
+				h.emit(db.Activity{Kind: "system", Summary: summary, Detail: summary})
+			}
+			return false, steerPrompts, ""
+		}
 	}
 	// Respect an inner hard stop or continuation message without adding another instruction.
 	// limit<=0 means the user explicitly disabled this layer with an empty-response retry count of -1.
@@ -800,16 +1002,48 @@ func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
 	return nil, nil
 }
 
+// IsBootstrapping reports whether a task is currently running Round 0 goal decomposition.
+func (e *Engine) IsBootstrapping(taskID string) bool {
+	if e == nil {
+		return false
+	}
+	v, ok := e.bootstrapping.Load(taskID)
+	b, _ := v.(bool)
+	return ok && b
+}
+
+func (e *Engine) claimBootstrap(taskID string) bool {
+	if e == nil {
+		return false
+	}
+	_, loaded := e.bootstrapping.LoadOrStore(taskID, true)
+	return !loaded
+}
+
+func (e *Engine) setBootstrapping(taskID string, active bool) {
+	if e == nil {
+		return
+	}
+	if active {
+		e.bootstrapping.Store(taskID, true)
+	} else {
+		e.bootstrapping.Delete(taskID)
+	}
+}
+
 // Ready reports whether a global LLM provider is configured (via the readiness
 // predicate wired at startup).
 func (e *Engine) Ready() bool {
-	return e.readiness != nil && e.readiness()
+	return e != nil && e.readiness != nil && e.readiness()
 }
 
 // ReadyFor reports whether a specific task can resolve a planner/worker pair.
 // An explicit task profile chain can be runnable even when no global default
 // provider is configured, so task status must not rely on Ready alone.
 func (e *Engine) ReadyFor(t *Task) bool {
+	if e == nil {
+		return false
+	}
 	p, w := e.snapshotFor(t)
 	return p != nil && w != nil
 }
@@ -921,8 +1155,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// This branch is pure Go, with no LLM calls or planning-round markers.
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
 			t.drainTriggers() // Discard accumulated done/finding triggers to prevent unbounded growth in long goalless sessions.
-			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// No open or running intents remain: finish with a guarded compare-and-swap to avoid overwriting
+			if active, err := t.Store.HasOpenOrPausedIntent(); err == nil && !active {
+				// No open, running, or paused intents remain: finish with a guarded compare-and-swap to avoid overwriting
 				// concurrent pause, deletion, or timeout-settlement transitions.
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
 					log.Printf(locale.Text(locale.FromContext(ctx), "[goalless] task %s could not persist done state: %v"), t.ID, err)
@@ -940,7 +1174,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.stampFirstRun(t) // First actual planning stamps first_run_at and computes a deadline for timed tasks.
 		e.touch(t.ID)
 		emit := func(r db.Activity) { e.emitActivity(t, r) }
-		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // Cancellable by Pause and bounded by the task deadline.
+		ectx := agent.WithTaskContext(e.clockCtx(e.execContextFor(ctx, t.ID), t, false), taskAgentContext(t)) // Cancellable by Pause and bounded by the task deadline.
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
@@ -1073,7 +1307,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	e.stampFirstRun(t) // First actual execution stamps first_run_at and computes a deadline for timed tasks.
 	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
-	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // Cancellable by Pause and bounded by the task deadline.
+	ectx := agent.WithTaskContext(e.clockCtx(e.execContextFor(ctx, t.ID), t, false), taskAgentContext(t)) // Cancellable by Pause and bounded by the task deadline.
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] task %s could not release claimed intent #%d: %v"), name, t.ID, intent.ID, err)
@@ -1096,21 +1330,41 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// Keep nudges outside the model_error retry loop: the continuation quota belongs to the whole intent,
 	// and another execution attempt must not reset it.
 	hooks := steerHooks{
-		inner:  t.Guard.Hooks(),
-		drain:  func() (string, bool) { return e.drainSteer(iid) },
+		inner: t.Guard.Hooks(),
+		peek:  func() (steerItem, bool) { return e.peekSteer(iid) },
+		drain: func() (steerItem, bool) { return e.drainSteer(iid) },
+		canSteer: func() bool {
+			return !e.IsPaused(t.ID) && !e.IsDeleting(t.ID) && !e.isSettling(t.ID) &&
+				(e.m == nil || !isTerminalStatus(e.m.TaskStatus(t.ID)))
+		},
 		nudges: &atomic.Int64{},
 		limit:  e.emptyTurnNudgeLimit(),
 		label:  label,
+		emit:   taskEmit,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	var emittedGoalStopNotice atomic.Bool
+	workerEmit := func(r db.Activity) {
+		if r.Kind == "result" && r.IsError && errors.Is(context.Cause(workCtx), agent.AbortGoalMet) {
+			r.IsError = false
+			r.Summary = "stopped_on_goal_completion: task completed gracefully; active worker stopped"
+			if strings.TrimSpace(r.Detail) == "" {
+				r.Detail = fmt.Sprintf("Intent #%d stopped gracefully because task %s completed.", intent.ID, t.ID)
+			} else {
+				r.Detail = "stopped_on_goal_completion: task completed gracefully; active worker stopped\n\n" + r.Detail
+			}
+			emittedGoalStopNotice.Store(true)
+		}
+		emit(r)
+	}
 	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
 	var err error
 	if hasChatMessage {
-		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, workerEmit, e.m.enrich, t.NotifyFinding, requestID, message)
 	} else {
-		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, workerEmit, e.m.enrich, t.NotifyFinding)
 	}
 	e.EndLLMCall(t.ID)
 	// Retry model_error outcomes with backoff only while this work still owns the intent and the task
@@ -1127,9 +1381,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		e.BeginLLMCall(t.ID)
 		if hasChatMessage {
-			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, workerEmit, e.m.enrich, t.NotifyFinding, requestID, message)
 		} else {
-			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, workerEmit, e.m.enrich, t.NotifyFinding)
 		}
 		e.EndLLMCall(t.ID)
 	}
@@ -1140,7 +1394,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// work would be wrongly marked stopped.
 	workCause := context.Cause(workCtx)
 	killed := workCtx.Err() != nil && ectx.Err() == nil
-	action, completeWork := e.detachWork(intent.ID)
+	action, undelivered, completeWork := e.detachWorkAndDrain(intent.ID)
+	if len(undelivered) > 0 && !e.IsDeleting(t.ID) {
+		summary := "Queued steering was not delivered before worker stopped or paused"
+		detail := fmt.Sprintf("%d queued steering instruction(s) could not be delivered before worker stopped or paused.", len(undelivered))
+		taskEmit(db.Activity{Kind: "system", IsError: true, Summary: summary, Detail: detail})
+	}
 	// A caller may stop waiting and release its in-memory reservation before the
 	// agent honors cancellation. The named context cause remains authoritative and
 	// still settles the stopped run into a recoverable state.
@@ -1201,6 +1460,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
 			log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] task %s intent #%d could not persist terminal stop: %v"), name, t.ID, intent.ID, err)
+		}
+		if !emittedGoalStopNotice.Load() {
+			taskEmit(db.Activity{
+				Kind:    "system",
+				IsError: false,
+				Summary: "stopped_on_goal_completion: task completed gracefully; active worker stopped",
+				Detail:  fmt.Sprintf("Intent #%d stopped gracefully because task %s completed (status=%s).", intent.ID, t.ID, e.m.TaskStatus(t.ID)),
+			})
 		}
 		log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] task %s intent #%d cancelled because the task completed (stopped)"), name, t.ID, intent.ID)
 		e.touch(t.ID)
@@ -1331,4 +1598,14 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 		}
 	}
 	return nil
+}
+
+func taskAgentContext(t *Task) agent.TaskContext {
+	if t == nil {
+		return agent.TaskContext{}
+	}
+	return agent.TaskContext{
+		TaskKind:  t.TaskKind,
+		SourceDir: t.SourceDir,
+	}
 }

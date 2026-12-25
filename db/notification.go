@@ -14,7 +14,7 @@ import (
 )
 
 // IM notification channel configuration and event layer. Delivery claiming and transitions are in
-// db/notification_delivery.go。
+// db/notification_delivery.go.
 //
 // Preserve these two invariants when changing this file:
 //

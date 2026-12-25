@@ -10,23 +10,20 @@ import { fileURLToPath } from 'node:url';
 assert.equal(process.platform, 'win32', 'Native Windows is required; use node --check on other platforms.');
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixture = mkdtempSync(join(tmpdir(), 'latticeops-windows launcher-'));
-const messages = {
-  en: ['Executable not found: latticeops.exe', 'Exited normally', 'Restart requested; applying update...', 'Exited with code 7; restarting in 1s'],
-  ko: ['실행 파일을 찾을 수 없습니다: latticeops.exe', '정상 종료', '다시 시작 요청; 업데이트 적용 중...', '종료 코드 7; 1초 후 다시 시작'],
-  'zh-Hans': ['未找到可执行文件：latticeops.exe', '已正常退出', '收到重启请求；正在应用更新...', '退出码为 7；1 秒后重启'],
-  'zh-Hant': ['找不到執行檔：latticeops.exe', '已正常結束', '收到重新啟動要求；正在套用更新...', '結束代碼為 7；1 秒後重新啟動'],
-  ja: ['実行ファイルが見つかりません: latticeops.exe', '正常終了しました', '再起動が要求されました。更新を適用中...', '終了コード 7。1 秒後に再起動します'],
-  es: ['No se ha encontrado el ejecutable: latticeops.exe', 'Finalizó normalmente', 'Se ha solicitado reiniciar; aplicando la actualización...', 'Finalizó con el código 7; se reiniciará en 1 s'],
-};
+const [missing, normal, restart, failed] = [
+  'Executable not found: latticeops.exe',
+  'Exited normally',
+  'Restart requested; applying update...',
+  'Exited with code 7; restarting in 1s',
+];
 const definitions = JSON.parse(readFileSync(join(repo, 'locale/definitions.json')));
-assert.deepEqual(Object.keys(messages), definitions.locales.map(language => language.id));
-const vectors = JSON.parse(readFileSync(join(repo, 'locale/matching-vectors.json'))).vectors;
+assert.deepEqual(definitions.locales.map(language => language.id), ['en']);
 const pathKey = Object.keys(process.env).find(key => key.toLowerCase() === 'path') || 'Path';
-const env = { ...process.env, [pathKey]: `${fixture};${process.env[pathKey] || ''}`, SCOPEWEAVER_LANGUAGE: '', ARTEX_LANGUAGE: '', FIXTURE_ROOT: fixture };
-const launch = (language, codes = [0]) => spawnSync(process.env.ComSpec || 'cmd.exe', [
+const env = { ...process.env, [pathKey]: `${fixture};${process.env[pathKey] || ''}`, FIXTURE_ROOT: fixture };
+const launch = (codes = [0]) => spawnSync(process.env.ComSpec || 'cmd.exe', [
   '/d', '/s', '/c', 'start.bat "argument with spaces" "--literal=*"',
 ], {
-  cwd: fixture, env: { ...env, LATTICEOPS_LANGUAGE: language, FIXTURE_CODES: JSON.stringify(codes) },
+  cwd: fixture, env: { ...env, FIXTURE_CODES: JSON.stringify(codes) },
   encoding: 'utf8', timeout: 30000, windowsHide: true, windowsVerbatimArguments: true,
 });
 const success = result => assert.equal(result.status, 0, result.error?.message || result.stderr || result.stdout);
@@ -58,40 +55,31 @@ func main(){root:=os.Getenv("FIXTURE_ROOT");executable,err:=os.Executable();must
   assert.deepEqual(JSON.parse(contents('pings.jsonl')), ['-n', '2', '127.0.0.1']);
   assert.ok(!existsSync(join(fixture, 'count')), 'extensionless ping was mistaken for the child');
   clear();
-  for (const [language, [missing, normal, restart, failed]] of Object.entries(messages)) {
-    rmSync(join(fixture, 'latticeops.exe'), { force: true });
-    clear();
-    const absent = launch(language);
-    assert.equal(absent.status, 1, absent.error?.message || absent.stderr || absent.stdout);
-    assert.equal(absent.stderr.trim(), `[LatticeOps] ${missing}`);
-    assert.equal(absent.stdout.trim(), '');
-    assert.ok(!existsSync(join(fixture, 'count')), 'missing child was invoked');
-    copyFileSync(join(fixture, 'fixture.exe'), join(fixture, 'latticeops.exe'));
-    const exited = launch(language);
-    success(exited);
-    assert.equal(exited.stdout.trim(), `[LatticeOps] ${normal}`);
-    assert.equal(exited.stderr.trim(), '');
-    assert.equal(contents('count'), '1');
-    assert.deepEqual(JSON.parse(contents('args.jsonl')), ['argument with spaces', '--literal=*']);
-    clear();
-    const restarted = launch(language, [75, 7, 7, 7, 7, 7, 7, 7, 7, 75, 7, 0]);
-    success(restarted);
-    assert.equal(contents('count'), '12');
-    assert.equal(restarted.stdout.split(`[LatticeOps] ${restart}`).length - 1, 2);
-    assert.ok(restarted.stdout.trim().endsWith(`[LatticeOps] ${normal}`));
-    assert.ok(restarted.stderr.includes(`[LatticeOps] ${failed}`));
-    for (const line of contents('args.jsonl').trim().split(/\r?\n/)) assert.deepEqual(JSON.parse(line), ['argument with spaces', '--literal=*']);
-    const pings = contents('pings.jsonl').trim().split(/\r?\n/).map(line => JSON.parse(line));
-    assert.deepEqual(pings, [2, 3, 5, 9, 17, 33, 61, 61, 2].map(count => ['-n', String(count), '127.0.0.1']));
-    console.log(`PASS: ${language} native missing/normal/restart/failure messages, arguments, capped backoff and exit-75 reset`);
-  }
-  rmSync(join(fixture, 'latticeops.exe'));
-  for (const { input, expected } of vectors) {
-    const absent = launch(input);
-    assert.equal(absent.status, 1, absent.error?.message || absent.stderr || absent.stdout);
-    assert.equal(absent.stderr.trim(), `[LatticeOps] ${messages[expected || 'en'][0]}`, input);
-  }
-  console.log(`PASS: ${vectors.length} shared matching vectors through native Windows missing-binary output`);
+  rmSync(join(fixture, 'latticeops.exe'), { force: true });
+  clear();
+  const absent = launch();
+  assert.equal(absent.status, 1, absent.error?.message || absent.stderr || absent.stdout);
+  assert.equal(absent.stderr.trim(), `[LatticeOps] ${missing}`);
+  assert.equal(absent.stdout.trim(), '');
+  assert.ok(!existsSync(join(fixture, 'count')), 'missing child was invoked');
+  copyFileSync(join(fixture, 'fixture.exe'), join(fixture, 'latticeops.exe'));
+  const exited = launch();
+  success(exited);
+  assert.equal(exited.stdout.trim(), `[LatticeOps] ${normal}`);
+  assert.equal(exited.stderr.trim(), '');
+  assert.equal(contents('count'), '1');
+  assert.deepEqual(JSON.parse(contents('args.jsonl')), ['argument with spaces', '--literal=*']);
+  clear();
+  const restarted = launch([75, 7, 7, 7, 7, 7, 7, 7, 7, 75, 7, 0]);
+  success(restarted);
+  assert.equal(contents('count'), '12');
+  assert.equal(restarted.stdout.split(`[LatticeOps] ${restart}`).length - 1, 2);
+  assert.ok(restarted.stdout.trim().endsWith(`[LatticeOps] ${normal}`));
+  assert.ok(restarted.stderr.includes(`[LatticeOps] ${failed}`));
+  for (const line of contents('args.jsonl').trim().split(/\r?\n/)) assert.deepEqual(JSON.parse(line), ['argument with spaces', '--literal=*']);
+  const pings = contents('pings.jsonl').trim().split(/\r?\n/).map(line => JSON.parse(line));
+  assert.deepEqual(pings, [2, 3, 5, 9, 17, 33, 61, 61, 2].map(count => ['-n', String(count), '127.0.0.1']));
+  console.log('PASS: en native missing/normal/restart/failure messages, arguments, capped backoff and exit-75 reset');
 } finally {
   rmSync(fixture, { recursive: true, force: true });
 }

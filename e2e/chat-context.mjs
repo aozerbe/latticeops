@@ -3,7 +3,6 @@ import {randomUUID} from "node:crypto";
 import {assertCurrentSummaryFocus} from "./chat-summary-requests.mjs";
 import {waitChatState} from "./chat-controls.mjs";
 import { LOCALES, namespaceMessages } from "./locale-resources.mjs";
-import {withLocaleQuery} from "../web/src/i18n/config.ts";
 const labels = namespaceMessages("interface");
 async function closeContext(page, label) {
  const button=page.getByRole("button",{name:label,exact:true});
@@ -27,7 +26,7 @@ export async function runChatContextChecks({base,token,fixture,step,check,openPa
   // Widen the admitted-but-not-yet-rendered composer interval in the reported
   // desktop/task case. The real controls response is delayed, not replaced; a
   // native press spanning that render caught the old missing readiness wait.
-  const delayedComposer=caseName==="zh-Hant/1440/task";
+  const delayedComposer=caseName==="en/1440/task";
   if(delayedComposer){
    let submitted=false,gated=false;const controlsPath=path.split("?")[0];
    await p.route(candidate=>candidate.pathname===controlsPath||candidate.pathname===`${controlsPath}/inputs`,async route=>{
@@ -53,7 +52,7 @@ export async function runChatContextChecks({base,token,fixture,step,check,openPa
    const switched=await (await api.get(actionURL(path,"context"))).json();check(switched.window===32000&&switched.measured_input===0&&switched.estimated,"stale anchor survived model switch");check(await fixture.calls({operation:"capacity-switch",boundary:"after"})===count,"capacity inspection called provider");await p.getByText("fixture-32",{exact:true}).waitFor();
    const state=await (await api.get(path)).json();const expectedFocus="Preserve URLs";await p.getByLabel(t.chatContextFocus,{exact:true}).fill(expectedFocus);
    const stripFocus=process.env.CHAT_CONTEXT_STRIP_FOCUS_CASE===caseName;
-   const compactURL=withLocaleQuery(`${base}${actionURL(path,"compact")}`,locale);let focusMutation;
+   const compactURL=`${base}${actionURL(path,"compact")}`;let focusMutation;
    const stripCurrentFocus=async route=>{
     const request=route.request();if(request.method()!=="POST")return route.continue();
     check(!focusMutation,"current compact POST mutated more than once");
@@ -62,10 +61,11 @@ export async function runChatContextChecks({base,token,fixture,step,check,openPa
     console.log("context-focus-mutation",JSON.stringify(focusMutation));
     await route.continue({postData:JSON.stringify(mutated)});
    };
-   if(stripFocus)await p.route(compactURL,stripCurrentFocus);
+   const compactMatcher=candidate=>candidate.href===compactURL||candidate.href.startsWith(compactURL+(compactURL.includes("?")?"&":"?"));
+   if(stripFocus)await p.route(compactMatcher,stripCurrentFocus);
    const requestCursor=(await fixture.requests({operation:"manual-compact",boundary:"before",marker:caseMarker})).length;
    await p.locator("[data-chat-compact]").click();await p.getByText(t.chatContextSuccess,{exact:true}).waitFor();
-   if(stripFocus){await p.unroute(compactURL,stripCurrentFocus);check(!!focusMutation,"designated compact POST was not focus-mutated")}
+   if(stripFocus){await p.unroute(compactMatcher,stripCurrentFocus);check(!!focusMutation,"designated compact POST was not focus-mutated")}
    const compacted=await (await api.get(actionURL(path,"context"))).json();check(Number(compacted.history_revision)===Number(state.history_revision)+1,"compact did not publish revision");check(compacted.summary&&compacted.used<switched.used,"compact did not reduce working context");check(compacted.categories.every(category=>category.estimated),"local categories presented as measured");check(compacted.categories.some(category=>category.name==="system")&&compacted.categories.some(category=>category.name==="conversation"),"manual compaction lost category attribution");check(compacted.before_tokens===switched.categories.reduce((sum,category)=>sum+category.tokens,0),"before/after mixes measured usage with estimates");const captured=await fixture.requests({operation:"manual-compact",boundary:"after",marker:caseMarker});
    console.log("context-summary-capture",JSON.stringify({case:caseName,marker:caseMarker,cursor:requestCursor,requestCount:captured.length,focusMutated:!!focusMutation,requests:captured.slice(requestCursor)}));
    const attempts=assertCurrentSummaryFocus(captured,{cursor:requestCursor,marker:caseMarker,focus:expectedFocus});
@@ -74,7 +74,7 @@ export async function runChatContextChecks({base,token,fixture,step,check,openPa
    if(process.env.CHAT_CONTEXT_DEBUG)await p.evaluate(()=>{window.__contextDebug=[];document.addEventListener("focusin",e=>window.__contextDebug.push(["focus",e.target.tagName,e.target.getAttribute("aria-label")]),true);new MutationObserver(()=>{const t=document.querySelector("[data-chat-context-trigger]");window.__contextDebug.push(["state",t?.getAttribute("data-state"),!!document.querySelector("[data-chat-context-panel]")])}).observe(document.body,{subtree:true,attributes:true,attributeFilter:["data-state"],childList:true})});
    await closeContext(p,t.chatContextClose);const posted=[];p.on("request",r=>{if(r.method()==="POST"&&new URL(r.url()).pathname.includes("/controls/inputs"))posted.push(r.url())});await input.fill("/usage");await p.getByRole("button",{name:t.m0073,exact:true}).click();await p.locator("[data-chat-context-panel]").waitFor();check(posted.length===0,"/usage became a model prompt");await closeContext(p,t.chatContextClose);await input.fill("/compress Preserve tool details 1");await p.getByRole("button",{name:t.m0073,exact:true}).click();await p.getByText(t.chatContextSuccess,{exact:true}).waitFor();const compressedAgain=await (await api.get(actionURL(path,"context"))).json();check(Number(compressedAgain.history_revision)===Number(compacted.history_revision)+1,"/compress did not use the context endpoint");check(posted.length===0,"/compress became an admitted model prompt");
   })}finally{if(process.env.CHAT_CONTEXT_DEBUG)console.log("context-debug",JSON.stringify(await p.evaluate(()=>window.__contextDebug?.slice(-45))));await fixture.release();await p.context().close()}
-  if(`${locale}/${width}/${surface}`===(process.env.CHAT_CONTEXT_READINESS_CASE??"zh-Hans/1440/task"))await step(`[${locale}/${width}/${surface}] context panel survives initial controls hydration`,async()=>{
+  if(`${locale}/${width}/${surface}`===(process.env.CHAT_CONTEXT_READINESS_CASE??"en/1440/task"))await step(`[${locale}/${width}/${surface}] context panel survives initial controls hydration`,async()=>{
    // Regression: opening /context before the first controls GET resolves must keep the
    // panel open through that response (the original reset treated first hydration as a
    // session switch, force-closing the panel so the later native close failed). The
@@ -137,7 +137,7 @@ export async function runChatContextChecks({base,token,fixture,step,check,openPa
     check(await fixture.calls()===calls,"readiness guards called the provider");
    }finally{if(!firstReleased)releaseFirst();releaseOld();releaseReopened();await p.context().close()}
   });
-  if(locale+"/"+width+"/"+surface===(process.env.CHAT_CONTEXT_BINDING_CASE??"zh-Hans/1440/task"))await step("["+locale+"/"+width+"/"+surface+"] requested binding resets mounted inspector and rejects late context",async()=>{
+  if(locale+"/"+width+"/"+surface===(process.env.CHAT_CONTEXT_BINDING_CASE??"en/1440/task"))await step("["+locale+"/"+width+"/"+surface+"] requested binding resets mounted inspector and rejects late context",async()=>{
    const tracked=promise=>{promise.catch(()=>{});return promise};
    const within=(promise,ms,message)=>{const timeout=new Promise((_,reject)=>setTimeout(()=>reject(new Error(message)),ms));timeout.catch(()=>{});return Promise.race([promise,timeout])};
    const tasks=[];

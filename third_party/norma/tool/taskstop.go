@@ -10,7 +10,7 @@ import (
 func NewTaskStop() CoreTool {
 	return Build(Spec{
 		Name:        "TaskStop",
-		Description: "Stops a running background task, killing its process tree. Pass a task_id, or omit it to stop all running tasks.",
+		Description: "Stops a running background task, killing its process tree. Pass a task_id, or omit it to stop all running tasks.\nUsage:\n1) Call to terminate a Monitor or background Bash task.\n2) Example: {\"task_id\":\"task_1\"}",
 		Prompt:      "Provide task_id to stop one task, or leave it empty to stop all running tasks.",
 		Schema: map[string]any{
 			"type": "object",

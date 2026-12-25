@@ -1,7 +1,4 @@
 "use client";
-import { useI18n } from "@/i18n";
-import { formatRangeDate } from "@/i18n/calendar.ts";
-
 import * as React from "react";
 
 import { subDays } from "date-fns";
@@ -10,6 +7,8 @@ import type { DateRange } from "react-day-picker";
 import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useI18n } from "@/i18n";
+import { formatRangeDate } from "@/i18n/calendar.ts";
 
 interface DateRangePickerProps {
   value?: DateRange;

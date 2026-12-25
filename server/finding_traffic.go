@@ -368,8 +368,15 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) toolGetFindingTraffic(langs ...locale.Lang) actool.CoreTool {
 	lang := findingToolLanguage(langs)
-	return roTool("get_finding_traffic", locale.Text(lang, "Read a finding's bound real traffic evidence regardless of the capture setting. finding_id is the independent record ID in report_finding JSON, not the exploration node ID on the first line. Omit binding_id to list bindings and version. An empty list is normal: TCP/non-HTTP or uncaptured findings can still be reported using textual/command evidence; binding is optional. For bindings, read body segments using binding_id, side (request/response), and offset. Pass the version actually read as evidence_version to update_finding_report, whose finding_id still uses the exploration node ID."),
-		objSchema(map[string]any{"finding_id": strParam(locale.Text(lang, "Independent finding record ID")), "binding_id": strParam(locale.Text(lang, "Binding ID from the list; omit to return the list")), "side": strParam(locale.Text(lang, "request or response; defaults to response")), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
+	return roTool("get_finding_traffic", locale.Text(lang, "Read a finding's bound real traffic evidence regardless of the capture setting. finding_id is the independent record ID in report_finding JSON, not the exploration node ID on the first line. Omit binding_id to list bindings and version. An empty list is normal: TCP/non-HTTP or uncaptured findings can still be reported using textual/command evidence; binding is optional. For bindings, read body segments using binding_id, side (request/response), and offset. Pass the version actually read as evidence_version to update_finding_report, whose finding_id still uses the exploration node ID.")+
+		"\nUsage:\n1) List bindings/version: {\"finding_id\":\"12\"}\n2) Read body page: {\"finding_id\":\"12\",\"binding_id\":\"5\",\"side\":\"response\",\"offset\":0,\"length\":8192} (advance offset using next_offset).",
+		objSchema(map[string]any{
+			"finding_id": strParam(locale.Text(lang, "Independent finding record ID")),
+			"binding_id": strParam(locale.Text(lang, "Binding ID from the list; omit to return the list")),
+			"side":       map[string]any{"type": "string", "enum": []string{"request", "response"}, "description": locale.Text(lang, "request or response; defaults to response")},
+			"offset":     map[string]any{"type": "integer", "description": "Byte offset for body pagination (default 0)"},
+			"length":     map[string]any{"type": "integer", "description": "Bytes to read (default/max 8192)"},
+		}, "finding_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID      json.RawMessage `json:"finding_id"`

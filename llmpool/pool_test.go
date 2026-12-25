@@ -593,3 +593,90 @@ func TestAllTrippedProbesEarliestExpiringMember(t *testing.T) {
 		t.Fatalf("calls a=%d b=%d, want 0/1", a.calls, b.calls)
 	}
 }
+
+func TestStatusOfParsesMultipleFormats(t *testing.T) {
+	cases := []struct {
+		err  string
+		want int
+	}{
+		{"openai: status 429: too many", 429},
+		{"OpenCode SDK HTTP 402: quota_exhausted", 402},
+		{"ollama: HTTP 404: model not found", 404},
+		{"gateway HTTP status=502 bad gateway", 502},
+		{"dial tcp: connection refused", 0},
+	}
+	for _, tc := range cases {
+		if got := statusOf(errors.New(tc.err)); got != tc.want {
+			t.Errorf("statusOf(%q) = %d, want %d", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestCompat400FailoverAcrossDifferentFormatOrModel(t *testing.T) {
+	compatErr := errors.New("openai: status 400: unsupported_parameter: thinking is not supported")
+	a := &fakeProv{name: "a", errs: []error{compatErr}}
+	aDup := okProv("a-dup", "should-skip-same-format-model")
+	b := okProv("b", "from-anthropic")
+
+	ma := &Member{ID: 1, Name: "a", Format: "openai", Model: "gpt-4o", Rank: RankActive, Prov: a}
+	maDup := &Member{ID: 2, Name: "a-dup", Format: "openai", Model: "gpt-4o", Rank: 20, Prov: aDup}
+	mb := &Member{ID: 3, Name: "b", Format: "anthropic", Model: "claude-3-5", Rank: 10, Prov: b}
+	reg := NewRegistry(nil, nil)
+	p := New([]*Member{ma, maDup, mb}, reg)
+
+	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil || got != "from-anthropic" {
+		t.Fatalf("got %q / %v, want from-anthropic / nil", got, err)
+	}
+	if aDup.calls != 0 {
+		t.Fatalf("identical format/model duplicate was called %d times", aDup.calls)
+	}
+	if reg.IsOpen(1) || reg.Get(1).Fails != 0 {
+		t.Fatalf("compat 400 must not trip member breaker: %+v", reg.Get(1))
+	}
+
+	// Same format/model only: must NOT fail over on 400.
+	pSame := New([]*Member{
+		{ID: 1, Name: "a", Format: "openai", Model: "gpt-4o", Rank: RankActive, Prov: &fakeProv{name: "a", errs: []error{compatErr}}},
+		{ID: 2, Name: "a2", Format: "openai", Model: "gpt-4o", Rank: 10, Prov: okProv("a2", "no")},
+	}, NewRegistry(nil, nil))
+	if _, err := drain(pSame.Stream(context.Background(), llm.CompletionRequest{})); err == nil {
+		t.Fatal("expected compat 400 not to fail over to identical format+model")
+	}
+}
+
+type captureReqProv struct {
+	lastReq llm.CompletionRequest
+	reply   string
+}
+
+func (c *captureReqProv) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	c.lastReq = req
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{}, errors.New("stream must not be called when NonStreaming=true"))
+	}
+}
+
+func (c *captureReqProv) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	c.lastReq = req
+	return llm.Message{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{llm.TextBlock(c.reply)},
+	}, "end_turn", llm.Usage{InputTokens: 3, OutputTokens: 1}, nil
+}
+
+func TestFailoverHonorsPerMemberNonStreamingAndMaxTokens(t *testing.T) {
+	primary := failProv("primary", 429)
+	backup := &captureReqProv{reply: "from-nonstream-backup"}
+	m1 := &Member{ID: 1, Name: "primary", Format: "anthropic", Model: "m1", Rank: RankActive, MaxTokens: 16384, Prov: primary}
+	m2 := &Member{ID: 2, Name: "backup", Format: "openai", Model: "m2", Rank: 10, NonStreaming: true, MaxTokens: 4096, Prov: backup}
+	p := New([]*Member{m1, m2}, NewRegistry(nil, nil))
+
+	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{MaxTokens: 16384}))
+	if err != nil || got != "from-nonstream-backup" {
+		t.Fatalf("got %q / %v, want from-nonstream-backup / nil", got, err)
+	}
+	if backup.lastReq.MaxTokens != 4096 {
+		t.Fatalf("backup MaxTokens = %d, want 4096", backup.lastReq.MaxTokens)
+	}
+}

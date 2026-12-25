@@ -2,10 +2,14 @@ package agent
 
 import (
 	"bytes"
-	"github.com/aozerbe/latticeops/locale"
+	"fmt"
 	"log"
+	"path/filepath"
+	"strings"
 	"text/template"
 	"time"
+
+	"github.com/aozerbe/latticeops/locale"
 )
 
 // PromptOverride, if set, returns the stored system-prompt template for an agent
@@ -17,10 +21,46 @@ var PromptOverride func(agentKey string) (string, bool)
 // Prompt-variable structs — fields mirror each agent's catalog (docs §5a) so a
 // user template referencing a catalog variable renders; referencing anything else
 // fails template execution and falls back to the built-in default.
-type PlannerVars struct{ Goal, Scope, AssetSummary, DataDir, Now string }
-type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now string }
-type MainVars struct{ Goal, AssetSummary, FindingsSummary, DataDir, Now string }
-type GoalsVars struct{ EngagementDescription, DataDir, Now string }
+type PlannerVars struct{ Goal, Scope, AssetSummary, DataDir, Now, TaskKind, SourceDir string }
+type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now, TaskKind, SourceDir string }
+type MainVars struct{ Goal, AssetSummary, FindingsSummary, DataDir, Now, TaskKind, SourceDir string }
+type GoalsVars struct{ EngagementDescription, DataDir, Now, TaskKind, SourceDir string }
+
+func renderTaskWorkspaceContext(tc TaskContext, dataDir string, langs ...locale.Lang) string {
+	kind := strings.TrimSpace(tc.TaskKind)
+	src := strings.TrimSpace(tc.SourceDir)
+	ws := strings.TrimSpace(tc.WorkspacePath)
+	if kind == "" && src == "" && ws == "" {
+		return ""
+	}
+	var b strings.Builder
+	lang := locale.First(langs)
+	b.WriteString(locale.Text(lang, "\n\n**Task engagement & workspace context**:"))
+	if kind != "" {
+		fmt.Fprintf(&b, "\n- Task kind: `%s`", kind)
+		switch kind {
+		case "reverse_engineering":
+			b.WriteString(" (focus on static/dynamic binary & firmware analysis, disassembly, symbols, protocols, and exploitability rather than blind web fuzzing)")
+		case "source_audit":
+			b.WriteString(" (focus on source-code review, data-flow/taint analysis, auth/crypto/logic flaws, and reproducible PoCs)")
+		}
+	}
+	if src != "" {
+		resolved := src
+		if strings.TrimSpace(dataDir) != "" && !filepath.IsAbs(src) {
+			resolved = filepath.Join(dataDir, src)
+		}
+		fmt.Fprintf(&b, "\n- Attached source/artifact directory: `%s` (workspace path `%s` — read-only reference unless tasked with patching; write scratch output only to your run directory)", resolved, src)
+	}
+	if ws != "" && ws != src {
+		resolved := ws
+		if strings.TrimSpace(dataDir) != "" && !filepath.IsAbs(ws) {
+			resolved = filepath.Join(dataDir, ws)
+		}
+		fmt.Fprintf(&b, "\n- Active workspace directory: `%s` (workspace path `%s`)", resolved, ws)
+	}
+	return b.String()
+}
 
 // nowStr is the server-local wall-clock string exposed as the universal {{.Now}}
 // prompt variable. renderSystem runs on every agent turn/round, so this is fresh

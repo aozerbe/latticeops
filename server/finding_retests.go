@@ -89,6 +89,10 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, locale.Text(responseLanguage(w), "finding not found"))
 		return
 	}
+	if err := s.checkVPNPreflightForFinding(f); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
 	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
 	if err != nil {
 		writeError(w, 500, err)
@@ -149,7 +153,8 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) findingRetestTools(langs ...locale.Lang) []actool.CoreTool {
 	lang := findingToolLanguage(langs)
 	return []actool.CoreTool{
-		roTool("get_finding_retest_context", locale.Text(lang, "Read the finding evidence snapshot, retest status, notes, and current task constraints for this retest conversation. Takes no arguments and can read only this conversation."),
+		roTool("get_finding_retest_context", locale.Text(lang, "Read the finding evidence snapshot, retest status, notes, and current task constraints for this retest conversation. Takes no arguments and can read only this conversation.")+
+			"\nUsage:\n1) Call at the start of a finding retest conversation to inspect target evidence and constraints.\n2) Example: {}",
 			objSchema(map[string]any{}), func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 				r, err := s.m.pg.FindingRetestForConversation(ctx, intercept.ConvIDFromContext(ctx))
 				if err != nil {
@@ -173,7 +178,8 @@ func (s *Server) findingRetestTools(langs ...locale.Lang) []actool.CoreTool {
 				}
 				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
 			}),
-		wrTool("record_finding_retest_result", locale.Text(lang, "Save the sole conclusion for the current retest conversation, preserving the original finding evidence and report. When the conversation completes successfully with verdict fixed, the system marks the finding fixed; other verdicts preserve its status. Supply evidence from checks actually performed and explain blockers when the result cannot be confirmed."),
+		wrTool("record_finding_retest_result", locale.Text(lang, "Save the sole conclusion for the current retest conversation, preserving the original finding evidence and report. When the conversation completes successfully with verdict fixed, the system marks the finding fixed; other verdicts preserve its status. Supply evidence from checks actually performed and explain blockers when the result cannot be confirmed.")+
+			"\nUsage:\n1) Call once after re-testing the finding with verdict reproduced, fixed, or inconclusive.\n2) Example: {\"verdict\":\"fixed\",\"summary\":\"Patched query parameterizes input\",\"evidence\":\"curl -> 400 Bad Request\"}",
 			objSchema(map[string]any{
 				"verdict":  map[string]any{"type": "string", "enum": []string{"reproduced", "fixed", "inconclusive"}},
 				"summary":  strParam(locale.Text(lang, "Summary of this retest conclusion")),

@@ -267,9 +267,7 @@ export function UpdateCard() {
           <p className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-destructive text-xs">
             <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
             {swt("interface.m1609")}
-            {info.error}
-            {"　"}
-            {swt("interface.m1610")}
+            {info.error} {swt("interface.m1610")}
           </p>
         )}
 
@@ -287,7 +285,7 @@ export function UpdateCard() {
           <p className="text-muted-foreground text-xs">
             {swt("interface.m1614")}
             <span className="font-mono">{info.asset}</span>
-            {info.size ? `（${humanSize(info.size)}）` : ""}
+            {info.size ? ` (${humanSize(info.size)})` : ""}
             {swt("interface.m1615")}
           </p>
         )}
@@ -304,7 +302,7 @@ export function UpdateCard() {
             {swt("interface.m1617")}
             <span className="font-mono"> docker compose up -d </span>
             {swt("interface.m1618")}
-            <span className="font-mono"> docker compose up -d --build latticeops</span>。
+            <span className="font-mono"> docker compose up -d --build latticeops</span>.
           </p>
         )}
 

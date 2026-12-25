@@ -72,11 +72,7 @@ func TestPriorStockPromptRendersCurrentGuidance(t *testing.T) {
 	bodies := loadLegacyStockPrompts(t)
 	for _, tc := range []struct{ key, lang, marker string }{
 		{"planner", "en", "already recorded finding"},
-		{"planner", "ko", "이미 기록된 발견"},
-		{"planner", "zh-Hans", "已记录的发现"},
 		{"worker", "en", "already recorded finding"},
-		{"worker", "ko", "이미 기록된 발견"},
-		{"worker", "zh-Hans", "已记录的发现"},
 	} {
 		PromptOverride = func(k string) (string, bool) {
 			if k == tc.key {
@@ -309,5 +305,17 @@ func TestDecoratedLegacyStockAddIntentLocalizes(t *testing.T) {
 
 			})
 		}
+	}
+}
+
+func TestPriorStockMetadataRecognizersPreserveCustomEdits(t *testing.T) {
+	if !IsPriorStockDescription("traffic_search", "Query recorded proxy traffic for targets (host required; optionally filter by URL substring or body keyword).") {
+		t.Fatal("legacy traffic_search description not recognized as prior stock")
+	}
+	if IsPriorStockDescription("traffic_search", "operator customized description") {
+		t.Fatal("custom description wrongly matched prior stock")
+	}
+	if IsPriorStockSchema("insert_assets", []byte(`{"custom":true}`)) {
+		t.Fatal("custom schema wrongly matched prior stock")
 	}
 }

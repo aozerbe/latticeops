@@ -88,6 +88,10 @@ func chatWorkDirSpec(workDir string, langs ...locale.Lang) string {
 
 // chatSystem preserves the role default if its stored template is missing or invalid.
 func chatSystem(agentKey, dataDir, workDir string, injected []InjectedSkill, proxyAddr, caCert string, langs ...locale.Lang) string {
+	return chatSystemWithContext(TaskContext{}, agentKey, dataDir, workDir, injected, proxyAddr, caCert, langs...)
+}
+
+func chatSystemWithContext(tc TaskContext, agentKey, dataDir, workDir string, injected []InjectedSkill, proxyAddr, caCert string, langs ...locale.Lang) string {
 	def := DefaultAssistantPrompt
 	switch agentKey {
 	case "auto":
@@ -99,17 +103,17 @@ func chatSystem(agentKey, dataDir, workDir string, injected []InjectedSkill, pro
 	case "retester":
 		def = RetesterDefaultPrompt
 	}
-	system := renderSystem(agentKey, def, chatVars{DataDir: dataDir, Now: nowStr()}, langs...)
+	system := renderSystem(agentKey, def, chatVars{DataDir: dataDir, Now: nowStr(), TaskKind: tc.TaskKind, SourceDir: tc.SourceDir, WorkspacePath: tc.WorkspacePath}, langs...)
 	if agentKey == "pentest" || agentKey == "retester" {
 		system += hostToolingSpec(langs...) + proxyEnvSpec(proxyAddr, caCert, langs...) + hostToolkitBlock(injected, langs...)
 	}
-	return system + chatWorkDirSpec(workDir, langs...)
+	return system + renderTaskWorkspaceContext(tc, dataDir, langs...) + chatWorkDirSpec(workDir, langs...)
 }
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
 // DataDir (server data root) + Now (server wall-clock, refreshed each turn) are the
 // universal ones; any other {{.X}} fails to render and falls back to the role default.
-type chatVars struct{ DataDir, Now string }
+type chatVars struct{ DataDir, Now, TaskKind, SourceDir, WorkspacePath string }
 
 // Chat runs ONE turn of a conversation with the agent identified by agentKey,
 // resuming prior history keyed by sessionID. maxTurns is the per-turn agent step
@@ -137,16 +141,18 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
 	base := actool.DefaultTools()
-	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	toolWrap := resolveToolWrap(ctx)
+	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, ToolWrap: toolWrap})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
-	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir, def.InjectSkills, c.proxyAddr, c.proxyCACert, locale.FromContext(ctx)), def)
+	system, boundary := deferredSystem(chatSystemWithContext(TaskContextFrom(ctx), agentKey, c.workDir, sessionWorkDir, def.InjectSkills, c.proxyAddr, c.proxyCACert, locale.FromContext(ctx)), def)
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SystemPrompt:    append(system, outputLanguageInstruction(locale.FromContext(ctx))),
 		DynamicBoundary: boundary,
 		Tools:           tools,
+		ToolWrap:        toolWrap,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,

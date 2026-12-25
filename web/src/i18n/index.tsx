@@ -1,19 +1,18 @@
 "use client";
 
-// React binding for the locale store. Components call useI18n() and render
-// t("namespace.key"); because `t`, `rich` and `fmt` change identity with the
-// locale, memoized output (React Compiler) refreshes on a language switch.
+// React binding for the English message store. Components call useI18n() and
+// render t("namespace.key").
 
-import { createContext, Fragment, type ReactNode, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
+import { createContext, Fragment, type ReactNode, useContext, useEffect } from "react";
 
 import type { MessageKey } from "./catalog.ts";
 import { DEFAULT_LOCALE, type Locale } from "./config.ts";
 import { createFormatters, type Formatters, type MessageParams } from "./format.ts";
-import { initializeLocale, getLocale, setLocale, subscribeLocale, translateIn } from "./runtime.ts";
+import { getLocale, initializeLocale, setLocale, translateIn } from "./runtime.ts";
 
 export type { MessageKey } from "./catalog.ts";
 export type { Locale } from "./config.ts";
-export { LOCALE_NATIVE_NAMES, LOCALES } from "./config.ts";
+export { DEFAULT_LOCALE, LOCALE_NATIVE_NAMES, LOCALES, SUPPORTED_LOCALES } from "./config.ts";
 export { getLocale, hasMessage, localeHeaders, localizedUrl, setLocale, translate } from "./runtime.ts";
 
 export type TFunction = (key: MessageKey, params?: MessageParams) => string;
@@ -50,48 +49,32 @@ export function renderRich(message: string, params: RichParams = {}, tagFns: Ric
       out.push(<Fragment key={`t${index++}`}>{fn ? fn(inner) : inner}</Fragment>);
     } else {
       const name = match[3];
-      out.push(
-        <Fragment key={`p${index++}`}>{Object.hasOwn(params, name) ? params[name] : match[0]}</Fragment>,
-      );
+      out.push(<Fragment key={`p${index++}`}>{Object.hasOwn(params, name) ? params[name] : match[0]}</Fragment>);
     }
   }
   pushText(message.slice(last));
   return out.length === 1 ? out[0] : out;
 }
 
-const cache = new Map<Locale, I18n>();
+const t: TFunction = (key, params) => translateIn(DEFAULT_LOCALE, key, params);
 
-function i18nFor(locale: Locale): I18n {
-  let value = cache.get(locale);
-  if (!value) {
-    const t: TFunction = (key, params) => translateIn(locale, key, params);
-    value = {
-      locale,
-      setLocale,
-      t,
-      rich: (key, params, tags) => renderRich(translateIn(locale, key), params, tags),
-      fmt: createFormatters(locale),
-    };
-    cache.set(locale, value);
-  }
-  return value;
-}
+const englishI18n: I18n = {
+  locale: DEFAULT_LOCALE,
+  setLocale,
+  t,
+  rich: (key, params, tags) => renderRich(translateIn(DEFAULT_LOCALE, key), params, tags),
+  fmt: createFormatters(DEFAULT_LOCALE),
+};
 
-const I18nContext = createContext<I18n>(i18nFor(DEFAULT_LOCALE));
-
-// The server snapshot (static export prerender) is always English so hydration
-// matches; the stored preference is applied right after hydration.
-const serverSnapshot = () => DEFAULT_LOCALE;
+const I18nContext = createContext<I18n>(englishI18n);
 
 export function LocaleProvider({ children }: { children: ReactNode }) {
-  useEffect(() => { initializeLocale(); }, []);
-  const locale = useSyncExternalStore(subscribeLocale, getLocale, serverSnapshot);
-  const value = useMemo(() => i18nFor(locale), [locale]);
   useEffect(() => {
-    document.documentElement.lang = locale;
-    document.title = value.t("app.metaTitle");
-  }, [locale, value]);
-  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+    initializeLocale();
+    document.documentElement.lang = getLocale();
+    document.title = englishI18n.t("app.metaTitle");
+  }, []);
+  return <I18nContext.Provider value={englishI18n}>{children}</I18nContext.Provider>;
 }
 
 export function useI18n(): I18n {

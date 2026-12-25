@@ -1,4 +1,4 @@
-// Framework-agnostic locale store. React components read it through
+// Framework-agnostic English locale store. React components read it through
 // LocaleProvider/useI18n (src/i18n/index.tsx); non-React modules such as the
 // API client call getLocale()/translate() directly.
 
@@ -19,12 +19,10 @@ import { interpolate, type MessageParams } from "./format.ts";
 
 type Listener = (locale: Locale) => void;
 
-let current: Locale = DEFAULT_LOCALE;
+const current: Locale = DEFAULT_LOCALE;
 let initialized = false;
 const listeners = new Set<Listener>();
 
-// readStoredLocale: localStorage first, then the cookie. No browser-language
-// sniffing — English stays the default until the user picks another locale.
 export function readStoredLocale(): Locale | null {
   if (typeof window === "undefined") return null;
   try {
@@ -41,15 +39,9 @@ export function readStoredLocale(): Locale | null {
 export function initializeLocale() {
   if (initialized || typeof window === "undefined") return;
   initialized = true;
-  const next = readStoredLocale() ?? DEFAULT_LOCALE;
-  const changed = current !== next;
-  current = next;
-  persist(next);
-  if (changed) for (const listener of listeners) listener(next);
+  persist(DEFAULT_LOCALE);
 }
 
-// Rendering starts in English, matching the static-export hydration snapshot.
-// The provider initializes persisted preferences after hydration.
 export function getLocale(): Locale {
   return current;
 }
@@ -67,12 +59,9 @@ function persist(locale: Locale) {
   document.documentElement.lang = locale;
 }
 
-export function setLocale(next: Locale) {
+export function setLocale(_next: Locale) {
   initialized = true;
-  persist(next);
-  if (next === current) return;
-  current = next;
-  for (const listener of listeners) listener(next);
+  persist(DEFAULT_LOCALE);
 }
 
 export function subscribeLocale(listener: Listener): () => void {
@@ -86,32 +75,30 @@ export function hasMessage(key: string): key is MessageKey {
   return Object.hasOwn(catalogs.en, key);
 }
 
-// translateIn never falls back to another language: shipped catalogs are
-// complete by construction (see catalog.ts); an unknown key renders as itself.
-export function translateIn(locale: Locale, key: MessageKey, params?: MessageParams): string {
-  const message = catalogs[locale][key];
+// translateIn resolves English messages from the shipped catalog; an unknown key renders as itself.
+export function translateIn(_locale: Locale, key: MessageKey, params?: MessageParams): string {
+  const message = catalogs.en[key];
   return message === undefined ? key : interpolate(message, params);
 }
 
 export function translate(key: MessageKey, params?: MessageParams): string {
-  return translateIn(getLocale(), key, params);
+  return translateIn(DEFAULT_LOCALE, key, params);
 }
 
 export function localeHeaders(headers?: HeadersInit): Record<string, string> {
-  return withLocaleHeaders(readStoredLocale() ?? getLocale(), headers);
+  return withLocaleHeaders(DEFAULT_LOCALE, headers);
 }
 
 export function localizedUrl(url: string): string {
-  return withLocaleQuery(url, readStoredLocale() ?? getLocale());
+  return withLocaleQuery(url, DEFAULT_LOCALE);
 }
 
 // Test hook: reset module state between cases.
 export function __resetLocaleForTests() {
-  current = DEFAULT_LOCALE;
   initialized = false;
   listeners.clear();
 }
 
 export function getIntlLocale(): string {
-  return intlLocale(getLocale());
+  return intlLocale(DEFAULT_LOCALE);
 }

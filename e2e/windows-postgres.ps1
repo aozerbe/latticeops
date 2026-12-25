@@ -86,7 +86,6 @@ function Start-App([int]$Port, [string]$Credential) {
     $config | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding utf8NoBOM
     return Start-Probe $binary @('-addr', "127.0.0.1:$httpPort", '-data', (Join-Path $scratch 'data'), '-proxy=') $work @{
         LATTICEOPS_CONFIG = $configPath
-        LATTICEOPS_LANGUAGE = 'en'
     }
 }
 

@@ -101,7 +101,7 @@ func (r *Registry) Tool() tool.CoreTool {
 	avail := r.listing()
 	return tool.Build(tool.Spec{
 		Name:        "Skill",
-		Description: "Invokes a named skill — a reusable procedure — and returns its step-by-step instructions for you to follow. Use a skill when the task matches one of the available skills below.",
+		Description: "Invokes a named skill — a reusable procedure — and returns its step-by-step instructions for you to follow. Use a skill when the task matches one of the available skills below.\nUsage:\n1) Call with a skill name from Available skills to load its instructions and unlock any skill-gated MCP tools.\n2) Example: {\"name\":\"blackarch-toolkit\",\"args\":\"target 127.0.0.1\"}",
 		Prompt:      "Available skills:" + avail,
 		Schema: map[string]any{
 			"type": "object",

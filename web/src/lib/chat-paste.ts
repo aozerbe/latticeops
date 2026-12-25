@@ -1,8 +1,6 @@
 export const LARGE_PASTE_THRESHOLD = 3000;
 
-export type ChatPaste =
-  | { kind: "inline" }
-  | { kind: "attach"; files: File[]; text: string; pastedText?: string };
+export type ChatPaste = { kind: "inline" } | { kind: "attach"; files: File[]; text: string; pastedText?: string };
 
 function clipboardFilename(value: string): string {
   let path = value.trim();
@@ -19,7 +17,8 @@ function clipboardFilename(value: string): string {
 export function classifyChatPaste(files: File[], plainText: string): ChatPaste {
   if (files.length) {
     const lines = plainText.trim().split(/\r?\n/);
-    const duplicate = lines.length === files.length && lines.every((line, index) => clipboardFilename(line) === files[index].name);
+    const duplicate =
+      lines.length === files.length && lines.every((line, index) => clipboardFilename(line) === files[index].name);
     return { kind: "attach", files, text: duplicate ? "" : plainText };
   }
   if (plainText.length > LARGE_PASTE_THRESHOLD) {

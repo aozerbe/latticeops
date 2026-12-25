@@ -87,12 +87,33 @@ def _arguments_object(value: Any) -> Any:
     return value
 
 
+def _sanitize_reasoning_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = strip_control_leaks(text)
+    _, cleaned = extract_tool_calls(cleaned)
+    cleaned = re.sub(r"<\s*/?\s*(?:sw_tool|tool_call)\s*>", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _sanitize_transcript_content(text: str) -> str:
+    cleaned = strip_control_leaks(text)
+    if not cleaned:
+        return ""
+    return re.sub(
+        r"(<think(?:ing)?>)(.*?)(</think(?:ing)?>)",
+        lambda m: f"{m.group(1)}{_sanitize_reasoning_text(m.group(2))}{m.group(3)}",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+
 def render_transcript_turns(messages: list[dict]) -> list[str]:
     turns = []
     for msg in messages:
         role = str(msg.get("role", "user")).strip() or "user"
         label = role[:1].upper() + role[1:]
-        text = _content_text(msg.get("content"))
+        text = _sanitize_transcript_content(_content_text(msg.get("content")))
         if role == "assistant":
             body = text
             for call in msg.get("tool_calls") or []:
@@ -167,28 +188,32 @@ def format_initial_prompt(turns: list[str], tools: list, tool_choice: Any, token
     choice_text = json.dumps(tool_choice, separators=(",", ":"), ensure_ascii=False) if isinstance(tool_choice, (dict, list)) else str(tool_choice or "auto")
     preamble = [
         "You are acting as the LLM backend for LatticeOps's Norma runtime.",
-        "Never invoke Devin's native or built-in function tools, including exec, read, edit, grep, glob, filesystem tools, or MCP tools; they are denied by the bridge.",
+        "Never invoke Devin's native or built-in function tools, including exec, read, edit, grep, glob, bash, terminal, write, fetch, search, filesystem tools, or MCP tools; they are denied by the bridge and every session/request_permission call is immediately cancelled.",
     ]
     if tool_lines:
         preamble.extend([
-            "Host tools are declared below. When a tool is needed, emit ONLY one or more plain-text blocks exactly in this form and then stop:",
+            "Host tools are declared below. When a tool is needed, emit ONLY one or more plain-text blocks exactly in this form and then stop immediately (do NOT call any native Devin tool):",
             '<sw_tool>{"name":"<tool_name>","arguments":{}}</sw_tool>',
             "arguments must be a valid JSON object matching the declared schema. LatticeOps executes the tools and returns Tool: results on the next turn.",
-            "Do not use any other tool syntax. When no tool is needed, answer normally without <sw_tool> tags.",
+            "Do not use any other tool syntax or native tool calls. When no tool is needed, answer normally without <sw_tool> tags.",
+            "Never emit <sw_tool> or <tool_call> syntax inside thinking/reasoning blocks or explanatory prose outside actual tool invocations.",
             "Tool declarations:",
             *tool_lines,
             f"tool_choice: {choice_text}",
         ])
     else:
-        preamble.append("No host tools are available; answer normally without <sw_tool> tags.")
+        preamble.append("No host tools are available; answer normally without <sw_tool> tags. Never emit <sw_tool> or <tool_call> syntax in thinking/reasoning or explanatory prose.")
     fitted = _fit_turns(list(turns), token_budget)
     return "\n".join(preamble) + "\n\nTranscript:\n" + "\n".join(fitted)
 
 
-def format_delta_prompt(delta_turns: list[str], has_tools: bool = False) -> str:
+def format_delta_prompt(delta_turns: list[str], has_tools: bool = False, native_tool_rejected: bool = False) -> str:
     prompt = "New transcript turns since the previous turn:\n" + "\n".join(delta_turns)
     if has_tools:
         prompt += '\nRemember: do not call Devin\'s native tools; emit <sw_tool>{"name":"<tool_name>","arguments":{}}</sw_tool> plain-text blocks for host tools, or answer normally when no tool is needed.'
+        prompt += "\nNever place <sw_tool> or <tool_call> tags inside thinking/reasoning blocks or explanatory prose outside actual tool invocations."
+        if native_tool_rejected:
+            prompt += '\n[Bridge notice] Your previous turn attempted a blocked native Devin tool (permission cancelled). Native tools are disabled; emit ONLY <sw_tool>{"name":"<tool_name>","arguments":{}}</sw_tool> using a declared host tool.'
         if any("[No-output reminder]" in turn for turn in delta_turns):
             prompt += "\nThe no-output reminder is a correction: do not repeat analysis; either emit one complete <sw_tool> block now or provide the final answer."
     return prompt
@@ -858,9 +883,10 @@ def extract_tool_calls(text: str, declared_tool_names: set[str] | None = None, o
 
 
 def build_completion_json(completion_id, model, content, reasoning, tool_calls, finish_reason, prompt_tokens, completion_tokens, cached_tokens=0) -> dict:
-    message = {"role": "assistant", "content": content or ""}
-    if reasoning:
-        message["reasoning_content"] = reasoning
+    message = {"role": "assistant", "content": strip_control_leaks(content or "")}
+    clean_reasoning = _sanitize_reasoning_text(reasoning) if reasoning else ""
+    if clean_reasoning:
+        message["reasoning_content"] = clean_reasoning
     if tool_calls:
         message["tool_calls"] = tool_calls
     return {
@@ -958,9 +984,17 @@ class SSEToolFilter:
             next_open = _TOOL_OPEN_RE.search(self._buf, opening.end())
             end = next_open.start() if next_open else len(self._buf)
             raw = self._buf[opening.end():end]
-            if not _tool_payload_is_valid(raw, self.declared_tool_names):
+            try:
+                payload, json_end = _decode_tool_payload(raw)
+                valid = self.declared_tool_names is None or payload["name"] in self.declared_tool_names
+            except Exception:
+                payload, json_end, valid = None, 0, False
+            if not valid:
                 out.append(self._buf[opening.start():end])
-            self._buf = self._buf[end:]
+                self._buf = self._buf[end:]
+            else:
+                removal_end = _unclosed_payload_end(raw, json_end, len(raw))
+                self._buf = self._buf[opening.end() + max(removal_end, 1):]
         return "".join(out)
 
 

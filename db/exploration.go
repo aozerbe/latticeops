@@ -1211,6 +1211,16 @@ WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.e
 	return exists, err
 }
 
+// HasOpenOrPausedIntent reports whether this exploration has any intent still
+// open, running, or paused by the operator. Used by the goalless completion
+// check so a paused intent prevents premature completion.
+func (s *ExplorationStore) HasOpenOrPausedIntent() (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running','paused'))`, s.expID).Scan(&exists)
+	return exists, err
+}
+
 // HasOpenGoal reports whether this exploration still has any goal in state 'open'.
 // false means every goal is met/abandoned (or there are no goals), entering the goalless, manually submitted branch:
 // stop the planner and determine completion by frontier exhaustion. Both met and abandoned count as resolved.
@@ -1845,12 +1855,32 @@ const traceCols = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE
 // are dropped so the caller sees the work's actions + observations, not the
 // model's internal reasoning or token-accounting noise.
 func (s *ExplorationStore) ActivityTrace(nodeID int64, limit int) ([]Activity, error) {
+	return s.ActivityTraceWindow(nodeID, limit, 0, false)
+}
+
+// ActivityTraceWindow returns a window of one work's steps (excluding thinking/usage)
+// in chronological (ascending id) order. When fromTail is true, it selects the
+// newest limit rows after skipping offset rows from the tail.
+func (s *ExplorationStore) ActivityTraceWindow(nodeID int64, limit, offset int, fromTail bool) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.db.Query(`SELECT `+traceCols+`
+	if offset < 0 {
+		offset = 0
+	}
+	var query string
+	if fromTail {
+		query = `SELECT id, node_id, worker, kind, tool, is_error, summary FROM (
+	SELECT id, node_id, COALESCE(worker,'') AS worker, COALESCE(kind,'') AS kind, COALESCE(tool,'') AS tool, is_error, COALESCE(summary,'') AS summary
+	FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage')
+	ORDER BY id DESC LIMIT $3 OFFSET $4
+) sub ORDER BY id ASC`
+	} else {
+		query = `SELECT ` + traceCols + `
 FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage')
-ORDER BY id LIMIT $3`, s.expID, nodeID, limit)
+ORDER BY id ASC LIMIT $3 OFFSET $4`
+	}
+	rows, err := s.db.Query(query, s.expID, nodeID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -1861,16 +1891,39 @@ ORDER BY id LIMIT $3`, s.expID, nodeID, limit)
 // ActivityTraceForTerminalIntent returns one inherited work trace only while its
 // source intent is still terminal at query time.
 func (s *ExplorationStore) ActivityTraceForTerminalIntent(nodeID int64, limit int) ([]Activity, error) {
+	return s.ActivityTraceWindowForTerminalIntent(nodeID, limit, 0, false)
+}
+
+// ActivityTraceWindowForTerminalIntent returns a head/tail window of an inherited
+// work trace in chronological order while its source intent remains terminal.
+func (s *ExplorationStore) ActivityTraceWindowForTerminalIntent(nodeID int64, limit, offset int, fromTail bool) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
+	if offset < 0 {
+		offset = 0
+	}
+	var query string
+	if fromTail {
+		query = `SELECT id, node_id, worker, kind, tool, is_error, summary FROM (
+	SELECT a.id, a.node_id, COALESCE(a.worker,'') AS worker, COALESCE(a.kind,'') AS kind, COALESCE(a.tool,'') AS tool, a.is_error, COALESCE(a.summary,'') AS summary
 	FROM activity a
 	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
 	WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
 	  AND n.state IN ('done','blocked','exhausted','stopped')
 	  AND a.kind NOT IN ('thinking','usage')
-	ORDER BY a.id LIMIT $3`, s.expID, nodeID, limit)
+	ORDER BY a.id DESC LIMIT $3 OFFSET $4
+) sub ORDER BY id ASC`
+	} else {
+		query = `SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
+	FROM activity a
+	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+	WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
+	  AND n.state IN ('done','blocked','exhausted','stopped')
+	  AND a.kind NOT IN ('thinking','usage')
+	ORDER BY a.id ASC LIMIT $3 OFFSET $4`
+	}
+	rows, err := s.db.Query(query, s.expID, nodeID, limit, offset)
 	if err != nil {
 		return nil, err
 	}

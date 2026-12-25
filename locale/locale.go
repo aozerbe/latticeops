@@ -1,11 +1,4 @@
-// Package locale provides LatticeOps's backend internationalization: the
-// supported interface languages, request-safe locale negotiation, and a small
-// message catalog used for human-facing API/report/notification/CLI text.
-//
-// Locale is an INTERFACE/OUTPUT preference only. It never alters user content,
-// raw HTTP evidence, machine identifiers, tool arguments, asset addresses, code,
-// or saved historical data — callers localize explicit human messages via T(),
-// not by recursively translating arbitrary strings.
+// Package locale provides LatticeOps's English-only interface language helpers.
 package locale
 
 import (
@@ -21,44 +14,26 @@ import (
 type Lang string
 
 const (
-	// En is English, the product default.
+	// En is English, the only supported product language.
 	En Lang = "en"
-	// Ko is Korean, the selectable alternative.
-	Ko Lang = "ko"
-	// ZhHans is Simplified Chinese.
-	ZhHans Lang = "zh-Hans"
-	// ZhHant is Traditional Chinese.
-	ZhHant Lang = "zh-Hant"
-	// Ja is Japanese.
-	Ja Lang = "ja"
-	// Es is Spanish.
-	Es Lang = "es"
 )
 
-// Default is the fallback language when nothing else is negotiated.
+// Default is the fallback language.
 const Default = En
 
-// CookieName is the browser cookie the UI sets to persist the chosen locale.
+// CookieName is the browser cookie historically used to persist locale.
 const CookieName = "latticeops_locale"
 
-// QueryParam is the URL query key used on SSE streams and download links, where
-// a header cannot be attached easily.
+// QueryParam is the URL query key used on SSE streams and download links.
 const QueryParam = "lang"
 
-// Supported reports whether l is a language LatticeOps ships translations for.
+// Supported reports whether l is a supported language ("en").
 func Supported(l Lang) bool {
-	for _, d := range definitions {
-		if d.ID == l {
-			return true
-		}
-	}
-	return false
+	return l == En
 }
 
-// Normalize preserves the historical permissive EN/KO primary-subtag behavior.
-// Chinese matching keeps scripts: explicit Hans wins the region; Hant is never
-// mapped to Hans, and unscripted TW/HK/MO select Hant. Bare zh follows the
-// Unicode likely-subtag default zh-Hans-CN. Unsupported tags permit fallback.
+// Normalize accepts English language tags ("en", "en-US", "en_GB", "en;...")
+// and returns (En, true). Non-English or empty tags return (Default, false).
 func Normalize(s string) (Lang, bool) {
 	s = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "_", "-")
 	if s == "" {
@@ -68,22 +43,13 @@ func Normalize(s string) (Lang, bool) {
 	if i := strings.IndexAny(primary, "-;"); i >= 0 {
 		primary = primary[:i]
 	}
-	// Preserve old callers that accept arbitrary EN/KO suffixes and semicolons.
-	if primary == string(En) || primary == string(Ko) {
-		return Lang(primary), true
+	if primary == string(En) {
+		return En, true
 	}
-	parts := strings.Split(s, "-")
-	for _, part := range parts {
-		if part == "" || strings.ContainsAny(part, " ;") {
-			return Default, false
-		}
-	}
-	return matchDefinitions(s, parts, definitions)
+	return Default, false
 }
 
-// matchDefinitions uses declared aliases for additional languages too. Chinese
-// explicit script matching precedes region aliases: Hans-TW stays Hans; Hant-CN
-// stays Hant, never Hans.
+// matchDefinitions keeps definition-driven matching available for unit tests.
 func matchDefinitions(s string, parts []string, defs []Definition) (Lang, bool) {
 	exact := func(token string) (Lang, bool) {
 		for _, d := range defs {
@@ -98,30 +64,9 @@ func matchDefinitions(s string, parts []string, defs []Definition) (Lang, bool) 
 		}
 		return Default, false
 	}
-	if parts[0] == "zh" {
-		script := ""
-		for _, part := range parts[1:] {
-			if len(part) == 4 {
-				if script != "" && script != part {
-					return Default, false
-				}
-				script = part
-			}
-		}
-		if script != "" {
-			return exact("zh-" + script)
-		}
-		if lang, ok := exact(s); ok {
-			return lang, true
-		}
-		// No undeclared Chinese region may silently pick a script.
-		return Default, false
-	}
 	if lang, ok := exact(s); ok {
 		return lang, true
 	}
-	// Longest registered canonical/alias prefix, with subtag boundaries, handles
-	// future language/script/region declarations without a per-language switch.
 	for n := len(parts) - 1; n >= 1; n-- {
 		if lang, ok := exact(strings.Join(parts[:n], "-")); ok {
 			return lang, true
@@ -130,14 +75,9 @@ func matchDefinitions(s string, parts []string, defs []Definition) (Lang, bool) 
 	return Default, false
 }
 
-// serverDefault holds the configured server-wide default language. It is set once
-// at startup (from the settings table / env) and only replaced when an operator
-// changes the setting; per-request negotiation never writes it, so there is no
-// process-global per-request race.
 var serverDefault atomic.Value // stores Lang
 
-// SetServerDefault records the server-wide default language. A zero/unsupported
-// value is coerced to Default so callers can pass through raw settings values.
+// SetServerDefault records the server-wide default language (always coerced to En).
 func SetServerDefault(l Lang) {
 	if !Supported(l) {
 		l = Default
@@ -145,8 +85,7 @@ func SetServerDefault(l Lang) {
 	serverDefault.Store(l)
 }
 
-// ServerDefault returns the configured server-wide default language, or Default
-// when none has been set.
+// ServerDefault returns the configured server-wide default language (En).
 func ServerDefault() Lang {
 	if v, ok := serverDefault.Load().(Lang); ok && Supported(v) {
 		return v
@@ -154,10 +93,7 @@ func ServerDefault() Lang {
 	return Default
 }
 
-// FromEnv resolves a server default from the LatticeOps/ScopeWeaver/ARTEX language env vars.
-// LATTICEOPS_LANGUAGE wins over SCOPEWEAVER_LANGUAGE and legacy ARTEX_LANGUAGE. It intentionally does
-// NOT consult the OS LANG/LC_* locale, so a Korean desktop never silently flips
-// the product to Korean. ok is false when no variable names a supported language.
+// FromEnv resolves a server default from LATTICEOPS_LANGUAGE / SCOPEWEAVER_LANGUAGE / ARTEX_LANGUAGE.
 func FromEnv(getenv func(string) string) (Lang, bool) {
 	for _, key := range []string{"LATTICEOPS_LANGUAGE", "SCOPEWEAVER_LANGUAGE", "ARTEX_LANGUAGE"} {
 		if raw := getenv(key); strings.TrimSpace(raw) != "" {
@@ -179,8 +115,7 @@ func WithLang(ctx context.Context, l Lang) context.Context {
 	return context.WithValue(ctx, ctxKey{}, l)
 }
 
-// FromContext returns the language stored by WithLang, or the server default when
-// the context carries none.
+// FromContext returns the language stored by WithLang, or Default.
 func FromContext(ctx context.Context) Lang {
 	if ctx != nil {
 		if l, ok := ctx.Value(ctxKey{}).(Lang); ok && Supported(l) {
@@ -190,10 +125,7 @@ func FromContext(ctx context.Context) Lang {
 	return ServerDefault()
 }
 
-// FromRequest negotiates the language for an HTTP request using the agreed
-// precedence: ?lang= query > Accept-Language header > latticeops_locale cookie >
-// server default. It is pure (reads only the request) and so is safe to call from
-// concurrent handlers.
+// FromRequest negotiates the language for an HTTP request, always resolving to En.
 func FromRequest(r *http.Request) Lang {
 	if r == nil {
 		return ServerDefault()
@@ -214,9 +146,6 @@ func FromRequest(r *http.Request) Lang {
 	return ServerDefault()
 }
 
-// fromAcceptLanguage picks the highest-priority supported language from a
-// standard Accept-Language header, honoring q-weights. Entries without an
-// explicit q default to q=1.0 and keep their header order.
 func fromAcceptLanguage(header string) (Lang, bool) {
 	if strings.TrimSpace(header) == "" {
 		return Default, false
@@ -239,7 +168,6 @@ func fromAcceptLanguage(header string) (Lang, bool) {
 		if !ok || q <= 0 || q > 1 {
 			continue
 		}
-		// A strict comparison preserves header order among equal weights.
 		if q > bestQ {
 			bestQ, bestLang, found = q, l, true
 		}
@@ -247,8 +175,6 @@ func fromAcceptLanguage(header string) (Lang, bool) {
 	return bestLang, found
 }
 
-// parseQ extracts the q-value from an Accept-Language parameter segment like
-// "q=0.8". Missing weights default to 1.0; malformed weights are rejected.
 func parseQ(seg string) float64 {
 	seg = strings.TrimSpace(seg)
 	if !strings.HasPrefix(seg, "q=") {
@@ -269,7 +195,7 @@ func Resolve(l Lang) Lang {
 	return ServerDefault()
 }
 
-// First supports optional language arguments without breaking existing callers.
+// First supports optional language arguments.
 func First(langs []Lang) Lang {
 	if len(langs) > 0 {
 		return Resolve(langs[0])

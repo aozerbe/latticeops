@@ -886,6 +886,14 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 
 // ---------- mcp ----------
 
+type mcpServerResponse struct {
+	*db.MCPServer
+	LastError     string     `json:"last_error,omitempty"`
+	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
+	LatencyMS     int64      `json:"latency_ms,omitempty"`
+	Healthy       *bool      `json:"healthy,omitempty"`
+}
+
 func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -896,10 +904,19 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err)
 		return
 	}
-	if ms == nil {
-		ms = []*db.MCPServer{}
+	pool := s.mcpPool()
+	out := make([]mcpServerResponse, 0, len(ms))
+	for _, m := range ms {
+		item := mcpServerResponse{MCPServer: m}
+		if diag, ok := pool.GetDiag(m.ID); ok {
+			item.LastError = diag.LastError
+			item.LastCheckedAt = diag.LastCheckedAt
+			item.LatencyMS = diag.LatencyMS
+			item.Healthy = diag.Healthy
+		}
+		out = append(out, item)
 	}
-	writeJSON(w, 200, map[string]any{"servers": ms})
+	writeJSON(w, 200, map[string]any{"servers": out})
 }
 
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
@@ -912,24 +929,42 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, err)
 		return
 	}
+	if err := validateMCPServer(&m); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	isNew := m.ID == 0
+	var prev *db.MCPServer
+	if !isNew {
+		if all, err := pg.ListMCP(); err == nil {
+			for _, cur := range all {
+				if cur.ID == m.ID {
+					prev = cur
+					break
+				}
+			}
+		}
+	}
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
 		writeError(w, 500, err)
 		return
 	}
-	// On initial add, auto-discover + cache the tool list so the UI shows it right
-	// away (bounded so a slow/broken server can't hang the request). Skipped on
-	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
-	if isNew && m.Enabled {
-		m.ID = id
+	m.ID = id
+	// Evict any pooled connections for this server synchronously on save/edit.
+	s.mcpPool().Invalidate(id)
+
+	configChanged := prev == nil || mcpConfigHash(prev) != mcpConfigHash(&m) || (!prev.Enabled && m.Enabled)
+	resp := map[string]any{"id": id}
+	if m.Enabled && (isNew || configChanged) {
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf(locale.Text(responseLanguage(w), "[mcp] Tool discovery failed after adding %s: %v"), m.Name, derr)
+			log.Printf(locale.Text(responseLanguage(w), "[mcp] Tool discovery failed after saving %s: %v"), m.Name, derr)
+			resp["discovery_error"] = derr.Error()
 		}
 		cancel()
 	}
-	writeJSON(w, 200, map[string]any{"id": id})
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
@@ -942,6 +977,8 @@ func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err)
 		return
 	}
+	s.mcpPool().Invalidate(id)
+	s.mcpPool().ClearDiag(id)
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 

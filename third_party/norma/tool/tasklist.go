@@ -11,7 +11,7 @@ import (
 func NewTaskList() CoreTool {
 	return Build(Spec{
 		Name:        "TaskList",
-		Description: "Lists the background tasks started in this session with their status, exit code, and command.",
+		Description: "Lists the background tasks started in this session with their status, exit code, and command.\nUsage:\n1) Call to see active/completed background task IDs started by Bash(run_in_background) or Monitor.\n2) Example: {}",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
 		ReadOnly:    always,
 		Concurrent:  always,

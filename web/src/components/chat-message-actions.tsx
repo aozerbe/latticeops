@@ -1,21 +1,23 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { getIntlLocale } from "@/i18n/runtime";
-import { useI18n } from "@/i18n";
-import type { useChatControls } from "@/hooks/use-chat-controls";
+
+import { ChatAttachmentChips } from "@/components/chat-attachment-chips";
+import { MentionTextarea } from "@/components/mention-textarea";
+import { Transcript } from "@/components/transcript";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { useChatAttachments, useChatDraft } from "@/hooks/use-chat-attachments";
+import type { useChatControls } from "@/hooks/use-chat-controls";
+import { useI18n } from "@/i18n";
+import { getIntlLocale } from "@/i18n/runtime";
 import { newChatID } from "@/lib/chat-attachment-state";
 import { availableHistoryActions, parseChatHistoryPrompt } from "@/lib/chat-history-actions";
 import type { Activity, ChatAttempt, ChatHistoryResult, ChatPrompt, ChatSessionRef } from "@/lib/types";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { MentionTextarea } from "@/components/mention-textarea";
-import { ChatAttachmentChips } from "@/components/chat-attachment-chips";
-import { Transcript } from "@/components/transcript";
 
 type Controls = ReturnType<typeof useChatControls>;
 type Mutation = "retry" | "edit" | "branch";
@@ -40,6 +42,7 @@ function PromptEditor({
         ? { scope: "session", id: `conv-${session.conversation_id}` }
         : { scope: "task", id: session.task_id },
   });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset draft editor only when switching message id.
   useEffect(() => {
     setText(prompt.text);
     attachments.loadUploaded(prompt.attachments);
@@ -48,9 +51,10 @@ function PromptEditor({
       setText("");
     };
   }, [id]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: propagate prompt readiness when text or attachments change.
   useEffect(
     () => onChange({ text, attachments: attachments.uploaded }, attachments.canSubmit),
-    [text, attachments.items],
+    [text, attachments.uploaded, attachments.canSubmit],
   );
   return (
     <>
@@ -113,7 +117,7 @@ function AttemptTrace({ attempt, controls }: { attempt: ChatAttempt; controls: C
       )}
       {items && (
         <Transcript
-          activity={items.map(item=>({...item,inherited:true}))}
+          activity={items.map((item) => ({ ...item, inherited: true }))}
           chat
           fetchDetail={async (seq) => items.find((item) => item.seq === seq)?.detail ?? ""}
         />
@@ -166,7 +170,7 @@ export function ChatMessageActions({
     return () => {
       live = false;
     };
-  }, [dialog?.id, activity.turn_id]);
+  }, [dialog?.kind, activity.turn_id, controls]);
   if (!state || (activity.kind !== "user" && activity.kind !== "result")) return null;
   const actions = availableHistoryActions(activity, state);
   async function submit() {
@@ -246,7 +250,7 @@ export function ChatMessageActions({
           {t("interface.chatBranch")}
         </Button>
       )}
-      {(!activity.turn_id || activity.history_mutable!==true&&!state.active) && (
+      {(!activity.turn_id || (activity.history_mutable !== true && !state.active)) && (
         <span className="text-muted-foreground" title={t("interface.chatHistoryUnavailable")}>
           ⓘ {t("interface.chatHistoryUnavailable")}
         </span>

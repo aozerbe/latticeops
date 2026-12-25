@@ -140,6 +140,7 @@ type Server struct {
 	// Startup and periodic DB users must finish before the manager closes stores.
 	backgroundWG sync.WaitGroup
 	side         *sideQuestionState
+	master       *masterHub
 
 	hostToolsStore *hosttools.Store
 }
@@ -183,12 +184,16 @@ func newServer(ctx context.Context, m *Manager, skillDir string, dataDir string,
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
+		master:         newMasterHub(),
 		hostToolsStore: hosttools.NewStore(filepath.Join(dataDir, "host-tools-index.json"))}
 	s.ctx = agent.WithCallbackOwner(s.ctx, s.reserveBackgroundWork)
 	s.llmHealth = newLLMHealthRegistry(m.pg, s.startBackgroundWork)
 	// Recovery must finish before any internal producer or task runtime starts.
 	if err := s.recoverChatControls(); err != nil {
 		return nil, fmt.Errorf("chat startup recovery: %w", err)
+	}
+	if err := s.recoverMasterRuns(); err != nil {
+		return nil, fmt.Errorf("master startup recovery: %w", err)
 	}
 	s.initSideQuestions()
 	// Circuit thresholds/cooldown are hot-path failure settings. Push the global retry policy into Registry
@@ -305,6 +310,17 @@ func newServer(ctx context.Context, m *Manager, skillDir string, dataDir string,
 	return s, nil
 }
 
+// Close stops pooled MCP clients and drains active server work cleanly.
+func (s *Server) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.CloseMCPPool()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.DrainChats(ctx)
+}
+
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
@@ -397,14 +413,24 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	return cfg, true
 }
 
+type llmConfigOverrides struct {
+	streaming        *bool
+	maxTokens        *int
+	maxTokensField   *string
+	sessionHeaderKey *string
+}
+
 // saveLLMConfig persists the LLM config as the active "default" profile in PG.
 func (s *Server) saveLLMConfig(cfg agent.Config) error {
+	return s.saveLLMConfigWithOverrides(cfg, llmConfigOverrides{})
+}
+
+func (s *Server) saveLLMConfigWithOverrides(cfg agent.Config, ov llmConfigOverrides) error {
 	// cfg.Provider() returns a supported format matching the DB CHECK constraint.
 	format := cfg.Provider()
 	var id int64
-	// This legacy endpoint omits failover, transport, and output-limit parameters, so preserve stored values.
-	// Otherwise saving would silently reset priority, pool_exclude, streaming, and output limits
-	// (max_tokens / max_tokens_field) to zero values.
+	// Preserve stored values for any parameters omitted by the caller so partial
+	// updates do not reset priority, pool_exclude, streaming, or output limits.
 	var priority int
 	var poolExclude bool
 	streaming := true // Existing databases and new profiles default to streaming.
@@ -430,6 +456,25 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 				break
 			}
 		}
+	}
+	if ov.streaming != nil {
+		streaming = *ov.streaming
+	}
+	if ov.maxTokens != nil {
+		if *ov.maxTokens < 0 {
+			maxTokens = 0
+		} else {
+			maxTokens = *ov.maxTokens
+		}
+	}
+	if ov.maxTokensField != nil {
+		maxTokensField = *ov.maxTokensField
+	}
+	if format != "openai" || maxTokensField != llm.MaxTokensFieldCompletion {
+		maxTokensField = ""
+	}
+	if ov.sessionHeaderKey != nil {
+		sessionHeaderKey = strings.TrimSpace(*ov.sessionHeaderKey)
 	}
 	newID, err := s.m.pg.SaveProfile(&db.LLMProfile{
 		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
@@ -728,6 +773,7 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerSideRoutes(mux)
+	s.registerMasterRoutes(mux)
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
@@ -787,11 +833,13 @@ func (s *Server) Handler() http.Handler {
 	// Workspace file manager rooted at workDir.
 	mux.HandleFunc("GET /api/workspace/list", s.wsList)
 	mux.HandleFunc("GET /api/workspace/read", s.wsRead)
+	mux.HandleFunc("GET /api/workspace/context", s.wsContext)
 	mux.HandleFunc("POST /api/workspace/write", s.wsWrite)
 	mux.HandleFunc("POST /api/workspace/mkdir", s.wsMkdir)
 	mux.HandleFunc("DELETE /api/workspace/delete", s.wsDelete)
 	mux.HandleFunc("GET /api/workspace/download", s.wsDownload)
 	mux.HandleFunc("POST /api/workspace/upload", s.wsUpload)
+	mux.HandleFunc("GET /api/tasks/{id}/workspace", s.taskWorkspace)
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
@@ -808,6 +856,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
+	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/steer", s.steerWorker)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/rerun", s.rerunIntent)    // Rerun one blocked/exhausted/stopped intent.
 	mux.HandleFunc("POST /api/tasks/{id}/intents/rerun-blocked", s.rerunBlocked) // Rerun all blocked intents in the task.
 	mux.HandleFunc("POST /api/active", s.setActive)
@@ -878,6 +927,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	mux.HandleFunc("GET /api/vpn/status", s.handleVPNStatus)
+	mux.HandleFunc("POST /api/vpn/verify", s.handleVPNVerify)
 	// Finding notification channels are independent resources with multiple instances and individual filters,
 	// so they use dedicated REST endpoints rather than flat /api/settings keys.
 	mux.HandleFunc("GET /api/notify/meta", s.notifyMeta)
@@ -1008,6 +1059,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.interceptDecide)
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
+	mux.HandleFunc("GET /api/intercept/export", s.interceptExport)
 	mux.HandleFunc("GET /api/intercept/history/{id}", s.interceptDetail)
 	mux.HandleFunc("GET /api/intercept/history/{id}/execution", s.interceptExecution)
 	mux.HandleFunc("GET /api/intercept/task/{taskID}", s.interceptListTaskItems)
@@ -1137,6 +1189,16 @@ func applyTaskMetrics(dto *TaskDTO, metric db.TaskListMetrics, liveActivity int6
 	}
 }
 
+func (s *Server) applyTaskPhase(dto *TaskDTO, taskID string) {
+	if dto == nil {
+		return
+	}
+	if s.engine != nil && s.engine.IsBootstrapping(taskID) && !dto.Paused && !dto.Queued && !isTerminalStatus(dto.Status) {
+		dto.Bootstrapping = true
+		dto.Phase = "initializing_goals"
+	}
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	active := ""
 	if t := s.m.ActiveTask(); t != nil {
@@ -1145,9 +1207,17 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	list := s.m.List()
 	metrics, _ := s.m.PG().TaskListMetricsAll()
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	wsMeta, _ := s.m.PG().TaskWorkspaceMetaAll()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			if meta, ok := wsMeta[tid]; ok {
+				dto.TaskKind = meta.TaskKind
+				dto.SourceDir = meta.SourceDir
+			}
+		}
+		s.applyTaskPhase(&dto, t.ID)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		var liveActivity int64
 		if s.engine != nil {
@@ -1169,13 +1239,15 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 		return lifecycle.Status
 	case lifecycle.Queued:
 		return "queued"
-	case lifecycle.Paused || s.engine.IsPaused(t.ID):
+	case lifecycle.Paused || (s.engine != nil && s.engine.IsPaused(t.ID)):
 		return "paused"
-	case t.llmStateSnapshot().FailoverState == "chain_exhausted" && s.engine.Started(t.ID):
+	case t.llmStateSnapshot().FailoverState == "chain_exhausted" && s.engine != nil && (s.engine.Started(t.ID) || s.engine.IsBootstrapping(t.ID)):
 		// LLM readiness is an execution dependency, not lifecycle state. Keeping
 		// an exhausted task running lets the user edit/reset its chain directly.
 		return "running"
-	case s.engine.ReadyFor(t) && s.engine.Started(t.ID):
+	case s.engine != nil && s.engine.IsBootstrapping(t.ID):
+		return "running"
+	case s.engine != nil && s.engine.ReadyFor(t) && s.engine.Started(t.ID):
 		return "running"
 	default:
 		return "created"
@@ -1194,10 +1266,24 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	// resume the engine for the opened task (idempotent — no-op if already running).
-	// Queued tasks may become active for viewing without starting the engine; reconciliation enforces admission limits.
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+	// Route through the serialized admission/bootstrap path so Round 0 goals and
+	// constraints always finish before workers claim intents. Never unpause a
+	// user-paused task, revive a terminal task, or start a queued task.
+	if t, ok := s.m.Task(req.ID); ok && s.engine != nil {
+		lifecycle := t.lifecycleSnapshot()
+		if !lifecycle.Queued && !lifecycle.Paused && !s.engine.IsPaused(t.ID) && !isTerminalStatus(lifecycle.Status) {
+			switch {
+			case s.engine.IsBootstrapping(t.ID):
+				// Round 0 bootstrap is already in flight and will call engine.Run on completion.
+			case s.engine.Started(t.ID):
+				s.engine.Run(s.ctx, t)
+			default:
+				mode := s.resumeAdmissionMode(t)
+				if _, err := s.admitTask(t, mode); err != nil {
+					log.Printf(locale.Text(locale.ServerDefault(), "[active] task %s admission failed: %v"), t.ID, err)
+				}
+			}
+		}
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -1378,17 +1464,21 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	writeJSON(w, 200, map[string]any{
-		"configured":       s.llmOn,
-		"provider":         s.llmCfg.Provider(),
-		"model":            s.llmCfg.Model,
-		"base_url":         s.llmCfg.BaseURL,
-		"proxy":            s.llmCfg.Proxy,
-		"key_set":          s.llmCfg.APIKey != "",
-		"rate_per_second":  s.llmCfg.RatePerSecond,
-		"rate_per_minute":  s.llmCfg.RatePerMinute,
-		"context_window_k": s.llmCfg.ContextWindowK,
-		"thinking_type":    s.llmCfg.ThinkingType,
-		"reasoning_effort": s.llmCfg.ReasoningEffort,
+		"configured":         s.llmOn,
+		"provider":           s.llmCfg.Provider(),
+		"model":              s.llmCfg.Model,
+		"base_url":           s.llmCfg.BaseURL,
+		"proxy":              s.llmCfg.Proxy,
+		"key_set":            s.llmCfg.APIKey != "",
+		"rate_per_second":    s.llmCfg.RatePerSecond,
+		"rate_per_minute":    s.llmCfg.RatePerMinute,
+		"context_window_k":   s.llmCfg.ContextWindowK,
+		"thinking_type":      s.llmCfg.ThinkingType,
+		"reasoning_effort":   s.llmCfg.ReasoningEffort,
+		"streaming":          s.llmCfg.Stream,
+		"max_tokens":         s.llmCfg.MaxTokens,
+		"max_tokens_field":   s.llmCfg.MaxTokensField,
+		"session_header_key": s.llmCfg.SessionHeaderKey,
 	})
 }
 
@@ -1403,18 +1493,22 @@ func profileCredentialCompatible(cfg agent.Config, storedFormat, storedURL strin
 // setLLM configures the LLM at runtime. A blank api_key keeps a compatible active key.
 func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		KeepAlive       string  `json:"keep_alive"`
-		MaxConcurrent   int     `json:"llm_max_concurrent"`
-		Provider        string  `json:"provider"`
-		Model           string  `json:"model"`
-		BaseURL         string  `json:"base_url"`
-		Proxy           string  `json:"proxy"`
-		APIKey          string  `json:"api_key"`
-		RatePerSecond   float64 `json:"rate_per_second"`
-		RatePerMinute   float64 `json:"rate_per_minute"`
-		ContextWindowK  int     `json:"context_window_k"`
-		ThinkingType    string  `json:"thinking_type"`
-		ReasoningEffort string  `json:"reasoning_effort"`
+		KeepAlive        string  `json:"keep_alive"`
+		MaxConcurrent    int     `json:"llm_max_concurrent"`
+		Provider         string  `json:"provider"`
+		Model            string  `json:"model"`
+		BaseURL          string  `json:"base_url"`
+		Proxy            string  `json:"proxy"`
+		APIKey           string  `json:"api_key"`
+		RatePerSecond    float64 `json:"rate_per_second"`
+		RatePerMinute    float64 `json:"rate_per_minute"`
+		ContextWindowK   int     `json:"context_window_k"`
+		ThinkingType     string  `json:"thinking_type"`
+		ReasoningEffort  string  `json:"reasoning_effort"`
+		Streaming        *bool   `json:"streaming"`
+		MaxTokens        *int    `json:"max_tokens"`
+		MaxTokensField   *string `json:"max_tokens_field"`
+		SessionHeaderKey *string `json:"session_header_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, 400, err)
@@ -1426,6 +1520,22 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
+	if req.Streaming != nil {
+		cfg.Stream = *req.Streaming
+	}
+	if req.MaxTokens != nil && *req.MaxTokens > 0 {
+		cfg.MaxTokens = *req.MaxTokens
+	}
+	if req.MaxTokensField != nil {
+		if cfg.Provider() == "openai" && *req.MaxTokensField == llm.MaxTokensFieldCompletion {
+			cfg.MaxTokensField = llm.MaxTokensFieldCompletion
+		} else {
+			cfg.MaxTokensField = ""
+		}
+	}
+	if req.SessionHeaderKey != nil {
+		cfg.SessionHeaderKey = strings.TrimSpace(*req.SessionHeaderKey)
+	}
 	if k := req.ContextWindowK; k > 0 { // 0 = keep default (200K); cap at 1M
 		if k > 1000 {
 			k = 1000
@@ -1449,7 +1559,13 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, locale.Text(responseLanguage(w), "provider init failed: ")+locale.ErrorMessage(responseLanguage(w), err))
 		return
 	}
-	if err := s.saveLLMConfig(cfg); err != nil {
+	ov := llmConfigOverrides{
+		streaming:        req.Streaming,
+		maxTokens:        req.MaxTokens,
+		maxTokensField:   req.MaxTokensField,
+		sessionHeaderKey: req.SessionHeaderKey,
+	}
+	if err := s.saveLLMConfigWithOverrides(cfg, ov); err != nil {
 		writeErr(w, 500, locale.Text(responseLanguage(w), "persist provider failed: ")+locale.ErrorMessage(responseLanguage(w), err))
 		return
 	}
@@ -1498,7 +1614,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
-	if cfg.Provider() == opencodesdk.Format && req.MaxTokens > 0 {
+	if req.MaxTokens > 0 {
 		cfg.MaxTokens = req.MaxTokens
 	}
 	// Test the profile's chosen transport mode so endpoints supporting only one mode fail here,
@@ -1529,7 +1645,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			if req.ContextWindowK == 0 {
 				cfg.ContextWindowK = p.ContextWindowK
 			}
-			if req.MaxTokens == 0 {
+			if req.MaxTokens <= 0 {
 				cfg.MaxTokens = p.MaxTokens
 			}
 			if maxTokensField == nil && cfg.Format == llm.FormatOpenAI && p.Format == "openai" {
@@ -1613,7 +1729,41 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // Explicit true seeds one intent from description/goals so a worker can start before planning. Omitted/null defaults false; useful for simple CTF tasks needing one work item.
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // Asset coverage defaults true. False disables calculation/display/automatic scope accumulation and hides add_task_scope/list_untested_assets; company associations remain available.
 	// InterceptRules stores task-local asset interception/allow rules in task_intercept_rules, never the global table.
-	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	InterceptRules     []taskInterceptRuleReq   `json:"intercept_rules,omitempty"`
+	TaskKind           string                   `json:"task_kind,omitempty"`
+	SourceDir          string                   `json:"source_dir,omitempty"`
+	Constraints        []db.TaskConstraintInput `json:"constraints,omitempty"`
+	Scope              []db.TaskScopeInput      `json:"scope,omitempty"`
+	DestructiveAllowed *bool                    `json:"destructive_allowed,omitempty"`
+	ScannersAllowed    *bool                    `json:"scanners_allowed,omitempty"`
+	ReviewPolicy       string                   `json:"review_policy,omitempty"`
+}
+
+func (s *Server) resolveTaskSourceDir(raw string) (string, error) {
+	cleaned, err := db.NormalizeTaskSourceDir(raw)
+	if err != nil || cleaned == "" {
+		return cleaned, err
+	}
+	if s.m == nil || strings.TrimSpace(s.m.dir) == "" {
+		return cleaned, nil
+	}
+	abs, ok := s.wsResolve(cleaned)
+	if !ok {
+		return "", fmt.Errorf("%w: path escapes workspace root", db.ErrSourceDirInvalid)
+	}
+	base := filepath.Clean(s.m.dir)
+	if baseReal, err := filepath.EvalSymlinks(base); err == nil {
+		base = baseReal
+	}
+	if resolved, err := resolveSymlinksBestEffort(abs); err == nil {
+		if resolved != base && !strings.HasPrefix(resolved, base+string(os.PathSeparator)) {
+			return "", fmt.Errorf("%w: symlink escapes workspace root", db.ErrSourceDirInvalid)
+		}
+	}
+	if fi, err := os.Stat(abs); err == nil && !fi.IsDir() {
+		return "", fmt.Errorf("%w: source_dir must refer to a directory", db.ErrSourceDirInvalid)
+	}
+	return s.wsRel(abs), nil
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1624,6 +1774,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Description) == "" {
 		req.Description = locale.Text(responseLanguage(w), "Untitled task")
+	}
+	taskKind, err := db.NormalizeTaskKind(req.TaskKind)
+	if err != nil {
+		writeError(w, 400, err)
+		return
+	}
+	sourceDir, err := s.resolveTaskSourceDir(req.SourceDir)
+	if err != nil {
+		writeError(w, 400, err)
+		return
 	}
 	if len(req.LLMProfileIDs) == 0 && req.LLMProfileID != nil {
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
@@ -1665,13 +1825,24 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, locale.Text(responseLanguage(w), "Invalid task interception rules: ")+locale.ErrorMessage(responseLanguage(w), err))
 		return
 	}
+	if err := s.checkVPNPreflightForTaskInput(taskKind, req.Description+" "+req.Goal, req.Scope); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Language: locale.FromRequest(r),
 		Name:     strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled: req.CoverageEnabled,
-		InterceptRules:  interceptRules,
+		CoverageEnabled:    req.CoverageEnabled,
+		InterceptRules:     interceptRules,
+		TaskKind:           taskKind,
+		SourceDir:          sourceDir,
+		Constraints:        req.Constraints,
+		Scope:              req.Scope,
+		DestructiveAllowed: req.DestructiveAllowed,
+		ScannersAllowed:    req.ScannersAllowed,
+		ReviewPolicy:       req.ReviewPolicy,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -1682,6 +1853,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, locale.Text(responseLanguage(w), "Linked company does not exist or is invalid"))
 			return
 		}
+		if errors.Is(err, db.ErrTaskKindInvalid) || errors.Is(err, db.ErrSourceDirInvalid) ||
+			errors.Is(err, db.ErrConstraintInvalid) || errors.Is(err, db.ErrTaskScopeInvalid) {
+			writeError(w, 400, err)
+			return
+		}
 		writeError(w, 500, err)
 		return
 	}
@@ -1689,7 +1865,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// Share post-creation seeding, optional seed intent, background goal decomposition, and engine.Run with spawn_task.
 	// launchTask is asynchronous so visible background goal decomposition does not block the UI.
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
-	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	dto.TaskKind = taskKind
+	dto.SourceDir = sourceDir
+	s.applyTaskPhase(&dto, t.ID)
+	writeJSON(w, 201, dto)
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -2003,6 +2183,14 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
 	if s.m != nil && s.m.PG() != nil {
+		if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			if pt, err := s.m.PG().GetTask(tid); err == nil && pt != nil {
+				if pt.TaskKind != "" {
+					dto.TaskKind = pt.TaskKind
+				}
+				dto.SourceDir = pt.SourceDir
+			}
+		}
 		archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metrics, _ := s.m.PG().TaskListMetricsAll()
@@ -2012,6 +2200,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		}
 		applyTaskMetrics(&dto, metrics[t.ExpID], liveActivity)
 	}
+	s.applyTaskPhase(&dto, t.ID)
 	writeJSON(w, 200, dto)
 }
 
@@ -2138,6 +2327,10 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	if err := s.checkVPNPreflightForScope(body.Kind, body.Value); err != nil {
+		writeError(w, http.StatusConflict, err)
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -3571,7 +3764,7 @@ func (s *Server) settingsPayload() map[string]any {
 		concLimit = defaultConcurrencyLimit // Return a reasonable default to the UI even when disabled.
 	}
 	return map[string]any{
-		"language":                 string(locale.ServerDefault()),
+		"language":                 string(locale.En),
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
 		"llm_record":               s.m.LLMRecordEnabled(),
@@ -3606,6 +3799,10 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		"vpn_only_mode":              s.vpnConfig().VPNOnlyMode,
+		"vpn_interface":              s.vpnConfig().VPNInterface,
+		"vpn_require_egress_gate":    s.vpnConfig().VPNRequireEgressGate,
+		"vpn_exempt_cidrs":           s.vpnConfig().VPNExemptCIDRs,
 	}
 }
 
@@ -3684,15 +3881,20 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		// VPN-only work mode settings (default off; validated CIDR & interface names).
+		VPNOnlyMode          *bool     `json:"vpn_only_mode"`
+		VPNInterface         *string   `json:"vpn_interface"`
+		VPNRequireEgressGate *bool     `json:"vpn_require_egress_gate"`
+		VPNExemptCIDRs       *[]string `json:"vpn_exempt_cidrs"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, 400, err)
 		return
 	}
 	if req.Language != nil {
-		lang := locale.Lang(*req.Language)
-		if !locale.Supported(lang) {
-			writeError(w, 400, locale.Errorf("language must be one of %s", locale.SupportedLanguageNames()))
+		lang, ok := locale.Normalize(*req.Language)
+		if !ok || lang != locale.En {
+			writeError(w, 400, locale.NewError("language must be en"))
 			return
 		}
 		if err := s.m.pg.SetSetting(settingLanguage, string(lang)); err != nil {
@@ -3864,6 +4066,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true
 	}
+	if req.VPNOnlyMode != nil || req.VPNInterface != nil || req.VPNRequireEgressGate != nil || req.VPNExemptCIDRs != nil {
+		if err := s.saveVPNSettings(req.VPNOnlyMode, req.VPNInterface, req.VPNRequireEgressGate, req.VPNExemptCIDRs); err != nil {
+			writeError(w, 400, err)
+			return
+		}
+		s.enforceVPNOnRunningTasks()
+	}
 	if changed {
 		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
 		s.cfgMu.Lock()
@@ -4018,6 +4227,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if !decodeConversationRequest(w, r, &req) {
 		return
 	}
+	if err := s.checkVPNPreflightForTargets(extractTargetsFromText(req.Message)...); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
 	seg, err := t.Store.CurrentMainSeg()
 	if err != nil {
 		writeError(w, 500, err)
@@ -4084,8 +4297,8 @@ func (s *Server) stopChat(w http.ResponseWriter, r *http.Request) {
 // fallbackChat handles human steering without an LLM through simple commands and task-state summaries.
 func (s *Server) fallbackChat(t *Task, msg string, langs ...locale.Lang) string {
 	m := strings.TrimSpace(msg)
-	intentText, intentCommand := steeringCommandText(m, "intent", "의도", "意图")
-	hintText, hintCommand := steeringCommandText(m, "hint", "힌트", "提示")
+	intentText, intentCommand := steeringCommandText(m, "intent")
+	hintText, hintCommand := steeringCommandText(m, "hint")
 	switch {
 	case intentCommand:
 		text := intentText
@@ -4176,7 +4389,7 @@ func atoiDefault(s string, d int) int {
 	return d
 }
 
-// steeringCommandText accepts English/Korean commands and legacy Chinese aliases.
+// steeringCommandText accepts English commands.
 // Only the command prefix is interpreted; the user's remaining content is preserved.
 func steeringCommandText(message string, prefixes ...string) (string, bool) {
 	for _, prefix := range prefixes {

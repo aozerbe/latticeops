@@ -18,7 +18,7 @@ var skipDirs = map[string]bool{".git": true, "node_modules": true, "vendor": tru
 func NewGlob() CoreTool {
 	return Build(Spec{
 		Name:        "Glob",
-		Description: "Finds files whose path matches a glob pattern (supports ** for any depth, e.g. \"**/*.go\"). Returns paths sorted by modification time, newest first.",
+		Description: "Finds files whose path matches a glob pattern (supports ** for any depth, e.g. \"**/*.go\"). Returns paths sorted by modification time, newest first.\nUsage:\n1) Call to locate files by path pattern instead of find.\n2) Example: {\"pattern\":\"**/*.go\",\"path\":\".\"}",
 		Prompt:      "Use this instead of `find`. The pattern matches paths relative to the search directory.",
 		Schema: map[string]any{
 			"type": "object",
@@ -123,18 +123,11 @@ func globSegments(pat, name []string) bool {
 }
 
 // NewGrep builds the Grep tool: regex content search (RE2).
-const grepDescription = "A powerful search tool built on ripgrep\n" +
-	"\n" +
+const grepDescription = "A powerful search tool built on ripgrep.\n" +
 	"Usage:\n" +
-	"- ALWAYS use Grep for search tasks. NEVER invoke `grep` or `rg` as a Bash command. The Grep tool has been optimized for correct permissions and access.\n" +
-	"- Supports full regex syntax (e.g., \"log.*Error\", \"function\\s+\\w+\")\n" +
-	"- Filter files with glob parameter (e.g., \"*.js\", \"**/*.tsx\") or type parameter (e.g., \"js\", \"py\", \"rust\")\n" +
-	"- Output modes: \"content\" shows matching lines, \"files_with_matches\" shows only file paths (default), \"count\" shows match counts\n" +
-	"- Use Agent tool for open-ended searches requiring multiple rounds\n" +
-	"- Pattern syntax: Uses ripgrep (not grep) - literal braces need escaping (use `interface\\{\\}` to find `interface{}` in Go code)\n" +
-	"- Prefer `head_limit` to avoid large result sets.\n" +
-	"- Multiline matching: By default patterns match within single lines only. For cross-line patterns like `struct \\{[\\s\\S]*?field`, use `multiline: true`\n" +
-	"- Prefer Grep over terminal rg/grep for codebase search unless you specifically need shell features."
+	"1) Always prefer Grep over grep/rg in Bash; pattern uses ripgrep RE2 syntax (escape literal braces like interface\\{\\}).\n" +
+	"2) Choose output_mode: files_with_matches (default), content (matching lines), or count; narrow scope with path, glob, or type.\n" +
+	"3) Set multiline:true for cross-line patterns and head_limit/offset to page large result sets."
 
 func NewGrep() CoreTool {
 	return Build(Spec{
@@ -147,7 +140,7 @@ func NewGrep() CoreTool {
 				"path":        map[string]any{"type": "string", "description": "File or directory to search. Defaults to the working directory."},
 				"glob":        map[string]any{"type": "string", "description": "Only search files matching this glob, e.g. *.go or *.{ts,tsx}"},
 				"type":        map[string]any{"type": "string", "description": "Only search a file type, e.g. go, py, js, ts, rust, java. Unknown types are treated as an extension (type:foo → *.foo)."},
-				"output_mode": map[string]any{"type": "string", "description": "files_with_matches (default) | content | count"},
+				"output_mode": map[string]any{"type": "string", "enum": []string{"files_with_matches", "content", "count"}, "description": "files_with_matches (default) | content | count"},
 				"-i":          map[string]any{"type": "boolean", "description": "Case-insensitive."},
 				"-n":          map[string]any{"type": "boolean", "description": "Show line numbers (content mode). Default true."},
 				"-A":          map[string]any{"type": "integer", "description": "Lines of context to show after each match (content mode)."},

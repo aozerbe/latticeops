@@ -17,7 +17,7 @@ import (
 func NewSleep() CoreTool {
 	return Build(Spec{
 		Name:        "sleep",
-		Description: "Waits for N seconds, then returns. Use to let a backgrounded command make progress before reading its partial output with TaskOutput. Interrupted immediately if the run is paused or stopped.",
+		Description: "Waits for N seconds, then returns. Use to let a backgrounded command make progress before reading its partial output with TaskOutput. Interrupted immediately if the run is paused or stopped.\nUsage:\n1) Call between background TaskOutput polls instead of running shell sleep.\n2) Example: {\"seconds\":5}",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

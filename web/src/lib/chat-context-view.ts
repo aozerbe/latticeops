@@ -1,5 +1,5 @@
-import { getLocale, translateIn } from "../i18n/runtime.ts";
 import type { Locale } from "../i18n/config.ts";
+import { getLocale, translateIn } from "../i18n/runtime.ts";
 import type { ChatContextView, ChatControlState } from "./types.ts";
 export const chatCompactDefaults = { focus: "", keep_recent: 2 };
 export function canCompactChatContext(state: ChatControlState | null, view: ChatContextView | null) {

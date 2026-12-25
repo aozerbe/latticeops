@@ -48,8 +48,13 @@ target AS (
 tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
+  JOIN exploration_nodes en ON en.id=ea.node_id
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  LEFT JOIN findings f ON f.node_id=en.id
+  WHERE en.kind='fact'
+     OR (en.kind='finding'
+         AND COALESCE(en.state, '') NOT IN ('dismissed', 'rejected', 'false_positive')
+         AND COALESCE(f.status, '') NOT IN ('false_positive'))
 )`
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its

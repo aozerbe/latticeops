@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"unicode"
 )
 
 func TestConversationListRunningState(t *testing.T) {
@@ -71,32 +70,30 @@ func TestConversationListRunningState(t *testing.T) {
 	check(map[int64]bool{ids[0]: false, ids[1]: false, ids[2]: false})
 }
 
-func TestConversationLocalizedDefaultsAndRawTitles(t *testing.T) {
+func TestConversationDefaultsAndRawTitles(t *testing.T) {
 	s, _ := newRetestServer(t)
-	for _, lang := range []locale.Lang{locale.En, locale.Ko} {
-		for _, title := range []string{"", "Raw user title"} {
-			raw, _ := json.Marshal(map[string]string{"agent_key": db.FindingRetestAgentKey, "title": title})
-			req := httptest.NewRequest(http.MethodPost, "/api/conversations?lang="+string(lang), strings.NewReader(string(raw)))
-			rec := httptest.NewRecorder()
-			withLocale(http.HandlerFunc(s.pgCreateConversation)).ServeHTTP(rec, req)
-			if rec.Code != 200 {
-				t.Fatalf("Create %s: %d %s", lang, rec.Code, rec.Body)
-			}
-			var c db.Conversation
-			if err := json.Unmarshal(rec.Body.Bytes(), &c); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = s.m.pg.DeleteConversation(c.ID) })
-			want := title
-			if want == "" {
-				want = locale.Text(lang, "New conversation")
-			}
-			if c.Title != want {
-				t.Fatalf("%s title=%q want=%q", lang, c.Title, want)
-			}
+	for _, title := range []string{"", "Raw user title"} {
+		raw, _ := json.Marshal(map[string]string{"agent_key": db.FindingRetestAgentKey, "title": title})
+		req := httptest.NewRequest(http.MethodPost, "/api/conversations?lang=en", strings.NewReader(string(raw)))
+		rec := httptest.NewRecorder()
+		withLocale(http.HandlerFunc(s.pgCreateConversation)).ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("Create: %d %s", rec.Code, rec.Body)
+		}
+		var c db.Conversation
+		if err := json.Unmarshal(rec.Body.Bytes(), &c); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.m.pg.DeleteConversation(c.ID) })
+		want := title
+		if want == "" {
+			want = "New conversation"
+		}
+		if c.Title != want {
+			t.Fatalf("title=%q want=%q", c.Title, want)
 		}
 	}
-	for _, title := range []string{"", locale.Text(locale.En, "New conversation"), locale.Text(locale.Ko, "New conversation")} {
+	for _, title := range []string{"", "New conversation"} {
 		if !isDefaultConversationTitle(title) {
 			t.Fatalf("Built-in default not recognized: %q", title)
 		}
@@ -147,10 +144,6 @@ func TestConversationCatalogCoverage(t *testing.T) {
 			if !ok || en != key {
 				t.Errorf("Missing English template %q", key)
 			}
-			ko, ok := locale.Lookup(locale.Ko, key)
-			if !ok || !strings.ContainsFunc(ko, func(r rune) bool { return unicode.Is(unicode.Hangul, r) }) {
-				t.Errorf("Missing Korean template %q", key)
-			}
 			return true
 		})
 	}
@@ -167,7 +160,7 @@ func TestConversationBroadcastAndLogPreserveRawText(t *testing.T) {
 	if got.Kind != a.Kind || got.Worker != a.Worker || got.Summary != a.Summary || got.Detail != a.Detail {
 		t.Fatalf("Broadcast altered raw activity: %+v", got)
 	}
-	for _, tc := range []struct{ text, level string }{{"[test] operation failed", "error"}, {"[test] 작업 실패", "error"}, {"[test] retry later", "warn"}, {"[test] 재시도", "warn"}, {"[test] raw transcript", "info"}} {
+	for _, tc := range []struct{ text, level string }{{"[test] operation failed", "error"}, {"[test] retry later", "warn"}, {"[test] raw transcript", "info"}} {
 		line := parseLog(tc.text)
 		if line.Level != tc.level || line.Text != tc.text || line.Tag != "test" {
 			t.Fatalf("Log language/identity changed: %+v", line)

@@ -62,13 +62,28 @@ type PreferencePersistenceConfig = {
   [K in NonCriticalKey]: PreferencePersistence;
 };
 
+export const BUNDLED_FONT_KEYS = [
+  "inter",
+  "jetBrainsMono",
+  "geist",
+  "geistMono",
+  "geistPixelSquare",
+] as const satisfies readonly FontKey[];
+
+export function resolveFontKey(value: string | null | undefined): FontKey {
+  if (value && (BUNDLED_FONT_KEYS as readonly string[]).includes(value)) {
+    return value as FontKey;
+  }
+  return "inter";
+}
+
 /**
  * Default preference values on first load.
  */
 export const PREFERENCE_DEFAULTS: PreferenceValueMap = {
-  theme_mode: "light",
+  theme_mode: "dark",
   theme_preset: "default",
-  font: "geist",
+  font: "inter",
   content_layout: "full-width",
   navbar_style: "sticky",
   sidebar_variant: "floating",

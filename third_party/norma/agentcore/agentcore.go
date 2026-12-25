@@ -38,6 +38,10 @@ type Options struct {
 
 	// Tools the agent may call. Defaults to tool.DefaultTools().
 	Tools []tool.CoreTool
+	// ToolWrap, when set, wraps every tool in the session (including SDK-injected
+	// tools such as WebFetch, web_search, Plan, Memory, Skill, Todos, AskUserQuestion,
+	// and background-task tools) right before building the session registry.
+	ToolWrap func(tool.CoreTool) tool.CoreTool
 
 	// DeferredTools names tools whose schemas are withheld from the model (only
 	// their names surface, e.g. via tool.RenderDeferredToolsBlock placed in the
@@ -312,6 +316,20 @@ func NewSession(opts Options) *Session {
 			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())
 		}
 	}
+	if opts.ToolWrap != nil {
+		wrapped := make([]tool.CoreTool, 0, len(tools))
+		for _, t := range tools {
+			if t == nil {
+				continue
+			}
+			if wt := opts.ToolWrap(t); wt != nil {
+				wrapped = append(wrapped, wt)
+			} else {
+				wrapped = append(wrapped, t)
+			}
+		}
+		tools = wrapped
+	}
 	s.registry = tool.NewRegistry(tools...)
 	// Deferred tools: withhold their schemas (harness filters by opts.DeferredTools)
 	// but keep them callable via the two always-loaded access tools. Both close over
@@ -321,7 +339,7 @@ func NewSession(opts Options) *Session {
 		if s.unlock == nil {
 			s.unlock = tool.NewUnlockSet(opts.DeferredTools...)
 		}
-		s.registry.Add(tool.NewSearchExtraTools(s.registry, opts.DeferredTools))
+		s.registry.Add(tool.NewSearchExtraTools(s.registry, opts.DeferredTools, s.unlock))
 		s.registry.Add(tool.NewExecuteExtraTool(s.registry, s.unlock))
 	}
 	if opts.Transcript != nil {

@@ -9,9 +9,7 @@ package locale
 func init() {
 	RegisterAll(map[string]map[Lang]string{
 		"profile llm_max_concurrent must be zero or greater (0 uses the global setting; native Ollama uses 1)": {
-			En:     "profile llm_max_concurrent must be zero or greater (0 uses the global setting; native Ollama uses 1)",
-			Ko:     "프로필 llm_max_concurrent는 0 이상이어야 합니다(0이면 전역 설정을 따르고, 네이티브 Ollama는 1을 사용)",
-			ZhHans: "配置的 llm_max_concurrent 必须为 0 或更大的值（0 表示沿用全局设置；原生 Ollama 使用 1）",
+			En: "profile llm_max_concurrent must be zero or greater (0 uses the global setting; native Ollama uses 1)",
 		},
 	})
 }

@@ -1,29 +1,25 @@
 "use client";
 
-import { translate as swt } from "@/i18n/runtime";
-import { useI18n } from "@/i18n";
 import * as React from "react";
-import { toast } from "sonner";
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 
+import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import { toast } from "sonner";
+
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-} from "@/components/ui/sheet";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { useI18n } from "@/i18n";
+import { getIntlLocale, translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
-import type { MCPServer, MCPTool, Agent } from "@/lib/types";
+import type { Agent, MCPServer, MCPTool } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -47,7 +43,7 @@ const emptyForm: FormState = {
 
 export default function MCPPage() {
   "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
+  const { t: swt } = useI18n();
 
   const [servers, setServers] = React.useState<MCPServer[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
@@ -63,19 +59,28 @@ export default function MCPPage() {
   const [refreshing, setRefreshing] = React.useState(false);
 
   const load = React.useCallback(() => {
-    api.agents().then(setAgents).catch(() => {});
+    api
+      .agents()
+      .then(setAgents)
+      .catch(() => {
+        /* ignore */
+      });
     api
       .mcpServers()
       .then((ss) => {
         setServers(ss);
-        ss.forEach((s) =>
-          api
+        for (const s of ss) {
+          void api
             .resourceVisibility("mcp", s.id)
             .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch(() => {}),
-        );
+            .catch(() => {
+              /* ignore */
+            });
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
   }, []);
   React.useEffect(() => {
     load();
@@ -125,7 +130,7 @@ export default function MCPPage() {
     });
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
@@ -226,7 +231,9 @@ export default function MCPPage() {
     const on = (visibility[serverId] ?? []).includes(agentId);
     try {
       await api.toggleVisibility(agentId, "mcp", serverId, !on);
-      toast.success(swt("interface.m1453", { p0: on ? swt("interface.m0063") : swt("interface.m1454"), p1: agentName }));
+      toast.success(
+        swt("interface.m1453", { p0: on ? swt("interface.m0063") : swt("interface.m1454"), p1: agentName }),
+      );
       load();
     } catch (e) {
       toast.error(swt("interface.m0801") + (e as Error).message);
@@ -244,19 +251,22 @@ export default function MCPPage() {
               variant={form.transport === "stdio" ? "default" : "outline"}
               onClick={() => setF({ transport: "stdio" })}
             >
-              {swt("interface.m1456")}</Button>
+              {swt("interface.m1456")}
+            </Button>
             <Button
               type="button"
               variant={form.transport === "http" ? "default" : "outline"}
               onClick={() => setF({ transport: "http" })}
             >
-              {swt("interface.m1457")}</Button>
+              {swt("interface.m1457")}
+            </Button>
             <Button
               type="button"
               variant={form.transport === "sse" ? "default" : "outline"}
               onClick={() => setF({ transport: "sse" })}
             >
-              {swt("interface.m1458")}</Button>
+              {swt("interface.m1458")}
+            </Button>
           </div>
         </div>
         <div className="grid gap-2">
@@ -301,26 +311,24 @@ export default function MCPPage() {
               value={form.url}
               onChange={(e) => setF({ url: e.target.value })}
             />
-            <label className="flex items-center gap-2 text-sm">
+            <div className="flex items-center gap-2 text-sm">
               <Checkbox
+                id="m-insecure"
                 checked={form.insecure}
                 onCheckedChange={(v) => setF({ insecure: v === true })}
               />
-              {swt("interface.m1462")}</label>
+              <Label htmlFor="m-insecure" className="font-normal">
+                {swt("interface.m1462")}
+              </Label>
+            </div>
           </div>
         )}
         <div className="grid gap-2">
-          <Label htmlFor="m-env">
-            {form.transport !== "stdio"
-              ? swt("interface.m1463")
-              : swt("interface.m1464")}
-          </Label>
+          <Label htmlFor="m-env">{form.transport !== "stdio" ? swt("interface.m1463") : swt("interface.m1464")}</Label>
           <Textarea
             id="m-env"
             className="font-mono"
-            placeholder={
-              form.transport !== "stdio" ? "Authorization=Bearer xxxx" : "API_KEY=xxxx\nFOO=bar"
-            }
+            placeholder={form.transport !== "stdio" ? "Authorization=Bearer xxxx" : "API_KEY=xxxx\nFOO=bar"}
             value={form.env}
             onChange={(e) => setF({ env: e.target.value })}
           />
@@ -332,11 +340,35 @@ export default function MCPPage() {
   function renderTools() {
     return (
       <div className="flex flex-col gap-3 py-4">
-        <div className="flex items-center justify-between">
-          <span className="text-muted-foreground text-sm">{tools.length} {swt("interface.m0464")}</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted-foreground text-sm">
+              {tools.length} {swt("interface.m0464")}
+            </span>
+            {editing?.healthy === true && (
+              <Badge
+                variant="outline"
+                className="border-emerald-500/40 bg-emerald-500/10 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
+              >
+                {swt("app.mcpHealthy")}
+                {editing.latency_ms ? ` · ${swt("app.mcpLatency", { ms: editing.latency_ms })}` : ""}
+              </Badge>
+            )}
+            {editing?.healthy === false && (
+              <Badge variant="destructive" className="font-mono text-[10px]">
+                {swt("app.mcpError")}
+              </Badge>
+            )}
+          </div>
           <Button size="sm" variant="outline" disabled={refreshing} onClick={refreshTools}>
-            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> {swt("interface.m0225")}</Button>
+            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> {swt("interface.m0225")}
+          </Button>
         </div>
+        {editing?.last_error && (
+          <div className="rounded-md border border-red-500/35 bg-red-500/10 p-2.5 font-mono text-xs text-red-700 dark:text-red-300">
+            {editing.last_error}
+          </div>
+        )}
         {toolsLoading ? (
           <p className="text-muted-foreground text-sm">{swt("interface.m0260")}</p>
         ) : tools.length === 0 ? (
@@ -347,9 +379,7 @@ export default function MCPPage() {
               <div key={t.name} className="py-2.5">
                 <code className="font-mono text-sm">{t.name}</code>
                 {t.description && (
-                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
-                    {t.description}
-                  </p>
+                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">{t.description}</p>
                 )}
               </div>
             ))}
@@ -379,7 +409,10 @@ export default function MCPPage() {
         {servers.map((s) => (
           <Card
             key={s.id}
-            onClick={() => openEdit(s)}
+            onClick={(e) => {
+              if ((e.target as HTMLElement).closest("button,[role='checkbox'],[role='switch'],label")) return;
+              openEdit(s);
+            }}
             className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
           >
             <CardHeader>
@@ -389,7 +422,7 @@ export default function MCPPage() {
                 <Badge variant="outline" className="uppercase">
                   {s.transport}
                 </Badge>
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                <div className="ml-auto flex items-center gap-2">
                   <Switch
                     checked={s.enabled}
                     onCheckedChange={() => toggleEnabled(s)}
@@ -407,20 +440,63 @@ export default function MCPPage() {
               </div>
             </CardHeader>
             <CardContent className="grid gap-3">
-              <p className="text-muted-foreground text-sm">
-                {s.tools && s.tools.length > 0 ? swt("interface.m1468", { p0: s.tools.length }) : swt("interface.m1469")}
-              </p>
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-muted-foreground text-sm">
+                  {s.tools && s.tools.length > 0
+                    ? swt("interface.m1468", { p0: s.tools.length })
+                    : swt("interface.m1469")}
+                </p>
+                {s.healthy !== undefined ? (
+                  <Badge
+                    variant={s.healthy ? "outline" : "destructive"}
+                    className={cn(
+                      "font-mono text-[10px]",
+                      s.healthy && "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                    )}
+                  >
+                    {s.healthy
+                      ? `${swt("app.mcpHealthy")}${s.latency_ms ? ` · ${s.latency_ms}ms` : ""}`
+                      : swt("app.mcpError")}
+                  </Badge>
+                ) : (
+                  <Badge variant="outline" className="font-mono text-[10px] text-muted-foreground">
+                    {swt("app.mcpUnchecked")}
+                  </Badge>
+                )}
+              </div>
+              {s.last_error && (
+                <p
+                  className="line-clamp-2 rounded border border-red-500/30 bg-red-500/10 px-2 py-1 font-mono text-[11px] text-red-700 dark:text-red-300"
+                  title={s.last_error}
+                >
+                  {s.last_error}
+                </p>
+              )}
+              {s.last_checked_at && (
+                <p className="font-mono text-[10px] text-muted-foreground">
+                  {swt("app.mcpLastChecked")}:{" "}
+                  {new Date(s.last_checked_at).toLocaleString(getIntlLocale(), {
+                    month: "2-digit",
+                    day: "2-digit",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}
+                </p>
+              )}
+              <div className="grid gap-2">
                 <span className="text-muted-foreground text-xs">{swt("interface.m1470")}</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
                   {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
+                    <div key={a.key} className="flex items-center gap-2 text-sm">
                       <Checkbox
+                        id={`mcp-${s.id}-ag-${a.id}`}
                         checked={(visibility[s.id] ?? []).includes(a.id)}
                         onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
                       />
-                      {a.name}
-                    </label>
+                      <Label htmlFor={`mcp-${s.id}-ag-${a.id}`} className="font-normal">
+                        {a.name}
+                      </Label>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -430,14 +506,10 @@ export default function MCPPage() {
       </div>
 
       <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent
-          side="right"
-          className="w-full data-[side=right]:sm:max-w-lg"
-        >
+        <SheetContent side="right" className="w-full data-[side=right]:sm:max-w-lg">
           <SheetHeader>
             <SheetTitle>{editing ? editing.name : swt("interface.m1471")}</SheetTitle>
-            <SheetDescription>
-              {swt("interface.m1472")}</SheetDescription>
+            <SheetDescription>{swt("interface.m1472")}</SheetDescription>
           </SheetHeader>
 
           {editing ? (
@@ -449,14 +521,15 @@ export default function MCPPage() {
               <TabsList>
                 <TabsTrigger value="config">{swt("interface.m1473")}</TabsTrigger>
                 <TabsTrigger value="tools">
-                  {swt("interface.m1474")}{" "}{tools.length ? `（${tools.length}）` : ""}
+                  {swt("interface.m1474")} {tools.length ? `(${tools.length})` : ""}
                 </TabsTrigger>
               </TabsList>
               <TabsContent value="config" className="min-h-0 flex-1 overflow-y-auto">
                 {renderForm()}
                 <div className="flex gap-2 pt-2 pb-6">
                   <Button onClick={saveForm} disabled={saving}>
-                    {swt("interface.m0273")}</Button>
+                    {swt("interface.m0273")}
+                  </Button>
                 </div>
               </TabsContent>
               <TabsContent value="tools" className="min-h-0 flex-1 overflow-y-auto">
@@ -468,7 +541,8 @@ export default function MCPPage() {
               {renderForm()}
               <div className="pt-2 pb-6">
                 <Button onClick={saveForm} disabled={saving}>
-                  <PlusIcon /> {swt("interface.m0611")}</Button>
+                  <PlusIcon /> {swt("interface.m0611")}
+                </Button>
               </div>
             </div>
           )}

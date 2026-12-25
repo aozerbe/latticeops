@@ -16,6 +16,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/aozerbe/latticeops/agent"
 	"github.com/aozerbe/latticeops/db"
+	"github.com/aozerbe/latticeops/traffic"
 )
 
 // jsonResult marshals v to a JSON tool result.
@@ -179,7 +180,8 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 
 func (s *Server) toolListTasks(langs ...locale.Lang) actool.CoreTool {
 	return roTool("list_tasks",
-		locale.Text(locale.First(langs), "List all tasks with id/description/objective/state/elapsed time/parent/LLM profile, so orchestration can inspect progress, stalls, and model assignments. Elapsed seconds run from creation to now for active tasks or last activity for terminal tasks. llm_profile is the planner/worker profile name; active profile means following the global selection."),
+		locale.Text(locale.First(langs), "List all tasks with id/description/objective/state/elapsed time/parent/LLM profile, so orchestration can inspect progress, stalls, and model assignments. Elapsed seconds run from creation to now for active tasks or last activity for terminal tasks. llm_profile is the planner/worker profile name; active profile means following the global selection.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Call to inspect task ids, status, run_seconds, and assigned llm_profile.\n2) Example: {}"),
 		objSchema(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			lastAct, _ := s.m.PG().LastActivityAll()
@@ -225,7 +227,8 @@ func (s *Server) toolListTasks(langs ...locale.Lang) actool.CoreTool {
 // orchestration agent can pick one for spawn_task's llm_profile. Never leaks keys.
 func (s *Server) toolListLLMProfiles(langs ...locale.Lang) actool.CoreTool {
 	return roTool("list_llm_profiles",
-		locale.Text(locale.First(langs), "List available LLM profiles: id, name, model, format, and active status. Use an ID as spawn_task.llm_profile_id to assign a child task's model. API keys are never included."),
+		locale.Text(locale.First(langs), "List available LLM profiles: id, name, model, format, and active status. Use an ID as spawn_task.llm_profile_id to assign a child task's model. API keys are never included.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Call before spawn_task when overriding a child task's model profile.\n2) Example: {}"),
 		objSchema(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			profs, err := s.m.pg.ListProfiles()
@@ -244,7 +247,8 @@ func (s *Server) toolListLLMProfiles(langs ...locale.Lang) actool.CoreTool {
 
 func (s *Server) toolSpawnTask(langs ...locale.Lang) actool.CoreTool {
 	return wrTool("spawn_task",
-		locale.Text(locale.First(langs), "Create a child task and start its exploration engine, returning task_id. Delegate one objective as an independent task. Optional parent_ref associates it with the current parent task."),
+		locale.Text(locale.First(langs), "Create a child task and start its exploration engine, returning task_id. Delegate one objective as an independent task. Optional parent_ref associates it with the current parent task.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Provide description, goal, and optional task_kind/source_dir/constraints/scope.\n2) Example: {\"description\":\"Audit auth\",\"goal\":\"Find auth bypasses\",\"task_kind\":\"pentest\"}"),
 		objSchema(map[string]any{
 			"description":            strParam(locale.Text(locale.First(langs), "Task description, a short title")),
 			"goal":                   strParam(locale.Text(locale.First(langs), "Task objective: the outcome to achieve")),
@@ -254,17 +258,31 @@ func (s *Server) toolSpawnTask(langs ...locale.Lang) actool.CoreTool {
 			"timeout_seconds":        map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Optional task timeout in seconds; triggers graceful settlement and terminal timeout state. Omitted/0 means unlimited.")},
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Optional planner heartbeat in seconds: if no trigger arrives since the last planning round/task start, wake planning to avoid stalls and supervise workers. Omitted/0 uses the configured default.")},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional for simple tasks: create an initial intent from description+goal so a worker starts without waiting for the first planner round. Default false uses the normal plan-then-execute flow.")},
+			"task_kind":              map[string]any{"type": "string", "enum": []string{db.TaskKindPentest, db.TaskKindReverseEngineering, db.TaskKindSourceAudit, db.TaskKindGeneral}, "description": locale.Text(locale.First(langs), "Optional engagement kind: pentest (default), reverse_engineering, source_audit, or general")},
+			"source_dir":             strParam(locale.Text(locale.First(langs), "Optional workspace-relative folder path for target binaries/source/artifacts")),
+			"constraints":            map[string]any{"type": "array", "items": objSchema(map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"allow", "deny"}}, "type": map[string]any{"type": "string", "enum": []string{"allow", "deny"}}, "text": strParam("Constraint rule text")}, "text"), "description": locale.Text(locale.First(langs), "Optional initial operator allow/deny constraints committed before Round 0")},
+			"scope":                  map[string]any{"type": "array", "items": strParam("Scope entry (domain, IP, CIDR, URL, or keyword)"), "description": locale.Text(locale.First(langs), "Optional initial task scope entries committed before Round 0")},
+			"destructive_allowed":    map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional policy flag mapped to an operator allow/deny constraint before Round 0")},
+			"scanners_allowed":       map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional policy flag mapped to an operator allow/deny constraint before Round 0")},
+			"review_policy":          strParam(locale.Text(locale.First(langs), "Optional review policy mapped to an operator constraint before Round 0")),
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Description          string          `json:"description"`
-				Goal                 string          `json:"goal"`
-				ParentRef            string          `json:"parent_ref"`
-				SourceTaskIDs        []string        `json:"source_task_ids"`
-				LLMProfileID         json.RawMessage `json:"llm_profile_id"`
-				TimeoutSeconds       int             `json:"timeout_seconds"`
-				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
-				SeedFirstIntent      bool            `json:"seed_first_intent"`
+				Description          string                   `json:"description"`
+				Goal                 string                   `json:"goal"`
+				ParentRef            string                   `json:"parent_ref"`
+				SourceTaskIDs        []string                 `json:"source_task_ids"`
+				LLMProfileID         json.RawMessage          `json:"llm_profile_id"`
+				TimeoutSeconds       int                      `json:"timeout_seconds"`
+				PlanHeartbeatSeconds int                      `json:"plan_heartbeat_seconds"`
+				SeedFirstIntent      bool                     `json:"seed_first_intent"`
+				TaskKind             string                   `json:"task_kind"`
+				SourceDir            string                   `json:"source_dir"`
+				Constraints          []db.TaskConstraintInput `json:"constraints"`
+				Scope                []db.TaskScopeInput      `json:"scope"`
+				DestructiveAllowed   *bool                    `json:"destructive_allowed"`
+				ScannersAllowed      *bool                    `json:"scanners_allowed"`
+				ReviewPolicy         string                   `json:"review_policy"`
 			}
 			_ = json.Unmarshal(in, &a)
 			if strings.TrimSpace(a.Description) == "" {
@@ -272,6 +290,17 @@ func (s *Server) toolSpawnTask(langs ...locale.Lang) actool.CoreTool {
 			}
 			if strings.TrimSpace(a.Goal) == "" {
 				return actool.Errorf(locale.Text(locale.First(langs), "goal is required")), nil
+			}
+			taskKind, err := db.NormalizeTaskKind(a.TaskKind)
+			if err != nil {
+				return actool.Errorf(locale.ErrorMessage(locale.FromContext(ctx), err)), nil
+			}
+			sourceDir, err := s.resolveTaskSourceDir(a.SourceDir)
+			if err != nil {
+				return actool.Errorf(locale.ErrorMessage(locale.FromContext(ctx), err)), nil
+			}
+			if err := s.checkVPNPreflightForTaskInput(taskKind, a.Description+" "+a.Goal, a.Scope); err != nil {
+				return actool.Errorf(err.Error()), nil
 			}
 			if a.TimeoutSeconds < 0 {
 				a.TimeoutSeconds = 0
@@ -315,6 +344,13 @@ func (s *Server) toolSpawnTask(langs ...locale.Lang) actool.CoreTool {
 				LLMProfileIDs:        llmIDs,
 				TimeoutSeconds:       a.TimeoutSeconds,
 				PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
+				TaskKind:             taskKind,
+				SourceDir:            sourceDir,
+				Constraints:          a.Constraints,
+				Scope:                a.Scope,
+				DestructiveAllowed:   a.DestructiveAllowed,
+				ScannersAllowed:      a.ScannersAllowed,
+				ReviewPolicy:         a.ReviewPolicy,
 			})
 			if err != nil {
 				return actool.Errorf(locale.ErrorMessage(locale.FromContext(ctx), err)), nil
@@ -334,7 +370,9 @@ func (s *Server) toolSpawnTask(langs ...locale.Lang) actool.CoreTool {
 }
 
 func (s *Server) toolPauseTask(langs ...locale.Lang) actool.CoreTool {
-	return wrTool("pause_task", locale.Text(locale.First(langs), "Pause a task and stop its planner/worker loops."),
+	return wrTool("pause_task",
+		locale.Text(locale.First(langs), "Pause a task and stop its planner/worker loops.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Call with task_id from list_tasks when halting a task.\n2) Example: {\"task_id\":\"9\"}"),
 		objSchema(map[string]any{"task_id": strParam(locale.Text(locale.First(langs), "Task ID to pause"))}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -353,7 +391,9 @@ func (s *Server) toolPauseTask(langs ...locale.Lang) actool.CoreTool {
 }
 
 func (s *Server) toolGetTaskGraph(langs ...locale.Lang) actool.CoreTool {
-	return roTool("get_task_graph", locale.Text(locale.First(langs), "Read a task's graph overview by task_id: asset counts, frontier, findings, coverage, and related situation data, like graph_overview."),
+	return roTool("get_task_graph",
+		locale.Text(locale.First(langs), "Read a task's graph overview by task_id: asset counts, frontier, findings, coverage, and related situation data, like graph_overview.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Call with task_id to check another task's assets, frontier, and findings.\n2) Example: {\"task_id\":\"9\"}"),
 		objSchema(map[string]any{"task_id": strParam(locale.Text(locale.First(langs), "Task ID"))}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, in, (*agent.ToolSet).GraphOverviewTool)
@@ -361,7 +401,9 @@ func (s *Server) toolGetTaskGraph(langs ...locale.Lang) actool.CoreTool {
 }
 
 func (s *Server) toolListTaskFindings(langs ...locale.Lang) actool.CoreTool {
-	return roTool("list_task_findings", locale.Text(locale.First(langs), "Read confirmed findings for task_id, including flags/PoC and id/task_id/intent_id/vulnclass/severity/summary/status."),
+	return roTool("list_task_findings",
+		locale.Text(locale.First(langs), "Read confirmed findings for task_id, including flags/PoC and id/task_id/intent_id/vulnclass/severity/summary/status.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Call with task_id to list confirmed findings and their node/finding IDs.\n2) Example: {\"task_id\":\"9\"}"),
 		objSchema(map[string]any{"task_id": strParam(locale.Text(locale.First(langs), "Task ID"))}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListFindingsTool)
@@ -370,7 +412,8 @@ func (s *Server) toolListTaskFindings(langs ...locale.Lang) actool.CoreTool {
 
 func (s *Server) toolAddHint(langs ...locale.Lang) actool.CoreTool {
 	return wrTool("add_task_hint", locale.Text(locale.First(langs), "Add strategic hints to a task for its planner's next round.\n")+
-		locale.Text(locale.First(langs), "Prefer one hints batch; returned ids match length/order and failed entries are 0. For one hint, omit hints and provide top-level text."),
+		locale.Text(locale.First(langs), "Prefer one hints batch; returned ids match length/order and failed entries are 0. For one hint, omit hints and provide top-level text.\n")+
+		locale.Text(locale.First(langs), "Usage:\n1) Call with task_id to guide another task's next planning round.\n2) Example: {\"task_id\":\"9\",\"text\":\"Check /admin/metrics for exposure\"}"),
 		objSchema(map[string]any{
 			"task_id":      strParam(locale.Text(locale.First(langs), "Task ID")),
 			"hints":        map[string]any{"type": "array", "description": locale.Text(locale.First(langs), "Preferred hints array; each item uses text/asset_ids/traffic_refs."), "items": objSchema(map[string]any{"text": strParam(locale.Text(locale.First(langs), "Hint text")), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema(locale.First(langs))})},
@@ -385,7 +428,8 @@ func (s *Server) toolAddHint(langs ...locale.Lang) actool.CoreTool {
 
 func (s *Server) toolGetWorkerTrace(langs ...locale.Lang) actool.CoreTool {
 	return roTool("get_task_worker_trace",
-		locale.Text(locale.First(langs), "Inspect a worker intent's trace in a task. get_task_worker_trace(task_id,intent_id) returns step summaries; add step_ids for full content, at most the first five per call."),
+		locale.Text(locale.First(langs), "Inspect a worker intent's trace in a task. get_task_worker_trace(task_id,intent_id) returns step summaries; add step_ids for full content, at most the first five per call.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Call with task_id and intent_id for summaries; pass step_ids (max 5) for full details.\n2) Example: {\"task_id\":\"9\",\"intent_id\":14}"),
 		objSchema(map[string]any{
 			"task_id":   strParam(locale.Text(locale.First(langs), "Task ID")),
 			"intent_id": map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Intent ID for work in that task")},
@@ -397,7 +441,9 @@ func (s *Server) toolGetWorkerTrace(langs ...locale.Lang) actool.CoreTool {
 }
 
 func (s *Server) toolListWorkerTraces(langs ...locale.Lang) actool.CoreTool {
-	return roTool("list_task_worker_traces", locale.Text(locale.First(langs), "List executed intents and step counts for a task to identify traces worth inspecting with get_task_worker_trace."),
+	return roTool("list_task_worker_traces",
+		locale.Text(locale.First(langs), "List executed intents and step counts for a task to identify traces worth inspecting with get_task_worker_trace.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Call with task_id to discover executed intent_ids.\n2) Example: {\"task_id\":\"9\"}"),
 		objSchema(map[string]any{"task_id": strParam(locale.Text(locale.First(langs), "Task ID"))}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListWorkerTracesTool)
@@ -405,7 +451,9 @@ func (s *Server) toolListWorkerTraces(langs ...locale.Lang) actool.CoreTool {
 }
 
 func (s *Server) toolSearchWorkerTraces(langs ...locale.Lang) actool.CoreTool {
-	return roTool("search_task_worker_traces", locale.Text(locale.First(langs), "Search all worker traces in a task by keyword, returning matching step summaries and intent_id."),
+	return roTool("search_task_worker_traces",
+		locale.Text(locale.First(langs), "Search all worker traces in a task by keyword, returning matching step summaries and intent_id.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Search a task's worker activity logs by keyword q.\n2) Example: {\"task_id\":\"9\",\"q\":\"403\"}"),
 		objSchema(map[string]any{"task_id": strParam(locale.Text(locale.First(langs), "Task ID")), "q": strParam(locale.Text(locale.First(langs), "Search keyword"))}, "task_id", "q"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, in, (*agent.ToolSet).SearchWorkerTracesTool)
@@ -414,7 +462,8 @@ func (s *Server) toolSearchWorkerTraces(langs ...locale.Lang) actool.CoreTool {
 
 func (s *Server) toolGetTaskNodeDetail(langs ...locale.Lang) actool.CoreTool {
 	return roTool("get_task_node_detail",
-		locale.Text(locale.First(langs), "Read full exploration-node content for a task (finding/fact/intent/goal: summary, detail, evidence, PoC). id is the exploration node ID from report_finding or list_task_findings, not an asset ID. Read full finding evidence before writing its report."),
+		locale.Text(locale.First(langs), "Read full exploration-node content for a task (finding/fact/intent/goal: summary, detail, evidence, PoC). id is the exploration node ID from report_finding or list_task_findings, not an asset ID. Read full finding evidence before writing its report.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Pass task_id and exploration node id from report_finding or list_task_findings.\n2) Example: {\"task_id\":\"9\",\"id\":42}"),
 		objSchema(map[string]any{
 			"task_id": strParam(locale.Text(locale.First(langs), "Task ID")),
 			"id":      map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Exploration node ID, not an asset ID")},
@@ -430,7 +479,8 @@ func (s *Server) toolGetTaskNodeDetail(langs ...locale.Lang) actool.CoreTool {
 // task-agnostic, so this host tool needs no task_id / exploration store.
 func (s *Server) toolUpdateFindingReport(langs ...locale.Lang) actool.CoreTool {
 	return wrTool("update_finding_report",
-		locale.Text(locale.First(langs), "Write/update a registered finding's detailed Markdown report, replacing the previous report. finding_id takes the exploration node ID in report_finding's \"finding recorded: <id>\" line. Include overview, impact, reproduction, evidence/PoC, and remediation."),
+		locale.Text(locale.First(langs), "Write/update a registered finding's detailed Markdown report, replacing the previous report. finding_id takes the exploration node ID in report_finding's \"finding recorded: <id>\" line. Include overview, impact, reproduction, evidence/PoC, and remediation.\n")+
+			locale.Text(locale.First(langs), "Usage:\n1) Call get_finding_traffic first to obtain evidence_version, then submit the report.\n2) Example: {\"finding_id\":42,\"evidence_version\":1,\"report\":\"# Summary\\n...\"}"),
 		objSchema(map[string]any{
 			"finding_id":       map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Target exploration finding node ID returned by report_finding")},
 			"report":           strParam(locale.Text(locale.First(langs), "Complete detailed report in Markdown")),
@@ -458,18 +508,9 @@ func (s *Server) toolUpdateFindingReport(langs ...locale.Lang) actool.CoreTool {
 		})
 }
 
-// deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
+// deriveTaskStatus unifies list_tasks status derivation with resolvedTaskStatus.
 func (s *Server) deriveTaskStatus(t *Task) string {
-	lifecycle := t.lifecycleSnapshot()
-	switch {
-	case isTerminalStatus(lifecycle.Status):
-		return lifecycle.Status
-	case lifecycle.Paused || s.engine.IsPaused(t.ID):
-		return "paused"
-	case s.engine.ReadyFor(t) && s.engine.Started(t.ID):
-		return "running"
-	}
-	return "created"
+	return s.resolvedTaskStatus(t)
 }
 
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they
@@ -504,6 +545,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedWorkerReadToolsUnbind() // One-time removal of worker defaults for list_facts/list_companies/list_worker_traces.
 	s.seedWorkerReadbackRebind()  // One-time repair of prior migration: rebind search_all_worker_traces/get_worker_trace/node_detail to worker.
 	s.seedAutoReportFindingBinding()
+	s.seedMainAgentKillWorkBinding()
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()     // One-time goals prompt version adding operation-constraint extraction.
 	s.reseedMainAgentPrompt() // One-time main-agent prompt guidance to ask about goals when adding intents after completion.
@@ -512,6 +554,7 @@ func (s *Server) seedOrchestrationTools() {
 	if !s.seedReporterAgent() {
 		return // Keep dependent one-time migrations retryable after failed creation.
 	}
+	s.capReporterParallelism()        // Lower stock reporter parallel cap from 5 to 2 to avoid LLM bridge starvation.
 	s.upgradeReporterTriggerMessage() // One-time reporter migration to return evidence_version.
 	s.seedFindingTrafficTools()       // Add optional evidence parameters and read-only evidence tools while preserving user configuration.
 	s.seedFindingWorkflowTools()
@@ -547,36 +590,30 @@ func (s *Server) seedHostDiscoveryToolMigration() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
+	const flag = "tool_schema_refresh_v8_tutorials_and_fixes"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	tools := append(s.orchestrationTools(locale.En), s.platformTools(locale.En)...)
-	for _, t := range tools {
+	var allTools []actool.CoreTool
+	allTools = append(allTools, s.orchestrationTools(locale.En)...)
+	allTools = append(allTools, s.platformTools(locale.En)...)
+	allTools = append(allTools, s.hostDiscoveryTools(locale.En)...)
+	allTools = append(allTools, s.findingRetestTools(locale.En)...)
+	allTools = append(allTools, traffic.SeedToolMetas()...)
+	for _, t := range allTools {
 		schema, _ := json.Marshal(t.InputSchema())
 		if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
 			log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
 		}
 	}
-	// Also refresh selected built-in agent tools to their code defaults:
-	// - goal_met: older descriptions misleadingly said to end the planning round, allowing the planner
-	//   to mistake an empty round for completion of the whole task immediately after startup.
-	// - insert_assets: the new related argument controls task relevance and coverage inclusion;
-	//   first-insert-only seeding would leave existing schemas without it.
-	// - list_facts: pagination adds limit/before/q; otherwise older empty schemas show no parameters
-	//   in tool management and provide no parameter descriptions to the model.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
 	for _, sd := range agent.BuiltinToolSeeds() {
-		if !refreshBuiltin[sd.Key] {
-			continue
-		}
 		schema, _ := json.Marshal(sd.Schema)
 		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
 			log.Printf("[tools] refresh %s desc failed: %v", sd.Key, err)
 		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
-	log.Print(locale.Text(locale.ServerDefault(), "[tools] Refreshed orchestration/platform schemas to code defaults (one-time)"))
+	log.Print(locale.Text(locale.ServerDefault(), "[tools] Refreshed built-in tool tutorials and schemas to code defaults (one-time)"))
 }
 
 // unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by
@@ -789,8 +826,8 @@ func (s *Server) seedReporterAgent() bool {
 	}
 	// Trigger policy parallel + none gives each finding its own concurrent report run.
 	// Merge must be none: the default all would combine a burst of findings and defeat parallel runs.
-	// maxParallel=5 limits concurrent report conversations and avoids a burst of LLM calls.
-	if err := s.m.pg.SetAgentTriggerBehavior("reporter", "parallel", "none", 5); err != nil {
+	// maxParallel=2 limits concurrent report conversations and avoids LLM bridge starvation.
+	if err := s.m.pg.SetAgentTriggerBehavior("reporter", "parallel", "none", 2); err != nil {
 		log.Printf(locale.Text(locale.ServerDefault(), "[reporter] Could not set trigger behavior: %v"), err)
 	}
 	// Bind report writing and read-only evidence, execution-trace, and task-state tools.
@@ -814,6 +851,47 @@ func (s *Server) seedReporterAgent() bool {
 	}
 	log.Print(locale.Text(locale.ServerDefault(), "[reporter] Seeded report-writer agent and finding trigger"))
 	return true
+}
+
+// seedMainAgentKillWorkBinding adds "mainagent" to kill_work's binding ONCE on
+// existing DBs (guarded by a settings flag), so upgraded DBs expose kill_work
+// to MainAgent alongside Fresh DBs without overriding a user unbind later.
+func (s *Server) seedMainAgentKillWorkBinding() {
+	const flag = "mainagent_kill_work_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if err := s.m.pg.AddAgentToToolBinding("mainagent", []string{"kill_work"}); err != nil {
+		log.Printf(locale.Text(locale.ServerDefault(), "[mainagent] Could not bind kill_work by default: %v"), err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// capReporterParallelism lowers the stock reporter parallel cap from 5 to 2 ONCE
+// on existing DBs (guarded by reporter_parallel_cap_v2) so concurrent finding
+// bursts do not starve the Devin ACP bridge pool, while preserving custom edits.
+func (s *Server) capReporterParallelism() {
+	const flag = "reporter_parallel_cap_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	a, err := s.m.pg.GetAgentByKey("reporter")
+	if err != nil {
+		return // Retry on next startup.
+	}
+	if a == nil {
+		_ = s.m.pg.SetSetting(flag, "true")
+		return
+	}
+	if a.TriggerRunMode == "parallel" && a.TriggerMaxParallel == 5 {
+		if err := s.m.pg.SetAgentTriggerBehavior("reporter", a.TriggerRunMode, a.TriggerMergeMode, 2); err != nil {
+			log.Printf(locale.Text(locale.ServerDefault(), "[reporter] Could not lower parallel cap: %v"), err)
+			return
+		}
+		log.Print(locale.Text(locale.ServerDefault(), "[reporter] Lowered reporter trigger_max_parallel from 5 to 2"))
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // seedAutoReportFindingBinding adds "auto" to report_finding's binding ONCE so

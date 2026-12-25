@@ -1,9 +1,6 @@
 "use client";
-import { getIntlLocale } from "@/i18n/runtime";
-
-import { translate as swt } from "@/i18n/runtime";
-import { useI18n } from "@/i18n";
 import * as React from "react";
+
 import {
   CheckIcon,
   ChevronDown,
@@ -19,32 +16,31 @@ import {
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+
+import { ApprovalDetail } from "@/components/approval-records";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { ApprovalDetail } from "@/components/approval-records";
+import { useI18n } from "@/i18n";
+import { getIntlLocale, translate as swt } from "@/i18n/runtime";
+import { api } from "@/lib/api";
 import type { Activity, InterceptPending } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
-const workerColors = [
-  "bg-sky-600",
-  "bg-violet-600",
-  "bg-teal-600",
-  "bg-pink-600",
-  "bg-orange-600",
-];
+const workerColors = ["bg-cyan-700", "bg-violet-600", "bg-teal-700", "bg-pink-600", "bg-orange-600"];
 function workerColor(name: string): string {
   if (name === "planner") return "bg-amber-600"; // the intent generator, distinct
-  if (name === "mainagent") return "bg-primary";
+  if (name === "mainagent") return "bg-cyan-600 dark:bg-cyan-500 dark:text-slate-950";
   const m = /#(\d+)/.exec(name);
   const i = m ? (parseInt(m[1], 10) - 1) % workerColors.length : 0;
   return workerColors[Math.max(0, i)];
 }
 
 const chip = (worker: string) =>
-  "mt-0.5 shrink-0 rounded px-1 text-[9px] font-medium text-white " + workerColor(worker);
+  "mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-tight text-white " +
+  workerColor(worker);
 
 // useInView latches true when the ref'd element first comes within `rootMargin` of
 // the enclosing scroll viewport. Blocks that always show their full body (user
@@ -80,7 +76,7 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
 // a run of consecutive conversational steps (text/thinking/result) from the same
 // agent is one "message".
 type Group =
-  | { type: "user"; key: number; step: Activity; intent?: boolean }
+  | { type: "user"; key: number; step: Activity; intent?: boolean; steer?: boolean }
   | { type: "answer"; key: number; step: Activity }
   | { type: "round"; key: number; label: string }
   | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity }
@@ -100,10 +96,10 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
       out.push({ type: "intercept", key: s.seq, step: s });
       continue;
     }
-    if (s.kind === "user" || s.kind === "intent") {
-      // human turn OR the LLM-generated intent leading a worker session — both are
-      // right-aligned bubbles; `intent` swaps the avatar to a non-human icon.
-      out.push({ type: "user", key: s.seq, step: s, intent: s.kind === "intent" });
+    if (s.kind === "user" || s.kind === "intent" || s.kind === "steer") {
+      // human turn, live steering instruction, OR the LLM-generated intent leading a
+      // worker session — all are right-aligned bubbles.
+      out.push({ type: "user", key: s.seq, step: s, intent: s.kind === "intent", steer: s.kind === "steer" });
       continue;
     }
     // In a chat (main agent) the assistant's text/result IS the answer — render it
@@ -132,7 +128,8 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
   return out;
 }
 
-const kindLabel = (k: string) => (k === "thinking" ? swt("interface.m2395") : k === "result" ? swt("interface.m2396") : swt("interface.m2397"));
+const kindLabel = (k: string) =>
+  k === "thinking" ? swt("interface.m2395") : k === "result" ? swt("interface.m2396") : swt("interface.m2397");
 
 function ActivityTime({ ts }: { ts: string }) {
   "use no memo";
@@ -144,7 +141,7 @@ function ActivityTime({ ts }: { ts: string }) {
     <time
       dateTime={date.toISOString()}
       title={date.toLocaleString(getIntlLocale())}
-      className="text-[10px] text-muted-foreground tabular-nums"
+      className="font-mono text-[10px] text-muted-foreground tabular-nums"
       suppressHydrationWarning
     >
       {date.toLocaleString(getIntlLocale(), {
@@ -179,9 +176,7 @@ function toolInputText(tool: string, raw: string): string {
       return JSON.parse('"' + m[1] + '"');
     } catch {
       // truncated mid-escape — unescape the common sequences best-effort.
-      return m[1].replace(/\\(["\\/nrt])/g, (_s, c) =>
-        c === "n" ? "\n" : c === "r" ? "\r" : c === "t" ? "\t" : c,
-      );
+      return m[1].replace(/\\(["\\/nrt])/g, (_s, c) => (c === "n" ? "\n" : c === "r" ? "\r" : c === "t" ? "\t" : c));
     }
   }
   return raw;
@@ -190,13 +185,7 @@ function toolInputText(tool: string, raw: string): string {
 // InterceptCard renders an inline intercept_request approval card. The pending_id
 // is extracted from summary text identifying tool X approval #N, so buttons are
 // available immediately without waiting for the detail load.
-function InterceptCard({
-  step,
-  getDetail,
-}: {
-  step: Activity;
-  getDetail: (seq: number) => Promise<string>;
-}) {
+function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
 
@@ -204,12 +193,12 @@ function InterceptCard({
   const pendingId = React.useMemo(() => {
     const m = /\(#(\d+)\)/.exec(step.summary);
     return m ? parseInt(m[1], 10) : null;
-  }, [swLocale, step.summary]);
+  }, [step.summary]);
 
   const toolName = React.useMemo(() => {
-    const m = /(?:工具|Tool|도구)\s+(\S+)\s+(?:请求|requests?|요청)/i.exec(step.summary);
+    const m = /Tool\s+(\S+)\s+requests?/i.exec(step.summary);
     return m ? m[1] : step.summary;
-  }, [swLocale, step.summary]);
+  }, [step.summary]);
 
   const [detail, setDetail] = React.useState<Record<string, unknown> | null>(null);
   const [decided, setDecided] = React.useState<"allowed" | "denied" | "timeout" | null>(null);
@@ -226,25 +215,38 @@ function InterceptCard({
     getDetail(step.seq)
       .then((raw) => {
         if (!live || !raw) return;
-        try { setDetail(JSON.parse(raw)); } catch { /* ignore */ }
+        try {
+          setDetail(JSON.parse(raw));
+        } catch {
+          /* ignore */
+        }
       })
-      .catch(() => {/* ignore */});
-    return () => { live = false; };
+      .catch(() => {
+        /* ignore */
+      });
+    return () => {
+      live = false;
+    };
   }, [step.seq, getDetail]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly reloads the same approval after a failed request.
   React.useEffect(() => {
     if (!pendingId) return;
     let live = true;
-    api.interceptGetOne(pendingId)
+    api
+      .interceptGetOne(pendingId)
       .then((p) => {
         if (!live) return;
         setPending(p);
         setStatusError("");
         if (p.status !== "pending") setDecided(p.status as "allowed" | "denied" | "timeout");
       })
-      .catch((error) => { if (live) setStatusError((error as Error).message || swt("interface.m2398")); });
-    return () => { live = false; };
+      .catch((error) => {
+        if (live) setStatusError((error as Error).message || swt("interface.m2398"));
+      });
+    return () => {
+      live = false;
+    };
   }, [pendingId, retry]);
 
   async function decide(decision: "allowed" | "denied") {
@@ -261,45 +263,51 @@ function InterceptCard({
     }
   }
 
-  const inputStr = detail?.input
-    ? JSON.stringify(detail.input).slice(0, 200)
+  const inputStr = detail?.input ? JSON.stringify(detail.input).slice(0, 200) : null;
+
+  const row = pending
+    ? { ...pending, status: decided || pending.status, conv_title: "", conv_agent_key: "", rule_name: "" }
     : null;
 
-  const row = pending ? { ...pending, status: decided || pending.status, conv_title: "", conv_agent_key: "", rule_name: "" } : null;
-
   return (
-    <div className="my-2 rounded-lg border border-amber-400/50 bg-amber-50/40 dark:bg-amber-950/15 p-3 text-xs">
+    <div className="chat-reveal my-2 rounded-lg border border-amber-500/45 bg-amber-500/10 p-3 text-xs shadow-xs">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-2 min-w-0">
-          <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+        <div className="flex min-w-0 items-start gap-2">
+          <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
           <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-1.5 font-medium">
-              <span className="text-amber-700 dark:text-amber-400">{swt("interface.m2399")}</span>
-              <code className="rounded bg-amber-100 dark:bg-amber-900/50 px-1 font-mono text-amber-800 dark:text-amber-300">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium">
+              <span className="font-mono text-[11px] uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                {swt("interface.m2399")}
+              </span>
+              <code className="rounded border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 font-mono text-amber-900 dark:text-amber-200">
                 {toolName}
               </code>
-              {pendingId && (
-                <span className="text-muted-foreground">#{pendingId}</span>
-              )}
+              {pendingId && <span className="font-mono text-muted-foreground">#{pendingId}</span>}
             </div>
-            {inputStr && (
-              <p className="font-mono text-muted-foreground truncate">{inputStr}</p>
-            )}
+            {inputStr && <p className="truncate font-mono text-muted-foreground">{inputStr}</p>}
           </div>
         </div>
 
         {step.inherited ? (
-          <Badge variant="outline">{swt("interface.m2400")}</Badge>
+          <Badge variant="outline" className="font-mono text-[10px]">
+            {swt("interface.m2400")}
+          </Badge>
         ) : decided ? (
-          <span className={
-            "shrink-0 rounded px-2 py-0.5 text-[11px] font-medium " +
-            (decided === "allowed"
-              ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-400"
+          <span
+            className={
+              "shrink-0 rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide " +
+              (decided === "allowed"
+                ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-800 dark:text-emerald-300"
+                : decided === "timeout"
+                  ? "border-border bg-muted text-muted-foreground"
+                  : "border-red-500/35 bg-red-500/15 text-red-700 dark:text-red-300")
+            }
+          >
+            {decided === "allowed"
+              ? swt("interface.m2050")
               : decided === "timeout"
-                ? "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
-                : "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-400")
-          }>
-            {decided === "allowed" ? swt("interface.m2050") : decided === "timeout" ? swt("interface.m0828") : swt("interface.m2051")}
+                ? swt("interface.m0828")
+                : swt("interface.m2051")}
           </span>
         ) : (
           <div className="flex shrink-0 gap-1.5">
@@ -310,7 +318,8 @@ function InterceptCard({
               onClick={() => decide("allowed")}
             >
               <CheckIcon className="h-3 w-3" />
-              {swt("interface.m0617")}</Button>
+              {swt("interface.m0617")}
+            </Button>
             <Button
               size="sm"
               variant="destructive"
@@ -319,7 +328,8 @@ function InterceptCard({
               onClick={() => decide("denied")}
             >
               <XIcon className="h-3 w-3" />
-              {swt("interface.m2063")}</Button>
+              {swt("interface.m2063")}
+            </Button>
           </div>
         )}
       </div>
@@ -345,9 +355,13 @@ function InterceptCard({
             ) : statusError ? (
               <div className="flex flex-wrap items-center gap-2 p-3" role="alert">
                 <span>{statusError}</span>
-                <Button variant="outline" size="sm" onClick={() => setRetry((value) => value + 1)}>{swt("interface.m2112")}</Button>
+                <Button variant="outline" size="sm" onClick={() => setRetry((value) => value + 1)}>
+                  {swt("interface.m2112")}
+                </Button>
               </div>
-            ) : <p className="p-3 text-muted-foreground">{swt("interface.m2403")}</p>}
+            ) : (
+              <p className="p-3 text-muted-foreground">{swt("interface.m2403")}</p>
+            )}
           </CollapsibleContent>
         </Collapsible>
       ) : null}
@@ -413,7 +427,10 @@ function ToolBlock({
       if (!live) return;
       setDetail(
         segs
-          .map((x, i) => `【${x.label}】\n${x.label === swt("interface.m1459") ? toolInputText(toolName, parts[i]) : parts[i]}`)
+          .map(
+            (x, i) =>
+              `[${x.label}]\n${x.label === swt("interface.m1459") ? toolInputText(toolName, parts[i]) : parts[i]}`,
+          )
           .join("\n\n"),
       );
       loadedKey.current = detailKey;
@@ -421,7 +438,7 @@ function ToolBlock({
     return () => {
       live = false;
     };
-  }, [open, detailKey, use, result, getDetail, toolName]);
+  }, [open, detailKey, use, result, getDetail, toolName, swt]);
 
   const scrolledRef = React.useRef(false);
   React.useEffect(() => {
@@ -468,20 +485,29 @@ function ToolBlock({
     <section
       ref={targetRef}
       aria-label={focused ? swt("interface.m2407", { p0: use?.seq }) : undefined}
-      className={focused ? "rounded-lg border-2 border-primary bg-primary/5 p-3 text-xs" : "text-xs"}
+      className={cn(
+        "chat-reveal chat-tool-card my-0.5 text-xs",
+        focused && "border-2 border-cyan-500/70 bg-cyan-500/5 p-3",
+      )}
     >
-      <button type="button" onClick={toggle} className="flex w-full items-start gap-2 py-1 text-left hover:bg-muted/40">
+      <button
+        type="button"
+        onClick={toggle}
+        className="flex min-w-0 w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-muted/60"
+      >
         <span className="mt-0.5 text-muted-foreground">
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
         </span>
-        <ToolIcon className={"mt-0.5 size-3.5 shrink-0 " + (running ? "text-sky-600 dark:text-sky-400" : statusTone)} />
+        <ToolIcon
+          className={"mt-0.5 size-3.5 shrink-0 " + (running ? "text-cyan-600 dark:text-cyan-400" : statusTone)}
+        />
         {showWorker && <span className={chip(group.worker)}>{group.worker}</span>}
-        <span className="shrink-0 font-medium text-sky-600 dark:text-sky-400">{toolName}</span>
+        <span className="shrink-0 font-mono font-medium text-cyan-700 dark:text-cyan-400">{toolName}</span>
         {cmd && <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{cmd}</span>}
-        <span className={"ml-auto shrink-0 font-medium " + statusTone}>{statusText}</span>
+        <span className={"ml-auto shrink-0 font-mono font-medium " + statusTone}>{statusText}</span>
       </button>
       {open && (
-        <pre className="ml-7 mb-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
+        <pre className="mx-2 mb-2 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-md border border-border/80 bg-muted/60 p-2.5 font-mono text-[11px] leading-relaxed text-foreground dark:border-slate-800 dark:bg-slate-950/80">
           {detail ?? swt("interface.m0260")}
         </pre>
       )}
@@ -527,7 +553,7 @@ function MessageBlock({
       ),
     ).then((parts) => {
       if (!live) return;
-      setDetail(group.steps.map((s, i) => `【${kindLabel(s.kind)}】\n${parts[i]}`).join("\n\n"));
+      setDetail(group.steps.map((s, i) => `[${kindLabel(s.kind)}]\n${parts[i]}`).join("\n\n"));
       loadedKey.current = detailKey;
     });
     return () => {
@@ -540,8 +566,12 @@ function MessageBlock({
   }
 
   return (
-    <div className="text-xs">
-      <button type="button" onClick={toggle} className="flex w-full items-start gap-2 py-1 text-left hover:bg-muted/40">
+    <div className="chat-reveal min-w-0 text-xs">
+      <button
+        type="button"
+        onClick={toggle}
+        className="flex min-w-0 w-full items-start gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-muted/60"
+      >
         <span className="mt-0.5 text-muted-foreground">
           {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
         </span>
@@ -549,11 +579,13 @@ function MessageBlock({
         {showWorker && <span className={chip(group.worker)}>{group.worker}</span>}
         <span className={"min-w-0 flex-1 truncate " + tone}>
           {body}
-          {hasThinking && <span className="ml-1 text-[10px] text-muted-foreground">{swt("interface.m2408")}</span>}
+          {hasThinking && (
+            <span className="ml-1 font-mono text-[10px] text-muted-foreground">{swt("interface.m2408")}</span>
+          )}
         </span>
       </button>
       {open && (
-        <pre className="ml-7 mb-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
+        <pre className="mx-2 mb-2 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-md border border-border/80 bg-muted/60 p-2.5 font-mono text-[11px] leading-relaxed text-foreground dark:border-slate-800 dark:bg-slate-950/80">
           {detail ?? swt("interface.m0260")}
         </pre>
       )}
@@ -592,7 +624,17 @@ function parseUserBody(body: string): { text: string; attachments: MsgAttachment
   return { text: body, attachments: [] };
 }
 
-function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean; getDetail: (seq: number) => Promise<string> }) {
+function UserRow({
+  step,
+  intent,
+  steer,
+  getDetail,
+}: {
+  step: Activity;
+  intent?: boolean;
+  steer?: boolean;
+  getDetail: (seq: number) => Promise<string>;
+}) {
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
 
@@ -618,32 +660,56 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
   }, [inView, step.seq, getDetail, step.summary, inline]);
   const { text, attachments } = parseUserBody(full ?? step.summary);
   return (
-    <div ref={ref} className="mt-3 mb-2 flex min-w-0 justify-end gap-2">
+    <div ref={ref} className="chat-reveal mt-3 mb-2 flex min-w-0 justify-end gap-2">
       <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1.5">
         {attachments.length > 0 && (
           <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-1.5">
             {attachments.map((a) => (
               <div
                 key={a.path}
-                className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border bg-card px-2 py-1 text-xs shadow-sm"
+                className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border/80 bg-card/90 px-2 py-1 text-xs shadow-xs"
                 title={a.path}
               >
-                <PaperclipIcon className="size-3 shrink-0 text-primary" />
+                <PaperclipIcon className="size-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
                 <span className="max-w-[180px] truncate font-medium">{a.name}</span>
-                <span className="shrink-0 text-muted-foreground">{fmtBytes(a.size)}</span>
+                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{fmtBytes(a.size)}</span>
               </div>
             ))}
           </div>
         )}
         {text && (
-          <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-sm text-primary-foreground [overflow-wrap:anywhere]">
+          <div
+            className={cn(
+              "min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm px-3.5 py-2 text-sm shadow-xs [overflow-wrap:anywhere]",
+              steer
+                ? "border border-amber-500/50 bg-amber-500/12 text-foreground dark:border-amber-400/50 dark:bg-amber-500/15 dark:text-slate-50"
+                : "bg-primary text-primary-foreground",
+            )}
+          >
+            {steer && (
+              <div className="mb-1 flex items-center gap-1.5">
+                <Badge
+                  variant="secondary"
+                  className="h-4 border border-amber-500/50 bg-amber-500/20 px-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/25 dark:text-amber-300"
+                >
+                  Steer
+                </Badge>
+              </div>
+            )}
             {text}
           </div>
         )}
         <ActivityTime ts={step.ts} />
       </div>
-      <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10">
-        <Icon className="size-3.5 text-primary" />
+      <div
+        className={cn(
+          "mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border",
+          steer ? "border-amber-500/40 bg-amber-500/15" : "border-cyan-500/30 bg-cyan-500/10",
+        )}
+      >
+        <Icon
+          className={cn("size-3.5", steer ? "text-amber-600 dark:text-amber-400" : "text-cyan-600 dark:text-cyan-400")}
+        />
       </div>
     </div>
   );
@@ -673,12 +739,14 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
     };
   }, [inView, step.seq, getDetail, step.summary]);
   return (
-    <div ref={ref} className="mb-2 mt-1 flex min-w-0 flex-col gap-1">
+    <div ref={ref} className="chat-reveal mt-1 mb-2 flex min-w-0 flex-col gap-1">
       <div
-        className={
-          "min-w-0 flex-1 break-words rounded-lg bg-muted px-3 py-2 " +
-          (step.is_error ? "text-sm text-red-600 dark:text-red-400" : "")
-        }
+        className={cn(
+          "min-w-0 flex-1 break-words rounded-lg border px-3.5 py-2.5 transition-colors",
+          step.is_error
+            ? "border-red-500/40 bg-red-500/10 text-sm text-red-700 dark:text-red-300"
+            : "border-border/75 bg-muted/60 hover:border-cyan-500/25 dark:border-slate-800/80 dark:bg-slate-900/70",
+        )}
       >
         {step.is_error ? (
           <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
@@ -708,7 +776,7 @@ function ExecView({
   chat?: boolean;
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
-  renderActions?: (activity:Activity)=>React.ReactNode;
+  renderActions?: (activity: Activity) => React.ReactNode;
 }) {
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
@@ -724,15 +792,24 @@ function ExecView({
     <div className="flex flex-col">
       {groupSteps(activity, !!chat).map((g) =>
         g.type === "round" ? (
-          <div key={"r" + g.key} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
-            <span className="h-px flex-1 bg-border" />
+          <div
+            key={"r" + g.key}
+            className="my-2 flex items-center gap-2 font-mono text-[10px] font-medium uppercase tracking-wider text-muted-foreground"
+          >
+            <span className="h-px flex-1 bg-border/80" />
             {g.label}
-            <span className="h-px flex-1 bg-border" />
+            <span className="h-px flex-1 bg-border/80" />
           </div>
         ) : g.type === "user" ? (
-          <React.Fragment key={"u"+g.key}><UserRow step={g.step} intent={g.intent} getDetail={getDetail}/>{renderActions?.(g.step)}</React.Fragment>
+          <React.Fragment key={"u" + g.key}>
+            <UserRow step={g.step} intent={g.intent} steer={g.steer} getDetail={getDetail} />
+            {renderActions?.(g.step)}
+          </React.Fragment>
         ) : g.type === "answer" ? (
-          <React.Fragment key={"a"+g.key}><AnswerBlock step={g.step} getDetail={getDetail}/>{renderActions?.(g.step)}</React.Fragment>
+          <React.Fragment key={"a" + g.key}>
+            <AnswerBlock step={g.step} getDetail={getDetail} />
+            {renderActions?.(g.step)}
+          </React.Fragment>
         ) : g.type === "tool" ? (
           <ToolBlock
             key={"t" + g.key}
@@ -769,7 +846,7 @@ export function Transcript({
   chat?: boolean;
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
-  renderActions?: (activity:Activity)=>React.ReactNode;
+  renderActions?: (activity: Activity) => React.ReactNode;
 }) {
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
@@ -777,7 +854,10 @@ export function Transcript({
   const transcriptRef = React.useRef<HTMLDivElement>(null);
   const [focusPadding, setFocusPadding] = React.useState(0);
   React.useLayoutEffect(() => {
-    if (focusedSeq == null) { setFocusPadding(0); return; }
+    if (focusedSeq == null) {
+      setFocusPadding(0);
+      return;
+    }
     const viewport = transcriptRef.current?.closest('[data-slot="scroll-area-viewport"]');
     if (!viewport) return;
     const measure = () => setFocusPadding(viewport.clientHeight / 2);
@@ -787,16 +867,28 @@ export function Transcript({
     return () => observer.disconnect();
   }, [focusedSeq]);
   return (
-    <div ref={transcriptRef} className="flex flex-col gap-1" style={focusPadding ? { paddingBlock: focusPadding } : undefined}>
-      <ExecView renderActions={renderActions} activity={activity} taskId={taskId} chat={chat} fetchDetail={fetchDetail} focusedSeq={focusedSeq} />
+    <div
+      ref={transcriptRef}
+      className="flex flex-col gap-1"
+      style={focusPadding ? { paddingBlock: focusPadding } : undefined}
+    >
+      <ExecView
+        renderActions={renderActions}
+        activity={activity}
+        taskId={taskId}
+        chat={chat}
+        fetchDetail={fetchDetail}
+        focusedSeq={focusedSeq}
+      />
       {live && (
-        <div className="flex items-center gap-2 pl-2 pt-1 text-xs text-muted-foreground">
+        <div className="chat-streaming-ring inline-flex w-fit items-center gap-2 rounded-md border border-cyan-500/30 bg-cyan-500/5 px-2.5 py-1.5 font-mono text-xs text-cyan-700 dark:text-cyan-400">
           <span className="flex gap-1">
-            <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.3s]" />
-            <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.15s]" />
-            <span className="size-1.5 animate-bounce rounded-full bg-blue-500" />
+            <span className="size-1.5 animate-bounce rounded-full bg-cyan-500 [animation-delay:-0.3s]" />
+            <span className="size-1.5 animate-bounce rounded-full bg-cyan-500 [animation-delay:-0.15s]" />
+            <span className="size-1.5 animate-bounce rounded-full bg-cyan-500" />
           </span>
-          {swt("interface.m2409")}</div>
+          {swt("interface.m2409")}
+        </div>
       )}
     </div>
   );

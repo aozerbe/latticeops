@@ -25,7 +25,10 @@ export function tags(message: string): string[] {
   // as <host> are plain display text and may have translated names.
   const matches = Array.from(message.matchAll(TAG));
   const paired = new Set(matches.filter((m) => m[2]).map((m) => m[2]));
-  return matches.filter((m) => paired.has(m[1] ?? m[2])).map((m) => m[1] ?? `/${m[2]}`).sort();
+  return matches
+    .filter((m) => paired.has(m[1] ?? m[2]))
+    .map((m) => m[1] ?? `/${m[2]}`)
+    .sort();
 }
 
 export type DateInput = Date | number | string | null | undefined;

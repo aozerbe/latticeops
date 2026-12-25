@@ -25,11 +25,11 @@ func TestBridgeErrorOwnedDiagnosticsLocalized(t *testing.T) {
 		status int
 		want   map[locale.Lang]string
 	}{
-		{"unauthorized", 401, map[locale.Lang]string{locale.En: "Bridge authentication required.", locale.Ko: "브리지 인증이 필요합니다.", locale.ZhHans: "需要桥接身份验证。", locale.ZhHant: "需要橋接驗證。", locale.Ja: "ブリッジの認証が必要です。", locale.Es: "Se requiere autenticación del puente."}},
-		{"quota_exhausted", 402, map[locale.Lang]string{locale.En: "The upstream provider reported exhausted quota or billing credit.", locale.Ko: "상위 제공자가 할당량 또는 결제 크레딧 소진을 보고했습니다.", locale.ZhHans: "上游提供者报告配额或计费余额已耗尽。", locale.ZhHant: "上游提供者回報配額或計費餘額已耗盡。", locale.Ja: "上流のプロバイダーがクォータまたは請求クレジットを使い切ったことを報告しました。", locale.Es: "El proveedor ha informado de que se ha agotado la cuota o el saldo de facturación."}},
-		{"canceled", 409, map[locale.Lang]string{locale.En: "The request was canceled.", locale.Ko: "요청이 취소되었습니다.", locale.ZhHans: "请求已取消。", locale.ZhHant: "請求已取消。", locale.Ja: "リクエストがキャンセルされました。", locale.Es: "La solicitud se ha cancelado."}},
-		{"context_length_exceeded", 400, map[locale.Lang]string{locale.En: "The upstream model reported that the context length was exceeded.", locale.Ko: "상위 모델이 컨텍스트 길이 초과를 보고했습니다.", locale.ZhHans: "上游模型报告上下文长度已超出限制。", locale.ZhHant: "上游模型回報已超出上下文長度限制。", locale.Ja: "上流のモデルがコンテキスト長の上限超過を報告しました。", locale.Es: "El modelo del proveedor ha informado de que se ha superado el límite de longitud del contexto."}},
-		{"free_tier_restricted", 403, map[locale.Lang]string{locale.En: "The hosted free tier is restricted for this SDK runtime.", locale.Ko: "이 SDK 런타임에서는 호스팅 무료 요금제 이용이 제한됩니다.", locale.ZhHans: "此 SDK 运行时使用托管免费套餐受到限制。", locale.ZhHant: "此 SDK 執行環境使用託管免費方案受到限制。", locale.Ja: "この SDK ランタイムでは、ホスト型サービスの無料プランの利用が制限されています。", locale.Es: "El uso del nivel gratuito alojado está restringido para este entorno de ejecución del SDK."}},
+		{"unauthorized", 401, map[locale.Lang]string{locale.En: "Bridge authentication required."}},
+		{"quota_exhausted", 402, map[locale.Lang]string{locale.En: "The upstream provider reported exhausted quota or billing credit."}},
+		{"canceled", 409, map[locale.Lang]string{locale.En: "The request was canceled."}},
+		{"context_length_exceeded", 400, map[locale.Lang]string{locale.En: "The upstream model reported that the context length was exceeded."}},
+		{"free_tier_restricted", 403, map[locale.Lang]string{locale.En: "The hosted free tier is restricted for this SDK runtime."}},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%v", tc.code, stream), func(t *testing.T) {

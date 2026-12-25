@@ -1,5 +1,6 @@
-import {sideQuestionURL} from "./side-question-url";
 import { http } from "@/lib/api";
+
+import { sideQuestionURL } from "./side-question-url";
 
 export interface SideModel {
   model: string;
@@ -46,7 +47,7 @@ export const sideAPI = {
   // and React rethrows those errors later during render, outside the caller's catch,
   // causing the error boundary to replace the whole page.
   history: async (parent: string, before = 0) => {
-    const data = await request<Partial<SideHistory>>(sideQuestionURL(parent,before));
+    const data = await request<Partial<SideHistory>>(sideQuestionURL(parent, before));
     return {
       items: Array.isArray(data?.items) ? data.items : [],
       current: data?.current ?? null,

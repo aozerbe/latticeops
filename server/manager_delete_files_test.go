@@ -48,7 +48,7 @@ func TestSeedAssociatesTargetAssetWithTask(t *testing.T) {
 	}
 }
 
-// Target seed regression: a non-web host:port seed must not fabricate an
+// CipherHeart regression: a non-web host:port seed must not fabricate an
 // http(s) service and must not leak prose punctuation into the host. The seed
 // records an honest unknown-protocol service on the parsed port instead.
 func TestSeedNonWebPortSeedsUnknownService(t *testing.T) {

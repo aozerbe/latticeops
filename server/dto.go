@@ -63,6 +63,10 @@ type TaskDTO struct {
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled    bool               `json:"coverage_enabled"` // Asset-coverage feature flag, fixed at creation.
+	TaskKind           string             `json:"task_kind"`
+	SourceDir          string             `json:"source_dir"`
+	Bootstrapping      bool               `json:"bootstrapping,omitempty"`
+	Phase              string             `json:"phase,omitempty"`
 }
 
 // FindingSeverityDTO counts task findings by critical/high/medium/low severity.
@@ -111,6 +115,10 @@ func taskDTO(t *Task, status string) TaskDTO {
 		sourceIDs = append(sourceIDs, i64s(id))
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
+	taskKind := t.TaskKind
+	if taskKind == "" {
+		taskKind = db.TaskKindPentest
+	}
 	return TaskDTO{
 		ID:                 t.ID,
 		ExplorationID:      t.ExpID,
@@ -136,6 +144,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
+		TaskKind:           taskKind,
+		SourceDir:          t.SourceDir,
 	}
 }
 

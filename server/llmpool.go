@@ -69,7 +69,10 @@ func (s *Server) poolMember(p *db.LLMProfile, rank int) *llmpool.Member {
 		ID: p.ID, Name: p.Name, Model: p.Model, Format: p.Format,
 		EndpointKey: normalizeEndpointKey(p.BaseURL),
 		Priority:    p.Priority, Active: p.IsDefault, Rank: rank,
-		WindowTokens: cfg.CompactionWindow(), Prov: prov,
+		WindowTokens: cfg.CompactionWindow(),
+		NonStreaming: !cfg.Stream,
+		MaxTokens:    cfg.MaxTokens,
+		Prov:         prov,
 	}
 }
 
@@ -204,7 +207,10 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 		ID: head.ID, Name: head.Name, Model: head.Model, Format: head.Format,
 		EndpointKey: normalizeEndpointKey(head.BaseURL),
 		Priority:    head.Priority, Active: head.IsDefault, Rank: llmpool.RankActive,
-		WindowTokens: headCfg.CompactionWindow(), Prov: headProv,
+		WindowTokens: headCfg.CompactionWindow(),
+		NonStreaming: !headCfg.Stream,
+		MaxTokens:    headCfg.MaxTokens,
+		Prov:         headProv,
 	}}
 	for _, fb := range rankFallbacks(head, profs) {
 		if m := s.poolMember(fb.p, fb.rank); m != nil {
@@ -269,7 +275,10 @@ func (s *Server) poolForTaskChain(activeID int64, chainIDs []int64, headProv llm
 		ID: headProf.ID, Name: headProf.Name, Model: headProf.Model, Format: headProf.Format,
 		EndpointKey: normalizeEndpointKey(headProf.BaseURL),
 		Priority:    headProf.Priority, Active: headProf.IsDefault, Rank: llmpool.RankActive,
-		WindowTokens: headCfg.CompactionWindow(), Prov: headProv,
+		WindowTokens: headCfg.CompactionWindow(),
+		NonStreaming: !headCfg.Stream,
+		MaxTokens:    headCfg.MaxTokens,
+		Prov:         headProv,
 	}}
 	seen := map[int64]bool{activeID: true}
 	rank := llmpool.RankActive - 1

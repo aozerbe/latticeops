@@ -1,6 +1,6 @@
+import { createAttachmentStore, readyForSubmit, reduceAttachments } from "./chat-attachment-state.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAttachmentStore, readyForSubmit, reduceAttachments } from "./chat-attachment-state.ts";
 
 test("unready attachments block submission and deleted uploads cannot reappear", () => {
   const file = new File(["bytes"], "report.pdf");
@@ -21,7 +21,11 @@ test("rapid uploads share one owner and retain files after failure and retry", a
     if (fail) throw new Error("offline");
     return files.map((file) => ({ name: file.name, path: `uploads/${file.name}`, size: file.size }));
   });
-  const owner = async () => { owners++; await Promise.resolve(); return { scope: "session", id: "conv-1" }; };
+  const owner = async () => {
+    owners++;
+    await Promise.resolve();
+    return { scope: "session", id: "conv-1" };
+  };
   await Promise.all([store.addFiles("A", [first], owner), store.addFiles("A", [second], owner)]);
   assert.equal(owners, 1);
   assert.equal(store.items("A").length, 2);
@@ -35,7 +39,12 @@ test("rapid uploads share one owner and retain files after failure and retry", a
 
 test("late completion updates only its originating draft", async () => {
   let complete;
-  const store = createAttachmentStore(() => new Promise((resolve) => { complete = resolve; }));
+  const store = createAttachmentStore(
+    () =>
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+  );
   const pending = store.addFiles("A", [new File(["x"], "a.txt")], async () => ({ scope: "task", id: "1" }));
   await new Promise((resolve) => setImmediate(resolve));
   store.setDraft("B", "other chat");

@@ -1,7 +1,5 @@
 "use client";
 
-import { translate as swt } from "@/i18n/runtime";
-import { useI18n } from "@/i18n";
 import * as React from "react";
 
 import {
@@ -61,19 +59,21 @@ import {
 } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useI18n } from "@/i18n";
+import { translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
 import { companyScopeRuleText, parseCompanyScopeText } from "@/lib/company-scope";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const METHOD_COLOR: Record<string, string> = {
-  GET: "bg-emerald-100 text-emerald-700",
-  POST: "bg-blue-100 text-blue-700",
-  PUT: "bg-amber-100 text-amber-700",
-  PATCH: "bg-orange-100 text-orange-700",
-  DELETE: "bg-red-100 text-red-700",
-  HEAD: "bg-purple-100 text-purple-700",
-  OPTIONS: "bg-slate-100 text-slate-600",
+  GET: "border border-emerald-500/25 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+  POST: "border border-blue-500/25 bg-blue-500/15 text-blue-700 dark:text-blue-400",
+  PUT: "border border-amber-500/25 bg-amber-500/15 text-amber-700 dark:text-amber-400",
+  PATCH: "border border-orange-500/25 bg-orange-500/15 text-orange-700 dark:text-orange-400",
+  DELETE: "border border-red-500/25 bg-red-500/15 text-red-700 dark:text-red-400",
+  HEAD: "border border-purple-500/25 bg-purple-500/15 text-purple-700 dark:text-purple-400",
+  OPTIONS: "border border-slate-500/25 bg-slate-500/15 text-slate-700 dark:text-slate-300",
 };
 
 function MethodBadge({ method }: { method: string }) {
@@ -104,13 +104,49 @@ function statusTone(code: number) {
 const PAGE_SIZES = [25, 50, 100, 200];
 
 const TABS: { key: string; label: string; icon: LucideIcon }[] = [
-  { key: "company", get label() { return swt("interface.m0217"); }, icon: BuildingIcon },
-  { key: "root_domain", get label() { return swt("interface.m0142"); }, icon: GlobeIcon },
+  {
+    key: "company",
+    get label() {
+      return swt("interface.m0217");
+    },
+    icon: BuildingIcon,
+  },
+  {
+    key: "root_domain",
+    get label() {
+      return swt("interface.m0142");
+    },
+    icon: GlobeIcon,
+  },
   { key: "ip", label: "IP", icon: NetworkIcon },
-  { key: "subdomain", get label() { return swt("interface.m0143"); }, icon: GlobeIcon },
-  { key: "app", get label() { return swt("interface.m0144"); }, icon: SmartphoneIcon },
-  { key: "service", get label() { return swt("interface.m0145"); }, icon: LayoutTemplateIcon },
-  { key: "endpoint", get label() { return swt("interface.m0218"); }, icon: LinkIcon },
+  {
+    key: "subdomain",
+    get label() {
+      return swt("interface.m0143");
+    },
+    icon: GlobeIcon,
+  },
+  {
+    key: "app",
+    get label() {
+      return swt("interface.m0144");
+    },
+    icon: SmartphoneIcon,
+  },
+  {
+    key: "service",
+    get label() {
+      return swt("interface.m0145");
+    },
+    icon: LayoutTemplateIcon,
+  },
+  {
+    key: "endpoint",
+    get label() {
+      return swt("interface.m0218");
+    },
+    icon: LinkIcon,
+  },
 ];
 
 export default function AssetsPage() {
@@ -321,7 +357,7 @@ export default function AssetsPage() {
     const m = new Map<number, string>();
     for (const c of companies) m.set(c.id, c.name);
     return m;
-  }, [swLocale, companies]);
+  }, [companies]);
 
   const companyName = (id?: number) => (id ? (companyById.get(id) ?? "") : "");
 
@@ -351,18 +387,29 @@ export default function AssetsPage() {
         </div>
         <div className="flex items-center gap-3">
           <span className="text-sm text-muted-foreground">
-            {swt("interface.m0199")}<span className="tabular-nums">{totalAssets}</span> {swt("interface.m0223")}</span>
+            {swt("interface.m0199")}
+            <span className="tabular-nums">{totalAssets}</span> {swt("interface.m0223")}
+          </span>
           {selected.size > 0 && (
             <Button variant="destructive" size="sm" onClick={() => openDelete(Array.from(selected) as number[])}>
-              <Trash2Icon className="size-3.5" /> {swt("interface.m0224")}{selected.size})
+              <Trash2Icon className="size-3.5" /> {swt("interface.m0224")}
+              {selected.size})
             </Button>
           )}
           <Button variant="outline" size="sm" onClick={() => doExport("csv")} disabled={exporting || tab === "company"}>
-            <DownloadIcon className="size-3.5" /> CSV</Button>
-          <Button variant="outline" size="sm" onClick={() => doExport("json")} disabled={exporting || tab === "company"}>
-            <DownloadIcon className="size-3.5" /> JSON</Button>
+            <DownloadIcon className="size-3.5" /> CSV
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => doExport("json")}
+            disabled={exporting || tab === "company"}
+          >
+            <DownloadIcon className="size-3.5" /> JSON
+          </Button>
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
-            <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> {swt("interface.m0225")}</Button>
+            <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> {swt("interface.m0225")}
+          </Button>
           <CompanyDialog onSaved={refresh} />
         </div>
       </div>
@@ -439,7 +486,8 @@ export default function AssetsPage() {
                   {companies.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
-                        {swt("interface.m0231")}</TableCell>
+                        {swt("interface.m0231")}
+                      </TableCell>
                     </TableRow>
                   )}
                 </TableBody>
@@ -540,7 +588,14 @@ export default function AssetsPage() {
         <TabsContent value="subdomain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", swt("interface.m0232"), swt("interface.m0142"), swt("interface.m0240"), swt("interface.m0241"), ""]}
+            cols={[
+              "",
+              swt("interface.m0232"),
+              swt("interface.m0142"),
+              swt("interface.m0240"),
+              swt("interface.m0241"),
+              "",
+            ]}
             loaded={loaded}
             total={total}
             page={page}
@@ -622,7 +677,18 @@ export default function AssetsPage() {
         <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", swt("interface.m0145"), swt("interface.m0232"), "IP", swt("interface.m0244"), swt("interface.m0245"), swt("interface.m0246"), swt("interface.m0247"), swt("interface.m0248"), ""]}
+            cols={[
+              "",
+              swt("interface.m0145"),
+              swt("interface.m0232"),
+              "IP",
+              swt("interface.m0244"),
+              swt("interface.m0245"),
+              swt("interface.m0246"),
+              swt("interface.m0247"),
+              swt("interface.m0248"),
+              "",
+            ]}
             loaded={loaded}
             total={total}
             page={page}
@@ -771,8 +837,9 @@ export default function AssetsPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>{swt("interface.m0134")}</AlertDialogTitle>
             <AlertDialogDescription>
-              {swt("interface.m0252")}<span className="font-semibold tabular-nums">{deleteIds.length}</span>{" "}
-              {swt("interface.m0253")}</AlertDialogDescription>
+              {swt("interface.m0252")}
+              <span className="font-semibold tabular-nums">{deleteIds.length}</span> {swt("interface.m0253")}
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleting}>{swt("interface.m0063")}</AlertDialogCancel>
@@ -801,7 +868,10 @@ export default function AssetsPage() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{swt("interface.m0255")}{companyDeleteTarget?.name}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {swt("interface.m0255")}
+              {companyDeleteTarget?.name}
+            </AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div className="space-y-3">
                 <p>{swt("interface.m0256")}</p>
@@ -815,7 +885,8 @@ export default function AssetsPage() {
                     onCheckedChange={(v) => setCompanyDeleteAssets(!!v)}
                   />
                   <span className="text-sm leading-snug">
-                    {swt("interface.m0257")}<span className="block text-xs text-muted-foreground">{swt("interface.m0258")}</span>
+                    {swt("interface.m0257")}
+                    <span className="block text-xs text-muted-foreground">{swt("interface.m0258")}</span>
                   </span>
                 </label>
               </div>
@@ -920,7 +991,8 @@ function AssetCard({
               <SelectGroup>
                 {PAGE_SIZES.map((n) => (
                   <SelectItem key={n} value={String(n)}>
-                    {n} {swt("interface.m0261")}</SelectItem>
+                    {n} {swt("interface.m0261")}
+                  </SelectItem>
                 ))}
               </SelectGroup>
             </SelectContent>
@@ -1016,7 +1088,7 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
   const [name, setName] = React.useState("");
   const [scopeText, setScopeText] = React.useState("");
   const [busy, setBusy] = React.useState(false);
-  const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [swLocale, scopeText]);
+  const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [scopeText]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -1055,7 +1127,8 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
     <Sheet open={open} onOpenChange={setOpen}>
       <SheetTrigger asChild>
         <Button size="sm">
-          <BuildingIcon data-icon="inline-start" /> {swt("interface.m0268")}</Button>
+          <BuildingIcon data-icon="inline-start" /> {swt("interface.m0268")}
+        </Button>
       </SheetTrigger>
       <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[520px]! sm:max-w-[520px]!">
         <SheetHeader className="border-b p-6">
@@ -1078,7 +1151,8 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
         </div>
         <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
           <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
-            {swt("interface.m0063")}</Button>
+            {swt("interface.m0063")}
+          </Button>
           <Button onClick={submit} disabled={busy || !name.trim() || parsedScope.errors.length > 0}>
             {busy ? swt("interface.m0272") : swt("interface.m0273")}
           </Button>
@@ -1100,11 +1174,11 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
   // Host rules carry their kind in the `host:` prefix, so they are not preserved by value.
   const preservedScopeRules = React.useMemo(
     () => savedScopeRules(company).filter((rule) => rule.kind !== "host"),
-    [swLocale, company],
+    [company],
   );
   const parsedScope = React.useMemo(
     () => parseCompanyScopeText(scopeText, { preservedRules: preservedScopeRules }),
-    [swLocale, preservedScopeRules, scopeText],
+    [preservedScopeRules, scopeText],
   );
 
   React.useEffect(() => {
@@ -1138,13 +1212,16 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button variant="outline" size="sm" className="h-7">
-          {swt("interface.m0276")}</Button>
+          {swt("interface.m0276")}
+        </Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{swt("interface.m0277")}{company.name}</DialogTitle>
-          <DialogDescription>
-            {swt("interface.m0278")}</DialogDescription>
+          <DialogTitle>
+            {swt("interface.m0277")}
+            {company.name}
+          </DialogTitle>
+          <DialogDescription>{swt("interface.m0278")}</DialogDescription>
         </DialogHeader>
         <FieldGroup className="py-2">
           <ScopeTextEditor
@@ -1165,7 +1242,8 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
         </FieldGroup>
         <DialogFooter>
           <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
-            {swt("interface.m0063")}</Button>
+            {swt("interface.m0063")}
+          </Button>
           <Button onClick={submit} disabled={busy || parsedScope.errors.length > 0}>
             {busy ? swt("interface.m0272") : swt("interface.m0281")}
           </Button>
@@ -1184,7 +1262,7 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
   const [scopeText, setScopeText] = React.useState("");
   const [reason, setReason] = React.useState("");
   const [busy, setBusy] = React.useState(false);
-  const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [swLocale, scopeText]);
+  const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [scopeText]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -1221,11 +1299,15 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button variant="outline" size="sm" className="h-7">
-          {swt("interface.m0284")}</Button>
+          {swt("interface.m0284")}
+        </Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{swt("interface.m0285")}{company.name}</DialogTitle>
+          <DialogTitle>
+            {swt("interface.m0285")}
+            {company.name}
+          </DialogTitle>
           <DialogDescription>{swt("interface.m0286")}</DialogDescription>
         </DialogHeader>
         <FieldGroup className="py-2">
@@ -1247,7 +1329,8 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
         </FieldGroup>
         <DialogFooter>
           <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
-            {swt("interface.m0063")}</Button>
+            {swt("interface.m0063")}
+          </Button>
           <Button onClick={submit} disabled={busy || parsedScope.rules.length === 0 || parsedScope.errors.length > 0}>
             {busy ? swt("interface.m0272") : swt("interface.m0284")}
           </Button>

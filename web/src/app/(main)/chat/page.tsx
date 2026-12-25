@@ -1,11 +1,14 @@
 "use client";
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
   ArrowUpIcon,
   Bot,
   ChevronDownIcon,
   ChevronRightIcon,
+  FolderIcon,
   ListChecksIcon,
   Loader2Icon,
   MoreHorizontalIcon,
@@ -16,6 +19,7 @@ import {
   PlusIcon,
   Square,
   Trash2Icon,
+  XIcon,
   ZapIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -60,7 +64,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { useI18n } from "@/i18n";
 import { getIntlLocale } from "@/i18n/runtime";
 import { mergeActivities } from "@/lib/activity-merge";
-import { api } from "@/lib/api";
+import { api, HTTPError } from "@/lib/api";
 import { newChatID } from "@/lib/chat-attachment-state";
 import { parseChatCommand } from "@/lib/chat-commands";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
@@ -76,6 +80,7 @@ import type {
   LLMProfile,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { buildTaskDetailWorkspaceLink, buildWorkspaceHubLink } from "@/lib/workspace-helpers";
 
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
 function _fmtBytes(n: number): string {
@@ -154,8 +159,8 @@ function LiveBadge() {
   const { t: swt, locale: swLocale } = useI18n();
 
   return (
-    <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 font-medium text-[10px] text-blue-600 dark:text-blue-400">
-      <span className="size-1 animate-pulse rounded-full bg-blue-500" />
+    <span className="inline-flex items-center gap-1.5 rounded border border-cyan-500/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-cyan-800 dark:text-cyan-300">
+      <span className="size-1.5 animate-pulse rounded-full bg-cyan-500" />
       {swt("interface.m0068")}
     </span>
   );
@@ -204,12 +209,25 @@ function Composer({
   // The send shortcut follows localStorage settings; Enter sends by default.
   const sendMode = useChatSendMode();
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === "Escape") {
+      e.currentTarget.blur();
+      return;
+    }
     if (!shouldSubmitOnKey(e, sendMode)) return;
     e.preventDefault();
     onSend();
   }
+  const steerHasAttachments = attachmentState.items.length > 0;
+  const steerTitle = steerHasAttachments
+    ? "Steering supports text only; remove attachments or Queue instead"
+    : swt("interface.chatSteerHint");
   return (
-    <div className="border-t p-3">
+    <div
+      className={cn(
+        "chat-composer-glow border-t border-border/80 bg-muted/20 p-3 transition-shadow dark:bg-slate-950/40",
+        running && "chat-streaming-ring",
+      )}
+    >
       <ChatAttachmentChips attachments={attachmentState} />
       <div className="flex flex-wrap items-center gap-2">
         {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
@@ -231,6 +249,7 @@ function Composer({
             <Button
               size="icon"
               variant="ghost"
+              className="hover:bg-cyan-500/10 hover:text-cyan-600 dark:hover:text-cyan-400"
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled || uploading}
               title={swt("interface.m0070")}
@@ -240,7 +259,7 @@ function Composer({
           </>
         )}
         <MentionTextarea
-          className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
+          className="max-h-40 min-h-10 min-w-0 flex-1 resize-none border-border/90 bg-background/90 focus-visible:border-cyan-500 focus-visible:ring-cyan-500/20"
           rows={1}
           data-chat-draft={draftKey}
           onPaste={attachmentState.onPaste}
@@ -256,14 +275,17 @@ function Composer({
           </Button>
         )}
         {running && onSteer && (
-          <Button
-            variant="outline"
-            onClick={onSteer}
-            disabled={disabled || attachmentState.items.length > 0 || !value.trim()}
-            title={swt("interface.chatSteerHint")}
-          >
-            {swt("interface.chatSteer")}
-          </Button>
+          <span title={steerTitle} className="inline-flex">
+            <Button
+              variant="outline"
+              className="border-cyan-500/45 bg-cyan-500/10 font-medium text-cyan-800 hover:bg-cyan-500/20 dark:border-cyan-400/40 dark:bg-cyan-500/15 dark:text-cyan-300 dark:hover:bg-cyan-500/25"
+              onClick={onSteer}
+              disabled={disabled || steerHasAttachments || !value.trim()}
+              title={steerTitle}
+            >
+              {swt("interface.chatSteer")}
+            </Button>
+          </span>
         )}
         {(!running || queueMode) && (
           <Button
@@ -288,6 +310,11 @@ function Composer({
           </Button>
         )}
       </div>
+      {running && onSteer && steerHasAttachments && (
+        <p className="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+          Steering supports text only; remove attachments or Queue instead
+        </p>
+      )}
     </div>
   );
 }
@@ -315,12 +342,12 @@ function LLMProfileRow({
   const current = selected != null ? profiles.find((p) => Number(p.id) === selected) : null;
   const label = current
     ? current.name
-    : swt("interface.m0074", { p0: activeDefault ? `（${activeDefault.name}）` : "" });
+    : swt("interface.m0074", { p0: activeDefault ? ` (${activeDefault.name})` : "" });
 
   return (
-    <div className="flex min-w-0 shrink-0 items-center gap-1 px-1 pt-0.5 pb-1">
-      <ZapIcon className="size-3 shrink-0 text-muted-foreground/50" />
-      <span className="truncate text-muted-foreground/70 text-xs" title={label}>
+    <div className="flex min-w-0 shrink-0 items-center gap-1.5 border-t border-border/50 bg-muted/15 px-3 py-1.5 dark:bg-slate-950/30">
+      <ZapIcon className="size-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
+      <span className="truncate font-mono text-[11px] text-muted-foreground" title={label}>
         {label}
       </span>
       <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
@@ -328,7 +355,7 @@ function LLMProfileRow({
           <button
             type="button"
             disabled={disabled}
-            className="flex shrink-0 items-center gap-0.5 text-primary text-xs hover:underline disabled:pointer-events-none disabled:opacity-40"
+            className="flex shrink-0 items-center gap-0.5 font-mono text-xs text-cyan-700 hover:underline disabled:pointer-events-none disabled:opacity-40 dark:text-cyan-400"
           >
             {swt("interface.m0075")}
             <ChevronDownIcon className="size-3" />
@@ -349,7 +376,7 @@ function LLMProfileRow({
             )}
           >
             <span className="text-sm">
-              {swt("interface.m0077")} {activeDefault ? `（${activeDefault.name}）` : ""}
+              {swt("interface.m0077")} {activeDefault ? `(${activeDefault.name})` : ""}
             </span>
             {activeDefault && (
               <span className="text-[11px] text-muted-foreground">
@@ -390,10 +417,18 @@ function LLMProfileRow({
 function DraftChat({
   agents,
   profiles,
+  initialWorkspace,
+  initialContextTaskId,
+  onClearWorkspace,
+  onClearContextTask,
   onStarted,
 }: {
   agents: Agent[];
   profiles: LLMProfile[];
+  initialWorkspace?: string;
+  initialContextTaskId?: number | null;
+  onClearWorkspace?: () => void;
+  onClearContextTask?: () => void;
   onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   "use no memo";
@@ -410,7 +445,10 @@ function DraftChat({
   const attachmentState = useChatAttachments({
     draftKey,
     ensureOwner: async () => {
-      const conversation = await api.createConversation(agentKey, "", llmProfileId);
+      const conversation = await api.createConversation(agentKey, "", llmProfileId, {
+        workspace_path: initialWorkspace ?? undefined,
+        context_task_id: initialContextTaskId ?? undefined,
+      });
       return { scope: "session", id: `conv-${conversation.id}` };
     },
   });
@@ -499,16 +537,69 @@ function DraftChat({
   return (
     <>
       {/* empty / landing state fills the panel */}
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
-        <div className="flex size-12 items-center justify-center rounded-full bg-primary/10">
-          <Bot className="size-6 text-primary" />
+      <div className="bg-dot-grid flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+        <div className="flex items-center gap-1.5 rounded-md border border-cyan-500/30 bg-card/90 px-2.5 py-1 font-mono text-[11px] font-semibold tracking-wider text-cyan-700 shadow-xs backdrop-blur-sm dark:bg-slate-950/80 dark:text-cyan-400">
+          <span className="text-cyan-500">&gt;_</span>
+          <span>[LATTICEOPS]</span>
         </div>
-        <div className="font-medium text-sm">
+        <div className="flex size-12 items-center justify-center rounded-xl border border-cyan-500/35 bg-cyan-500/10 shadow-xs">
+          <Bot className="size-6 text-cyan-600 dark:text-cyan-400" />
+        </div>
+        <div className="font-mono text-sm font-semibold tracking-tight text-foreground">
           {swt("interface.m0082")}
           {agent?.name ?? "Agent"}
           {swt("interface.m0083")}
         </div>
-        {agent?.description && <p className="max-w-md text-muted-foreground text-xs">{agent.description}</p>}
+        {agent?.description && (
+          <p className="max-w-md rounded-md border border-border/60 bg-card/75 px-3 py-1.5 text-xs text-muted-foreground backdrop-blur-xs">
+            {agent.description}
+          </p>
+        )}
+        {(Boolean(initialWorkspace) || Boolean(initialContextTaskId)) && (
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1 font-mono text-[11px]">
+            {initialWorkspace && (
+              <div className="inline-flex max-w-64 items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 text-cyan-700 dark:text-cyan-300">
+                <Link
+                  href={buildWorkspaceHubLink(initialWorkspace)}
+                  className="flex min-w-0 items-center gap-1 hover:underline"
+                >
+                  <FolderIcon className="size-3 shrink-0" />
+                  <span className="truncate">{initialWorkspace}</span>
+                </Link>
+                {onClearWorkspace && (
+                  <button
+                    type="button"
+                    onClick={onClearWorkspace}
+                    className="ml-0.5 text-muted-foreground hover:text-foreground"
+                    aria-label="Clear workspace context"
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                )}
+              </div>
+            )}
+            {initialContextTaskId ? (
+              <div className="inline-flex items-center gap-1 rounded border border-border/80 bg-card/80 px-2 py-0.5 text-muted-foreground">
+                <Link
+                  href={buildTaskDetailWorkspaceLink(initialContextTaskId)}
+                  className="hover:text-foreground hover:underline"
+                >
+                  Task #{initialContextTaskId}
+                </Link>
+                {onClearContextTask && (
+                  <button
+                    type="button"
+                    onClick={onClearContextTask}
+                    className="ml-0.5 text-muted-foreground hover:text-foreground"
+                    aria-label="Clear task context"
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                )}
+              </div>
+            ) : null}
+          </div>
+        )}
       </div>
 
       <ChatContextInspector ref={contextInspector} controls={null} />
@@ -882,8 +973,13 @@ function ChatView({
       }
     }
     if ((!msg && !atts.length) || sending || !attachmentState.canSubmit) return;
-    if (mode === "steer" && (!controls.state?.active || attachmentState.items.length)) {
-      toast.error(swt("interface.chatControlUnavailable"));
+    if (mode === "steer" && attachmentState.items.length) {
+      toast.error("Steering supports text only; remove attachments or Queue instead");
+      return;
+    }
+    if (mode === "steer" && !controls.state?.active) {
+      void controls.reload();
+      toast.error("Active run finished before steer was delivered — click Send or Queue to deliver your message.");
       return;
     }
     setSending(true);
@@ -897,8 +993,14 @@ function ChatView({
       setInput("");
       if (mode === "send") setRunning(true);
     } catch (e) {
-      toast.error(swt("interface.m0078") + (e as Error).message);
       setInput(original);
+      if (mode === "steer" && e instanceof HTTPError && e.status === 409) {
+        toast.error(
+          `Active run finished before steer was delivered — click Send or Queue to deliver your message. (${e.message})`,
+        );
+      } else {
+        toast.error(swt("interface.m0078") + (e as Error).message);
+      }
     } finally {
       setSending(false);
     }
@@ -922,21 +1024,46 @@ function ChatView({
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
       {/* header: which agent + live + token meta */}
-      <div className="flex min-w-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
-        <Bot className="size-4 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 max-w-48 truncate font-medium text-sm">{agent?.name ?? conv.agent_key}</span>
-        <span className="hidden shrink-0 font-mono text-muted-foreground text-xs sm:inline">{conv.agent_key}</span>
+      <div
+        className={cn(
+          "flex min-w-0 flex-wrap items-center gap-2 border-b border-border/80 bg-muted/25 px-4 py-2.5 transition-colors dark:bg-slate-950/40",
+          running && "border-b-cyan-500/35 bg-cyan-500/5 dark:bg-cyan-950/20",
+        )}
+      >
+        <Bot className="size-4 shrink-0 text-cyan-600 dark:text-cyan-400" />
+        <span className="min-w-0 max-w-48 truncate font-semibold text-sm">{agent?.name ?? conv.agent_key}</span>
+        <span className="hidden shrink-0 rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline">
+          {conv.agent_key}
+        </span>
         {agent && !agent.builtin && (
-          <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+          <Badge variant="outline" className="shrink-0 px-1.5 py-0 font-mono text-[10px]">
             {swt("interface.m0081")}
           </Badge>
         )}
         {agent?.description && (
           <span className="min-w-0 truncate text-muted-foreground text-xs">{agent.description}</span>
         )}
+        {conv.workspace_path && (
+          <Link
+            href={buildWorkspaceHubLink(conv.workspace_path)}
+            className="inline-flex max-w-44 items-center gap-1 truncate rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-700 hover:underline dark:text-cyan-300"
+            title={conv.workspace_path}
+          >
+            <FolderIcon className="size-3 shrink-0" />
+            <span className="truncate">{conv.workspace_path}</span>
+          </Link>
+        )}
+        {conv.context_task_id ? (
+          <Link
+            href={buildTaskDetailWorkspaceLink(conv.context_task_id)}
+            className="inline-flex items-center rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:text-foreground hover:underline"
+          >
+            Task #{conv.context_task_id}
+          </Link>
+        ) : null}
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
-        <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-muted-foreground text-xs max-sm:w-full max-sm:flex-wrap">
+        <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 font-mono text-[11px] text-muted-foreground max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title={swt("interface.m0087")} className="tabular-nums">
               {tokenTotal.turns} {swt("interface.m0088")}
@@ -958,10 +1085,15 @@ function ChatView({
       <ScrollArea type="auto" className="[&_[data-slot=scroll-area-viewport]>div]:block! min-h-0 min-w-0 flex-1">
         <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
           {messages.length === 0 && !running ? (
-            <div className="py-10 text-center text-muted-foreground text-sm">
-              {swt("interface.m0082")}
-              {agent?.name ?? conv.agent_key}
-              {swt("interface.m0083")}
+            <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+              <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold tracking-wider text-cyan-700 dark:text-cyan-400">
+                &gt;_ [LATTICEOPS]
+              </span>
+              <p className="text-sm text-muted-foreground">
+                {swt("interface.m0082")}
+                {agent?.name ?? conv.agent_key}
+                {swt("interface.m0083")}
+              </p>
             </div>
           ) : (
             <>
@@ -1075,8 +1207,10 @@ const ConversationItem = React.memo(function ConversationItem({
   return (
     <div
       className={cn(
-        "group flex min-w-0 items-center gap-1 rounded-md pr-1 transition-colors",
-        active ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
+        "group flex min-w-0 items-center gap-1 rounded-md border pr-1 transition-colors",
+        active
+          ? "border-cyan-500/40 bg-cyan-500/10 text-foreground shadow-xs"
+          : "border-transparent hover:border-border/70 hover:bg-muted/50",
       )}
     >
       {selectionMode && (
@@ -1114,11 +1248,20 @@ const ConversationItem = React.memo(function ConversationItem({
           className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left"
         >
           <div className="flex min-w-0 items-center gap-1.5">
-            {pinned && <PinIcon className="size-3 shrink-0 text-primary" aria-label={swt("interface.m0094")} />}
-            <div className="truncate text-sm">{conv.title || swt("interface.m0092")}</div>
+            {pinned && (
+              <PinIcon
+                className="size-3 shrink-0 text-cyan-600 dark:text-cyan-400"
+                aria-label={swt("interface.m0094")}
+              />
+            )}
+            <div className="truncate font-medium text-sm">{conv.title || swt("interface.m0092")}</div>
             {conv.running ? (
-              <Badge variant="secondary" className="shrink-0 gap-1" title={swt("interface.m0095")}>
-                <Spinner className="size-3" aria-hidden="true" />
+              <Badge
+                variant="secondary"
+                className="shrink-0 gap-1 border border-cyan-500/35 bg-cyan-500/15 font-mono text-[10px] text-cyan-800 dark:text-cyan-300"
+                title={swt("interface.m0095")}
+              >
+                <Spinner className="size-3 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
                 {swt("interface.m0096")}
               </Badge>
             ) : null}
@@ -1126,12 +1269,12 @@ const ConversationItem = React.memo(function ConversationItem({
           <div className="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground">
             {showAgent && (
               <>
-                <Bot className="size-3 shrink-0" />
+                <Bot className="size-3 shrink-0 text-cyan-600/80 dark:text-cyan-400/80" />
                 <span className="min-w-0 truncate">{agent?.name ?? conv.agent_key}</span>
                 <span className="shrink-0">·</span>
               </>
             )}
-            <span className="shrink-0">
+            <span className="shrink-0 font-mono text-[10px]">
               {new Date(conv.created_at).toLocaleDateString(getIntlLocale(), {
                 month: "numeric",
                 day: "numeric",
@@ -1139,7 +1282,7 @@ const ConversationItem = React.memo(function ConversationItem({
                 minute: "2-digit",
               })}
             </span>
-            <span className="shrink-0 opacity-60">#{conv.id}</span>
+            <span className="shrink-0 font-mono text-[10px] opacity-75">#{conv.id}</span>
           </div>
         </button>
       )}
@@ -1179,7 +1322,7 @@ const ConversationItem = React.memo(function ConversationItem({
           <AlertDialogHeader>
             <AlertDialogTitle>
               {swt("interface.m0102")}
-              {conv.title || swt("interface.m0092")}」？
+              {conv.title || swt("interface.m0092")}”?
             </AlertDialogTitle>
             <AlertDialogDescription>{swt("interface.m0103")}</AlertDialogDescription>
           </AlertDialogHeader>
@@ -1216,15 +1359,15 @@ function AgentGroupHeader({
       aria-expanded={!collapsed}
       title={collapsed ? swt("interface.m0104", { p0: group.name }) : swt("interface.m0105", { p0: group.name })}
       className={cn(
-        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card px-1.5 py-1 text-left font-medium text-[11px] transition-colors hover:bg-accent/50",
+        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card/95 px-2 py-1 text-left font-mono text-[11px] font-semibold uppercase tracking-wider backdrop-blur-sm transition-colors hover:bg-muted/60",
         collapsed && hasActive ? "text-foreground" : "text-muted-foreground",
       )}
     >
       <ChevronRightIcon className={cn("size-3 shrink-0 transition-transform", !collapsed && "rotate-90")} />
-      <Bot className="size-3 shrink-0" />
+      <Bot className="size-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
       <span className="min-w-0 flex-1 truncate">{group.name}</span>
       {collapsed && hasActive && (
-        <span className="size-1.5 shrink-0 rounded-full bg-primary" title={swt("interface.m0106")} />
+        <span className="size-1.5 shrink-0 rounded-full bg-cyan-500" title={swt("interface.m0106")} />
       )}
       {group.runningCount > 0 && (
         <Spinner className="size-3 shrink-0" aria-label={swt("interface.m0107", { p0: group.runningCount })} />
@@ -1245,11 +1388,20 @@ export default function ChatPage() {
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const [sourceRequested, setSourceRequested] = React.useState(false);
   const [convsLoaded, setConvsLoaded] = React.useState(false);
+  const [draftWorkspace, setDraftWorkspace] = React.useState("");
+  const [draftContextTaskId, setDraftContextTaskId] = React.useState<number | null>(null);
   const selectConversation = React.useCallback(
     (id: number | null) => {
-      if (id !== selectedId) {
+      if (id !== selectedId || id === null) {
         const url = new URL(window.location.href);
         url.searchParams.delete("approval");
+        if (id === null) {
+          setDraftWorkspace("");
+          setDraftContextTaskId(null);
+          url.searchParams.delete("workspace");
+          url.searchParams.delete("context_task_id");
+          url.searchParams.delete("task");
+        }
         setSourceRequested(false);
         window.history.replaceState(null, "", url);
       }
@@ -1362,6 +1514,11 @@ export default function ChatPage() {
     const c = params.get("c");
     const id = c ? Number(c) : NaN;
     if (Number.isFinite(id)) setSelectedId(id);
+    const w = params.get("workspace");
+    if (w) setDraftWorkspace(w.trim());
+    const t = params.get("context_task_id") ?? params.get("task");
+    const tid = t ? Number(t) : NaN;
+    if (Number.isFinite(tid) && tid > 0) setDraftContextTaskId(tid);
   }, []);
   // Mirror the current selection into the URL (replaceState → no history spam).
   // A missing selection falls back to a new draft only after the first list loads;
@@ -1498,8 +1655,8 @@ export default function ChatPage() {
       if (failed.length > 0) {
         const details = failed
           .slice(0, 3)
-          .map((item) => `#${item.id}（${item.error}）`)
-          .join("；");
+          .map((item) => `#${item.id} (${item.error})`)
+          .join("; ");
         toast.error(
           swt("interface.m0113", {
             p0: failed.length,
@@ -1566,9 +1723,9 @@ export default function ChatPage() {
     >
       <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,15rem)_minmax(0,1fr)] gap-3 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:gap-4">
         {/* left: conversation list */}
-        <div className="flex flex-col overflow-hidden rounded-lg border bg-card">
-          <div className="flex flex-col gap-2 border-b p-2">
-            <Button size="sm" className="w-full" onClick={() => selectConversation(null)}>
+        <div className="terminal-panel flex flex-col overflow-hidden rounded-lg">
+          <div className="flex flex-col gap-2 border-b border-border/80 bg-muted/20 p-2.5 dark:bg-slate-950/40">
+            <Button size="sm" className="w-full font-medium" onClick={() => selectConversation(null)}>
               <PlusIcon /> {swt("interface.m0118")}
             </Button>
             <Select
@@ -1585,7 +1742,7 @@ export default function ChatPage() {
                   <SelectItem value="all">{swt("interface.m0120")}</SelectItem>
                   {agentFilterOptions.map((agent) => (
                     <SelectItem key={agent.key} value={`agent:${agent.key}`}>
-                      {agent.name}（{agent.count}）
+                      {agent.name} ({agent.count})
                     </SelectItem>
                   ))}
                 </SelectGroup>
@@ -1720,7 +1877,12 @@ export default function ChatPage() {
         </div>
 
         {/* right: chat view */}
-        <div className="flex min-w-0 flex-col overflow-hidden rounded-lg border bg-card">
+        <div
+          className={cn(
+            "terminal-panel flex min-w-0 flex-col overflow-hidden rounded-lg transition-shadow",
+            selected?.running && "chat-streaming-ring",
+          )}
+        >
           {selected ? (
             <ChatView
               key={selected.id}
@@ -1743,7 +1905,29 @@ export default function ChatPage() {
             <DraftChat
               agents={chatAgents}
               profiles={profiles}
+              initialWorkspace={draftWorkspace}
+              initialContextTaskId={draftContextTaskId}
+              onClearWorkspace={() => {
+                setDraftWorkspace("");
+                const url = new URL(window.location.href);
+                url.searchParams.delete("workspace");
+                window.history.replaceState(null, "", url);
+              }}
+              onClearContextTask={() => {
+                setDraftContextTaskId(null);
+                const url = new URL(window.location.href);
+                url.searchParams.delete("context_task_id");
+                url.searchParams.delete("task");
+                window.history.replaceState(null, "", url);
+              }}
               onStarted={(c, pending) => {
+                setDraftWorkspace("");
+                setDraftContextTaskId(null);
+                const url = new URL(window.location.href);
+                url.searchParams.delete("workspace");
+                url.searchParams.delete("context_task_id");
+                url.searchParams.delete("task");
+                window.history.replaceState(null, "", url);
                 if (agentFilter !== null && agentFilter !== c.agent_key) changeAgentFilter(null);
                 // Insert the new conversation immediately so `selected` resolves to
                 // it on this render (switching to ChatView right away, before the

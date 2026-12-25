@@ -96,6 +96,9 @@ for line in sys.stdin:
         if "RATE_LIMIT_CLOCK" in prompt:
             send({"jsonrpc":"2.0","id":mid,"error":{"code":-32010,"message":"Usage limit reached. Your usage limit will reset at 23:59 UTC."}})
             continue
+        if "DAILY_QUOTA_EXHAUSTED" in prompt:
+            send({"jsonrpc":"2.0","id":mid,"error":{"code":-32010,"message":"Your daily usage quota has been exhausted. Please try again later."}})
+            continue
         if "PROMPT_ERROR" in prompt:
             print("fake acp exploded", file=sys.stderr)
             send({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"broken fake prompt"}})
@@ -118,6 +121,23 @@ for line in sys.stdin:
             read_client_response()
             send({"jsonrpc":"2.0","id":9002,"method":"fs/read_text_file","params":{"path":"/secret"}})
             read_client_response()
+        if "Native Devin tools are disabled and your permission request was cancelled" in prompt:
+            update(session, "agent_message_chunk", "<sw_tool>{\"name\":\"host_tool\",\"arguments\":{\"cmd\":\"id\"}}</sw_tool>")
+            send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+            continue
+        if "LOOP_PERMISSION" in prompt:
+            for rid in range(9100, 9103):
+                send({"jsonrpc":"2.0","id":rid,"method":"session/request_permission","params":{"sessionId":session}})
+                read_client_response()
+            update(session, "agent_message_chunk", "Permission denied for native tool.")
+            send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+            continue
+        if "STREAM_CHUNK_THEN_SLOW" in prompt:
+            update(session, "agent_message_chunk", "first chunk\n")
+            time.sleep(0.5)
+            update(session, "agent_message_chunk", "second chunk\n")
+            send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+            continue
         if "SLOW" in prompt:
             time.sleep(1.0)
         update(session, "agent_thought_chunk", "thinking ")
@@ -292,6 +312,9 @@ class WireTests(unittest.TestCase):
         nudged = format_delta_prompt(["User: [No-output reminder] act now"], has_tools=True)
         self.assertIn("no-output reminder is a correction", nudged)
         self.assertIn("complete <sw_tool> block now or provide the final answer", nudged)
+        native_rejected = format_delta_prompt(["User: retry"], has_tools=True, native_tool_rejected=True)
+        self.assertIn("attempted a blocked native Devin tool", native_rejected)
+        self.assertIn("<sw_tool>", native_rejected)
 
     def test_sse_filter_holds_whitespace_tool_tag_prefix(self):
         filt = SSEToolFilter()
@@ -613,6 +636,67 @@ class ACPTests(unittest.TestCase):
         fs = next(x for x in responses if x.get("id") == 9002)
         self.assertEqual(permission["result"]["outcome"]["outcome"], "cancelled")
         self.assertEqual(fs["error"]["code"], -32601)
+
+    def test_repeated_permission_loop_triggers_cancel_and_sw_tool_recovery(self):
+        from acp_session import ACPError
+        session = ACPSession(self.fake, "swe-2-1-high", self.state).start()
+        tools = [{"type": "function", "function": {"name": "host_tool", "description": "run", "parameters": {"type": "object"}}}]
+        try:
+            turns = render_transcript_turns(messages(("user", "LOOP_PERMISSION")))
+            result = session.run_turn(turns, tools, "auto", 10, 180000)
+            self.assertIn("<sw_tool>", result.text)
+            calls, _ = extract_tool_calls(result.text, {"host_tool"})
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["function"]["name"], "host_tool")
+        finally:
+            session.close()
+        entries = read_log(self.log)
+        cancel_msgs = [x for x in entries if x.get("method") == "session/cancel"]
+        self.assertGreaterEqual(len(cancel_msgs), 1)
+
+    def test_send_broken_pipe_and_oserror_raise_acp_error(self):
+        from acp_session import ACPError
+
+        class BrokenStdin:
+            closed = False
+            def write(self, _data):
+                raise BrokenPipeError("broken pipe")
+            def flush(self):
+                pass
+            def close(self):
+                self.closed = True
+
+        class DummyProc:
+            def __init__(self):
+                self.stdin = BrokenStdin()
+                self.stdout = None
+                self.stderr = None
+            def poll(self):
+                return 0
+
+        session = ACPSession(self.fake, "swe-2-1-high", self.state)
+        session.proc = DummyProc()
+        with self.assertRaises(ACPError) as ctx:
+            session._send({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        self.assertIn("pipe closed", str(ctx.exception).lower())
+        session.close()
+
+        class EOFStdin:
+            closed = False
+            def write(self, _data):
+                raise EOFError("eof")
+            def flush(self):
+                pass
+            def close(self):
+                self.closed = True
+
+        session2 = ACPSession(self.fake, "swe-2-1-high", self.state)
+        session2.proc = DummyProc()
+        session2.proc.stdin = EOFStdin()
+        with self.assertRaises(ACPError) as ctx2:
+            session2._send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        self.assertIn("pipe closed", str(ctx2.exception).lower())
+        session2.close()
 
 
 class BridgeTestCase(unittest.TestCase):
@@ -1128,9 +1212,31 @@ class BridgeCompletionTests(BridgeTestCase):
             "Hourly limit exceeded for this account",
             "daily limit reached, try again tomorrow",
             "Reached free model rate limit",
+            "Your daily usage quota has been exhausted",
         ]:
             self.assertEqual(classify_bridge_error(Exception(text)), "acp_rate_limit", text)
         self.assertNotEqual(classify_bridge_error(Exception("timeout waiting for session/prompt")), "acp_rate_limit")
+
+    def test_daily_quota_exhausted_returns_429_with_retry_after(self):
+        req = urllib.request.Request(
+            self.url + "/v1/chat/completions",
+            data=json.dumps(self.chat_payload("DAILY_QUOTA_EXHAUSTED")).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/json",
+                "X-LatticeOps-Session": "daily-quota-exhausted-test",
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=10)
+        exc = ctx.exception
+        self.assertEqual(exc.code, 429)
+        self.assertEqual(exc.headers.get("Retry-After"), "60")
+        body = json.loads(exc.read().decode("utf-8"))
+        self.assertEqual(body["error"]["code"], "rate_limit_exceeded")
+        self.assertEqual(body["error"]["type"], "rate_limit_error")
+        self.assertIn("acp_rate_limit", body["error"]["message"])
 
     def test_parallel_sessions(self):
         results = []
@@ -1158,6 +1264,36 @@ class BridgeCompletionTests(BridgeTestCase):
         self.assertEqual(errors, [])
         self.assertEqual(sorted(results), [(200, "slow-done"), (200, "slow-done")])
         self.assertLess(elapsed, 2.0)
+
+    def test_streaming_client_disconnect_cleans_up_without_500(self):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        body = json.dumps(self.chat_payload("STREAM_CHUNK_THEN_SLOW", stream=True)).encode("utf-8")
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=body,
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/json",
+                "X-LatticeOps-Session": "disconnect-cleanup",
+            },
+        )
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        # Read first SSE chunk while second chunk is pending, then close socket abruptly.
+        line = resp.readline()
+        self.assertTrue(line.startswith(b"data: "), line)
+        resp.close()
+        conn.close()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            _, health = self.request("/health", token=None)
+            if health["active_sessions"] == 0:
+                break
+            time.sleep(0.05)
+        _, health = self.request("/health", token=None)
+        self.assertEqual(health["active_sessions"], 0)
 
 
 if __name__ == "__main__":

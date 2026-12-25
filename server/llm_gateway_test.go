@@ -179,7 +179,7 @@ func TestConnectionOpenAIMaxTokensField(t *testing.T) {
 	defer fixture.Close()
 	s := &Server{m: &Manager{}}
 
-	check := func(t *testing.T, input map[string]any, wantField string) {
+	check := func(t *testing.T, input map[string]any, wantField string, wantMaxTokens float64) {
 		t.Helper()
 		if got := callGatewayHandler(t, s.testLLM, input); got["ok"] != true {
 			t.Fatalf("connection response = %v", got)
@@ -193,8 +193,8 @@ func TestConnectionOpenAIMaxTokensField(t *testing.T) {
 			t.Fatal("connection succeeded without a request to the fixture")
 		}
 		_, hasOtherField := (*wire)[otherField]
-		if (*wire)[wantField] != float64(8192) || hasOtherField {
-			t.Fatalf("wire token fields = %v, %v; want only %s = 8192", (*wire)[wantField], (*wire)[otherField], wantField)
+		if (*wire)[wantField] != wantMaxTokens || hasOtherField {
+			t.Fatalf("wire token fields = %v, %v; want only %s = %v", (*wire)[wantField], (*wire)[otherField], wantField, wantMaxTokens)
 		}
 	}
 
@@ -208,7 +208,7 @@ func TestConnectionOpenAIMaxTokensField(t *testing.T) {
 			if tc.submitted != "" {
 				body["max_tokens_field"] = tc.submitted
 			}
-			check(t, body, tc.want)
+			check(t, body, tc.want, 16384)
 		})
 	}
 	t.Run("saved profile", func(t *testing.T) {
@@ -219,12 +219,12 @@ func TestConnectionOpenAIMaxTokensField(t *testing.T) {
 		}
 		defer s.m.pg.DeleteProfile(id)
 		body := map[string]any{"provider": "openai", "model": "gpt-5.4-mini", "base_url": fixture.URL + "/chat/completions", "streaming": false, "profile_id": id}
-		check(t, body, llm.MaxTokensFieldCompletion)
+		check(t, body, llm.MaxTokensFieldCompletion, 8192)
 		body["model"] = "other-model"
-		check(t, body, "max_tokens")
+		check(t, body, "max_tokens", 8192)
 		body["model"] = "gpt-5.4-mini"
 		body["max_tokens_field"] = ""
-		check(t, body, "max_tokens")
+		check(t, body, "max_tokens", 8192)
 	})
 }
 

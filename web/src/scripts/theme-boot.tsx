@@ -6,9 +6,16 @@
  * Runs early in <head> to apply the correct data attributes before hydration,
  * preventing layout or theme flicker and keeping RootLayout fully static.
  */
-import { PREFERENCE_DEFAULTS, PREFERENCE_PERSISTENCE } from "@/lib/preferences/preferences-config";
+import {
+  CONTENT_LAYOUT_VALUES,
+  NAVBAR_STYLE_VALUES,
+  SIDEBAR_COLLAPSIBLE_VALUES,
+  SIDEBAR_VARIANT_VALUES,
+} from "@/lib/preferences/layout";
+import { BUNDLED_FONT_KEYS, PREFERENCE_DEFAULTS, PREFERENCE_PERSISTENCE } from "@/lib/preferences/preferences-config";
+import { THEME_MODE_VALUES, THEME_PRESET_VALUES } from "@/lib/preferences/theme";
 
-export function ThemeBootScript() {
+export function buildThemeBootCode(): string {
   const persistence = JSON.stringify({
     theme_mode: PREFERENCE_PERSISTENCE.theme_mode,
     theme_preset: PREFERENCE_PERSISTENCE.theme_preset,
@@ -29,18 +36,39 @@ export function ThemeBootScript() {
     sidebar_collapsible: PREFERENCE_DEFAULTS.sidebar_collapsible,
   });
 
-  const code = `
+  const valid = JSON.stringify({
+    theme_mode: THEME_MODE_VALUES,
+    theme_preset: THEME_PRESET_VALUES,
+    font: BUNDLED_FONT_KEYS,
+    content_layout: CONTENT_LAYOUT_VALUES,
+    navbar_style: NAVBAR_STYLE_VALUES,
+    sidebar_variant: SIDEBAR_VARIANT_VALUES,
+    sidebar_collapsible: SIDEBAR_COLLAPSIBLE_VALUES,
+  });
+
+  return `
     (function () {
       try {
         var root = document.documentElement;
         var PERSISTENCE = ${persistence};
         var DEFAULTS = ${defaults};
+        var VALID = ${valid};
 
         function readCookie(name) {
-          var match = document.cookie.split("; ").find(function(c) {
-            return c.startsWith(name + "=");
-          });
-          return match ? decodeURIComponent(match.split("=")[1]) : null;
+          var prefix = name + "=";
+          var parts = document.cookie.split("; ");
+          for (var i = 0; i < parts.length; i++) {
+            var c = parts[i];
+            if (c.indexOf(prefix) === 0) {
+              var raw = c.slice(prefix.length);
+              try {
+                return decodeURIComponent(raw);
+              } catch (e) {
+                return null;
+              }
+            }
+          }
+          return null;
         }
 
         function readLocal(name) {
@@ -70,26 +98,21 @@ export function ThemeBootScript() {
           return value;
         }
 
-        var rawMode = readPreference("theme_mode", DEFAULTS.theme_mode);
-        var rawPreset = readPreference("theme_preset", DEFAULTS.theme_preset);
-        var rawFont = readPreference("font", DEFAULTS.font);
-        var rawContentLayout = readPreference("content_layout", DEFAULTS.content_layout);
-        var rawNavbarStyle = readPreference("navbar_style", DEFAULTS.navbar_style);
-        var rawSidebarVariant = readPreference("sidebar_variant", DEFAULTS.sidebar_variant);
-        var rawSidebarCollapsible = readPreference("sidebar_collapsible", DEFAULTS.sidebar_collapsible);
+        function pickValid(raw, allowed, fallback) {
+          return allowed.indexOf(raw) !== -1 ? raw : fallback;
+        }
 
-        var isValidMode = rawMode === "dark" || rawMode === "light" || rawMode === "system";
-        var mode = isValidMode ? rawMode : DEFAULTS.theme_mode;
+        var mode = pickValid(readPreference("theme_mode", DEFAULTS.theme_mode), VALID.theme_mode, DEFAULTS.theme_mode);
         var resolvedMode =
           mode === "system" && window.matchMedia
             ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
             : mode;
-        var preset = rawPreset || DEFAULTS.theme_preset;
-        var font = rawFont || DEFAULTS.font;
-        var contentLayout = rawContentLayout || DEFAULTS.content_layout;
-        var navbarStyle = rawNavbarStyle || DEFAULTS.navbar_style;
-        var sidebarVariant = rawSidebarVariant || DEFAULTS.sidebar_variant;
-        var sidebarCollapsible = rawSidebarCollapsible || DEFAULTS.sidebar_collapsible;
+        var preset = pickValid(readPreference("theme_preset", DEFAULTS.theme_preset), VALID.theme_preset, DEFAULTS.theme_preset);
+        var font = pickValid(readPreference("font", DEFAULTS.font), VALID.font, DEFAULTS.font);
+        var contentLayout = pickValid(readPreference("content_layout", DEFAULTS.content_layout), VALID.content_layout, DEFAULTS.content_layout);
+        var navbarStyle = pickValid(readPreference("navbar_style", DEFAULTS.navbar_style), VALID.navbar_style, DEFAULTS.navbar_style);
+        var sidebarVariant = pickValid(readPreference("sidebar_variant", DEFAULTS.sidebar_variant), VALID.sidebar_variant, DEFAULTS.sidebar_variant);
+        var sidebarCollapsible = pickValid(readPreference("sidebar_collapsible", DEFAULTS.sidebar_collapsible), VALID.sidebar_collapsible, DEFAULTS.sidebar_collapsible);
 
         root.classList.toggle("dark", resolvedMode === "dark");
         root.setAttribute("data-theme-mode", mode);
@@ -107,7 +130,9 @@ export function ThemeBootScript() {
       }
     })();
   `;
+}
 
+export function ThemeBootScript() {
   /* biome-ignore lint/security/noDangerouslySetInnerHtml: required for pre-hydration boot script */
-  return <script dangerouslySetInnerHTML={{ __html: code }} />;
+  return <script dangerouslySetInnerHTML={{ __html: buildThemeBootCode() }} />;
 }

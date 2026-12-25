@@ -331,11 +331,15 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
 func workerSystem(proxyAddr, caCert, dataDir, runDir string, injected []InjectedSkill, langs ...locale.Lang) string {
-	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()}, langs...)
+	return workerSystemWithContext(TaskContext{}, proxyAddr, caCert, dataDir, runDir, injected, langs...)
+}
+
+func workerSystemWithContext(tc TaskContext, proxyAddr, caCert, dataDir, runDir string, injected []InjectedSkill, langs ...locale.Lang) string {
+	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr(), TaskKind: tc.TaskKind, SourceDir: tc.SourceDir}, langs...)
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "", langs...) + hostToolingSpec(langs...) + proxyEnvSpec(proxyAddr, caCert, langs...) + hostToolkitBlock(injected, langs...) + workerArtifactSpec(runDir, langs...)
+	return body + renderTaskWorkspaceContext(tc, dataDir, langs...) + workerTrafficBlock(caCert != "", langs...) + hostToolingSpec(langs...) + proxyEnvSpec(proxyAddr, caCert, langs...) + hostToolkitBlock(injected, langs...) + workerArtifactSpec(runDir, langs...)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -422,7 +426,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// Omit MultiEdit/Glob/Grep for workers: Edit handles precise changes and Bash handles
 	// searches. Keep Read/Write/Edit/LS/Bash/Sleep, reducing low-value tool selection.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	toolWrap := resolveToolWrap(ctx)
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, ToolWrap: toolWrap})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
@@ -438,7 +443,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir, def.InjectSkills, locale.FromContext(ctx))
+	sysBody := workerSystemWithContext(TaskContextFrom(ctx), w.proxyAddr, w.proxyCACert, w.workDir, runDir, def.InjectSkills, locale.FromContext(ctx))
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts, locale.FromContext(ctx)) // Inject operating constraints for strict worker compliance.
 	}
@@ -484,6 +489,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		SystemPrompt:    append(system, outputLanguageInstruction(locale.FromContext(ctx))),
 		DynamicBoundary: boundary,
 		Tools:           tools,
+		ToolWrap:        toolWrap,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,

@@ -838,7 +838,10 @@ export default function FindingsPage() {
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+        <div className="border-l-2 border-cyan-500 pl-3">
+          <p className="font-mono text-[11px] uppercase tracking-widest text-cyan-600 dark:text-cyan-400">
+            {"//"} FINDINGS
+          </p>
           <h1 className="font-semibold text-xl tracking-tight">{swt("interface.m0188")}</h1>
           <p className="text-muted-foreground text-sm">{swt("interface.m0385")}</p>
         </div>
@@ -1270,7 +1273,7 @@ export default function FindingsPage() {
                   <RadioGroupItem id="export-format-csv" value="csv" /> {swt("interface.m0422")}
                 </label>
                 <label htmlFor="export-format-json" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-format-json" value="json" /> JSON（.json）
+                  <RadioGroupItem id="export-format-json" value="json" /> JSON (.json)
                 </label>
               </RadioGroup>
             </div>

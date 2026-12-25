@@ -1,6 +1,8 @@
 package llm
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,10 +10,16 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync/atomic"
 )
 
-type openaiProvider struct{ cfg Config }
+type openaiProvider struct {
+	cfg               Config
+	omitStreamOptions atomic.Bool
+	omitThinking      atomic.Bool
+}
 
 type oaMessage struct {
 	Role             string       `json:"role"`
@@ -24,11 +32,64 @@ type oaMessage struct {
 type oaToolCall struct {
 	ID       string `json:"id"`
 	Type     string `json:"type"`
-	Index    int    `json:"index,omitempty"`
+	Index    *int   `json:"index,omitempty"`
 	Function struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
 	} `json:"function"`
+}
+
+// oaTextContent unmarshals OpenAI message/delta content whether the endpoint
+// emits a plain JSON string, null, or an array of content-part objects.
+type oaTextContent string
+
+func (c *oaTextContent) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*c = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*c = oaTextContent(s)
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var parts []struct {
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(trimmed, &parts); err != nil {
+			return err
+		}
+		var sb strings.Builder
+		for _, p := range parts {
+			if p.Type == "" || p.Type == "text" || p.Type == "output_text" {
+				if p.Text != "" {
+					sb.WriteString(p.Text)
+				} else if p.Content != "" {
+					sb.WriteString(p.Content)
+				}
+			}
+		}
+		*c = oaTextContent(sb.String())
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var part struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(trimmed, &part); err == nil {
+			*c = oaTextContent(part.Text)
+			return nil
+		}
+	}
+	return fmt.Errorf("openai: unsupported content JSON shape")
 }
 
 type oaTool struct {
@@ -170,6 +231,9 @@ func sanitizeOpenAIMessages(msgs []oaMessage, thinking bool) []oaMessage {
 	}
 	// Pass 1: drop unanswered tool_calls from each assistant message.
 	for i := range msgs {
+		if !thinking {
+			msgs[i].ReasoningContent = ""
+		}
 		if msgs[i].Role != "assistant" || len(msgs[i].ToolCalls) == 0 {
 			continue
 		}
@@ -218,16 +282,129 @@ func flattenText(blocks []ContentBlock) string {
 	return s.String()
 }
 
+func normalizeToolSchema(schema map[string]any) map[string]any {
+	if schema == nil {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	t, _ := schema["type"].(string)
+	props, hasProps := schema["properties"]
+	_, hasAnyOf := schema["anyOf"]
+	_, hasOneOf := schema["oneOf"]
+	_, hasAllOf := schema["allOf"]
+	needsType := t == "" && !hasAnyOf && !hasOneOf && !hasAllOf
+	needsProps := (t == "object" || needsType) && (!hasProps || props == nil)
+	if !needsType && !needsProps {
+		return schema
+	}
+	cp := make(map[string]any, len(schema)+2)
+	for k, v := range schema {
+		cp[k] = v
+	}
+	if needsType {
+		cp["type"] = "object"
+	}
+	if needsProps {
+		cp["properties"] = map[string]any{}
+	}
+	return cp
+}
+
+func peekLeadingJSON(r io.Reader) ([]byte, bool, io.Reader, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				return nil, false, br, nil
+			}
+			return nil, false, br, err
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		_ = br.UnreadByte()
+		if b == '{' {
+			raw, rerr := io.ReadAll(io.LimitReader(br, 4<<20))
+			return raw, true, nil, rerr
+		}
+		return nil, false, br, nil
+	}
+}
+
+func openAIHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func supportsOpenAIThinkingField(cfg Config) bool {
+	switch openAIHost(cfg.BaseURL) {
+	case "api.openai.com", "api.groq.com", "openrouter.ai", "api.together.xyz",
+		"api.fireworks.ai", "api.mistral.ai", "api.perplexity.ai", "generativelanguage.googleapis.com":
+		return false
+	}
+	m := strings.ToLower(strings.TrimSpace(cfg.Model))
+	for _, prefix := range []string{
+		"gpt-", "o1", "o3", "o4", "chatgpt-", "codex-",
+		"llama", "meta-llama/", "mistral", "mixtral", "gemma",
+		"qwen", "kimi", "moonshot", "swe-", "google/", "anthropic/", "openai/",
+	} {
+		if strings.HasPrefix(m, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func supportsOpenAIStreamOptions(cfg Config) bool {
+	switch openAIHost(cfg.BaseURL) {
+	case "api.mistral.ai", "api.perplexity.ai":
+		return false
+	}
+	return true
+}
+
+func isCompatParam400(err error, paramMarkers ...string) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if !strings.Contains(s, "status 400") {
+		return false
+	}
+	hasParam := false
+	for _, p := range paramMarkers {
+		if strings.Contains(s, p) {
+			hasParam = true
+			break
+		}
+	}
+	if !hasParam {
+		return false
+	}
+	for _, reject := range []string{
+		"unsupported", "unknown", "unrecognized", "extra", "invalid", "not permitted", "unexpected",
+	} {
+		if strings.Contains(s, reject) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
 	// A non-empty per-request override (req.Thinking) wins over Config.ThinkingType.
 	thinkingType := p.cfg.ThinkingType
 	if req.Thinking != "" {
 		thinkingType = req.Thinking
 	}
-	// The request is in thinking mode when either a thinking type is set (a
-	// `thinking` body field goes out) or a reasoning effort is configured — the
-	// same providers that then demand reasoning_content be echoed back.
-	thinking := thinkingType != "" || p.cfg.ReasoningEffort != ""
+	allowThinking := !p.omitThinking.Load() && supportsOpenAIThinkingField(p.cfg)
+	// The request is in thinking mode when thinking is actively enabled (not
+	// "disabled") or reasoning effort is set without disabling thinking, AND the
+	// endpoint supports that dialect.
+	thinking := allowThinking && thinkingType != "disabled" && (thinkingType != "" || p.cfg.ReasoningEffort != "")
 
 	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
@@ -248,11 +425,11 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 		body.MaxTokens = req.MaxTokens
 	}
 	// stream_options.include_usage is a streaming-only field; some gateways reject
-	// it on a non-streaming request, so send it only when streaming.
-	if stream {
+	// it, so omit when known-unsupported or after a 400 compatibility fallback.
+	if stream && !p.omitStreamOptions.Load() && supportsOpenAIStreamOptions(p.cfg) {
 		body.StreamOptions = &oaStreamOpts{IncludeUsage: true}
 	}
-	if thinkingType != "" {
+	if thinkingType != "" && allowThinking {
 		body.Thinking = &oaThinking{Type: thinkingType}
 	}
 	body.ReasoningEffort = p.cfg.ReasoningEffort // omitempty drops it when unset
@@ -261,7 +438,7 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 		ot.Type = "function"
 		ot.Function.Name = t.Name
 		ot.Function.Description = t.Description
-		ot.Function.Parameters = t.InputSchema
+		ot.Function.Parameters = normalizeToolSchema(t.InputSchema)
 		body.Tools = append(body.Tools, ot)
 	}
 	return json.Marshal(body)
@@ -289,21 +466,58 @@ func isEmptyResponseRetryable(stopReason string) bool {
 // rather than a finished response.
 var errStreamTruncated = errors.New("openai: stream ended before completion marker")
 
+func (p *openaiProvider) doWithCompatFallback(ctx context.Context, req CompletionRequest, stream bool, accept string) (*http.Response, error) {
+	for compatTry := 0; compatTry < 3; compatTry++ {
+		body, err := p.buildBody(req, stream)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
+			r.Header.Set("content-type", "application/json")
+			r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
+			r.Header.Set("accept", accept)
+		}, "openai")
+		if err == nil {
+			return resp, nil
+		}
+		retried := false
+		if stream && !p.omitStreamOptions.Load() && isCompatParam400(err, "stream_options", "include_usage") {
+			p.omitStreamOptions.Store(true)
+			retried = true
+		}
+		if !p.omitThinking.Load() && isCompatParam400(err, "thinking", "reasoning_content") {
+			p.omitThinking.Store(true)
+			retried = true
+		}
+		if !retried {
+			return nil, err
+		}
+	}
+	return nil, errors.New("openai: compatibility fallback retries exhausted")
+}
+
 func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
-		body, err := p.buildBody(req, true)
-		if err != nil {
-			yield(StreamEvent{}, err)
-			return
-		}
 		for attempt := 0; ; attempt++ {
-			resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
-				r.Header.Set("content-type", "application/json")
-				r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
-				r.Header.Set("accept", "text/event-stream")
-			}, "openai")
+			resp, err := p.doWithCompatFallback(ctx, req, true, "text/event-stream")
 			if err != nil {
 				yield(StreamEvent{}, err)
+				return
+			}
+
+			rawJSON, isJSON, bodyReader, perr := peekLeadingJSON(resp.Body)
+			if perr != nil {
+				resp.Body.Close()
+				yield(StreamEvent{}, perr)
+				return
+			}
+			if isJSON {
+				resp.Body.Close()
+				if ferr := parseOpenAIFrameError(string(rawJSON)); ferr != nil {
+					yield(StreamEvent{}, ferr)
+					return
+				}
+				yield(StreamEvent{}, fmt.Errorf("openai: unexpected JSON response on stream: %s", truncate(string(bytes.TrimSpace(rawJSON)), 500)))
 				return
 			}
 
@@ -311,8 +525,8 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			// re-reads from a new response). emitted tracks whether any content
 			// event was yielded — a retry only happens when nothing was, so the
 			// consumer never sees duplicated content across attempts.
-			scan := newSSEScanner(resp.Body)
-			started := map[int]bool{}
+			scan := newSSEScanner(bodyReader)
+			state := newOpenAIStreamState()
 			var stopReason string
 			var usage Usage
 			emitted := false
@@ -346,7 +560,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 					streamErr = ferr
 					break
 				}
-				evs, sr, u, ok := parseOpenAIFrame(data, started)
+				evs, sr, u, ok := parseOpenAIFrameState(data, state)
 				if sr != "" {
 					stopReason = sr
 					terminated = true
@@ -415,16 +629,8 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 // response whose body is an error object (some gateways do this instead of a 4xx)
 // is surfaced as an error rather than an empty completion.
 func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, err := p.buildBody(req, false)
-	if err != nil {
-		return Message{}, "", Usage{}, err
-	}
 	for attempt := 0; ; attempt++ {
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
-			r.Header.Set("content-type", "application/json")
-			r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
-			r.Header.Set("accept", "application/json")
-		}, "openai")
+		resp, err := p.doWithCompatFallback(ctx, req, false, "application/json")
 		if err != nil {
 			return Message{}, "", Usage{}, err
 		}
@@ -457,12 +663,12 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 	var r struct {
 		Choices []struct {
 			Message struct {
-				Content          string       `json:"content"`
-				ReasoningContent string       `json:"reasoning_content"`
-				Reasoning        string       `json:"reasoning"`
-				ReasoningText    string       `json:"reasoning_text"`
-				Refusal          string       `json:"refusal"`
-				ToolCalls        []oaToolCall `json:"tool_calls"`
+				Content          oaTextContent `json:"content"`
+				ReasoningContent string        `json:"reasoning_content"`
+				Reasoning        string        `json:"reasoning"`
+				ReasoningText    string        `json:"reasoning_text"`
+				Refusal          string        `json:"refusal"`
+				ToolCalls        []oaToolCall  `json:"tool_calls"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -501,7 +707,7 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 		blocks = append(blocks, ContentBlock{Type: BlockThinking, Thinking: think})
 	}
 	if ch.Message.Content != "" {
-		blocks = append(blocks, TextBlock(ch.Message.Content))
+		blocks = append(blocks, TextBlock(string(ch.Message.Content)))
 	} else if ch.Message.Refusal != "" {
 		// A refused turn carries content:null and the reason in `refusal`. Reading
 		// only content would hand the caller an empty assistant turn — the model
@@ -564,19 +770,41 @@ func parseOpenAIFrameError(data string) error {
 	if strings.EqualFold(f.Error.Type, "rate_limit_error") || strings.EqualFold(f.Error.Code, "rate_limit_exceeded") {
 		return fmt.Errorf("openai: status 429: %s", msg)
 	}
+	if strings.Contains(strings.ToLower(f.Error.Code), "quota") && !strings.Contains(strings.ToLower(msg), strings.ToLower(f.Error.Code)) {
+		return fmt.Errorf("openai: %s (%s)", msg, f.Error.Code)
+	}
 	return fmt.Errorf("openai: %s", msg)
 }
 
+type openAIStreamState struct {
+	startedIdx map[int]bool
+	seenIDs    map[string]bool
+}
+
+func newOpenAIStreamState() *openAIStreamState {
+	return &openAIStreamState{
+		startedIdx: map[int]bool{},
+		seenIDs:    map[string]bool{},
+	}
+}
+
 func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool) {
+	if started == nil {
+		started = map[int]bool{}
+	}
+	return parseOpenAIFrameState(data, &openAIStreamState{startedIdx: started, seenIDs: map[string]bool{}})
+}
+
+func parseOpenAIFrameState(data string, state *openAIStreamState) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool) {
 	var f struct {
 		Choices []struct {
 			Delta struct {
-				Content          string       `json:"content"`
-				ReasoningContent string       `json:"reasoning_content"`
-				Reasoning        string       `json:"reasoning"`
-				ReasoningText    string       `json:"reasoning_text"`
-				Refusal          string       `json:"refusal"`
-				ToolCalls        []oaToolCall `json:"tool_calls"`
+				Content          oaTextContent `json:"content"`
+				ReasoningContent string        `json:"reasoning_content"`
+				Reasoning        string        `json:"reasoning"`
+				ReasoningText    string        `json:"reasoning_text"`
+				Refusal          string        `json:"refusal"`
+				ToolCalls        []oaToolCall  `json:"tool_calls"`
 			} `json:"delta"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -603,15 +831,27 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 		evs = append(evs, StreamEvent{Type: SEThinkingDelta, Text: think})
 	}
 	if ch.Delta.Content != "" {
-		evs = append(evs, StreamEvent{Type: SETextDelta, Text: ch.Delta.Content})
+		evs = append(evs, StreamEvent{Type: SETextDelta, Text: string(ch.Delta.Content)})
 	}
 	if ch.Delta.Refusal != "" {
 		// See parseOpenAIResponse: a refusal streams in `refusal`, not `content`.
 		evs = append(evs, StreamEvent{Type: SETextDelta, Text: ch.Delta.Refusal})
 	}
 	for _, tc := range ch.Delta.ToolCalls {
-		if !started[tc.Index] && (tc.ID != "" || tc.Function.Name != "") {
-			started[tc.Index] = true
+		if tc.ID != "" {
+			if !state.seenIDs[tc.ID] {
+				state.seenIDs[tc.ID] = true
+				if tc.Index != nil {
+					state.startedIdx[*tc.Index] = true
+				}
+				evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: tc.ID, ToolName: tc.Function.Name})
+			}
+		} else if tc.Index != nil {
+			if !state.startedIdx[*tc.Index] && tc.Function.Name != "" {
+				state.startedIdx[*tc.Index] = true
+				evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: tc.ID, ToolName: tc.Function.Name})
+			}
+		} else if tc.Function.Name != "" {
 			evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: tc.ID, ToolName: tc.Function.Name})
 		}
 		if tc.Function.Arguments != "" {

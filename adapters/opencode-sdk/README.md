@@ -1,7 +1,5 @@
 # OpenCode SDK bridge
 
-[English](README.md) · [한국어](README.ko.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [Español](README.es.md)
-
 Opt-in, loopback-only bridge for **native OpenCode CLI/client/SDK 2.3.0** and the separately tested **legacy SDK/CLI 1.19.4** pair. LatticeOps keeps its own conversation, tools, approvals, scope checks, retries, and compaction. The bridge streams a single model step and captures tool requests; it never runs LatticeOps tools or OpenCode's built-in tools. Existing API and OpenCode Go providers do not require this bridge.
 
 ## Start
@@ -115,7 +113,7 @@ bun run check
 bun test --timeout 30000
 ```
 
-Tests drive the **actual pinned CLI/client/SDK pair** against local SSE model fixtures. They verify inference-free discovery, host history/settings, capture safety, native streaming/usage, raw numeric arguments, hostile native calls, concurrent isolation, and cancellation. They do not prove real hosted free-model entitlement. See [한국어](README.ko.md).
+Tests drive the **actual pinned CLI/client/SDK pair** against local SSE model fixtures. They verify inference-free discovery, host history/settings, capture safety, native streaming/usage, raw numeric arguments, hostile native calls, concurrent isolation, and cancellation. They do not prove real hosted free-model entitlement.
 
 ## LatticeOps profile and downgrade boundary
 

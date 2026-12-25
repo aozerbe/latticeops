@@ -1,20 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { chatControlsBase, chatControlsURL } from "@/lib/chat-commands";
+
+import { HTTPError, http } from "@/lib/api";
 import { newChatID } from "@/lib/chat-attachment-state";
-import { http, HTTPError } from "@/lib/api";
+import { chatControlsBase, chatControlsURL } from "@/lib/chat-commands";
 import type {
-  ChatContextView,
-  ChatCompactOptions,
+  Activity,
   ChatAdmission,
+  ChatAttempt,
+  ChatCompactOptions,
+  ChatContextView,
   ChatControlState,
-  ChatPrompt,
-  ChatSessionRef,
   ChatHistoryChange,
   ChatHistoryResult,
-  ChatAttempt,
-  Activity,
+  ChatPrompt,
+  ChatSessionRef,
 } from "@/lib/types";
 
 // Uncertain responses retain the request identity across component lifetimes.
@@ -59,11 +60,14 @@ export function useChatControls(ref: ChatSessionRef | null) {
   });
   const state = snapshot.key === key ? snapshot.state : null;
   const error = snapshot.key === key ? snapshot.error : undefined;
+  const refHandle = useRef(ref);
+  refHandle.current = ref;
   const reload = useCallback(async () => {
-    if (!ref) return;
+    const target = refHandle.current;
+    if (!target) return;
     const request = ++generation.current;
     try {
-      const next = await http<ChatControlState>(chatControlsURL(ref));
+      const next = await http<ChatControlState>(chatControlsURL(target));
       if (active.current === key && generation.current === request) setSnapshot({ key, state: next });
     } catch (error) {
       if (active.current === key && generation.current === request)
@@ -74,6 +78,8 @@ export function useChatControls(ref: ChatSessionRef | null) {
         }));
     }
   }, [key]);
+  const hasActiveRun = Boolean(state?.active);
+  const hasPendingInput = Boolean(state?.inputs.some((a) => a.status === "queued" || a.status === "claimed"));
   useEffect(() => {
     void reload();
     const focus = () => void reload();
@@ -82,14 +88,14 @@ export function useChatControls(ref: ChatSessionRef | null) {
       () => {
         if (document.visibilityState === "visible") void reload();
       },
-      state?.active || state?.inputs.some((a) => a.status === "queued" || a.status === "claimed") ? 1000 : 5000,
+      hasActiveRun || hasPendingInput ? 1000 : 5000,
     );
     return () => {
       generation.current++;
       clearInterval(timer);
       window.removeEventListener("focus", focus);
     };
-  }, [reload, !!state?.active, !!state?.inputs.some((a) => a.status === "queued" || a.status === "claimed")]);
+  }, [reload, hasActiveRun, hasPendingInput]);
   async function mutate<T>(path: string, method = "POST", body?: unknown, target = ref, query = ""): Promise<T> {
     if (!target) throw new Error("Chat session unavailable");
     try {

@@ -53,54 +53,47 @@ func authTestServer(t *testing.T) *Server {
 }
 
 func TestAuthFailsClosedWhenDataSourceUnavailable(t *testing.T) {
-	for _, lang := range []locale.Lang{locale.En, locale.Ko} {
-		t.Run(string(lang), func(t *testing.T) {
-			s := authTestServer(t)
-			token, err := signJWT(s.jwtKey)
-			if err != nil {
+	s := authTestServer(t)
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"status", "init", "login", "change-password"} {
+		t.Run(route, func(t *testing.T) {
+			body := `{"password":"correct horse battery","username":"LATTICEOPS","old_password":"correct horse battery","new_password":"another good password"}`
+			r := httptest.NewRequest("POST", "/api/auth/"+route, strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			lw := &localeWriter{w, locale.En}
+			switch route {
+			case "status":
+				s.authStatus(lw, r)
+			case "init":
+				s.authInit(lw, r)
+			case "login":
+				s.authLogin(lw, r)
+			case "change-password":
+				s.authChangePassword(lw, r)
+			}
+			if w.Code != 503 {
+				t.Fatalf("status=%d want 503; body=%s", w.Code, w.Body.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.m.pg.Close(); err != nil {
-				t.Fatal(err)
+			if _, ok := payload["token"]; ok {
+				t.Fatal("database failure issued a token")
 			}
-			for _, route := range []string{"status", "init", "login", "change-password"} {
-				t.Run(route, func(t *testing.T) {
-					body := `{"password":"correct horse battery","username":"LATTICEOPS","old_password":"correct horse battery","new_password":"another good password"}`
-					r := httptest.NewRequest("POST", "/api/auth/"+route, strings.NewReader(body))
-					r.Header.Set("Authorization", "Bearer "+token)
-					w := httptest.NewRecorder()
-					lw := &localeWriter{w, lang}
-					switch route {
-					case "status":
-						s.authStatus(lw, r)
-					case "init":
-						s.authInit(lw, r)
-					case "login":
-						s.authLogin(lw, r)
-					case "change-password":
-						s.authChangePassword(lw, r)
-					}
-					if w.Code != 503 {
-						t.Fatalf("status=%d want 503; body=%s", w.Code, w.Body.String())
-					}
-					var payload map[string]any
-					if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
-						t.Fatal(err)
-					}
-					if _, ok := payload["token"]; ok {
-						t.Fatal("database failure issued a token")
-					}
-					if _, ok := payload["initialized"]; ok {
-						t.Fatal("database failure reported initialization state")
-					}
-					want := "Data source is temporarily unavailable; please try again later"
-					if lang == locale.Ko {
-						want = "데이터 소스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도하세요"
-					}
-					if payload["error"] != want {
-						t.Fatalf("error=%v want %q", payload["error"], want)
-					}
-				})
+			if _, ok := payload["initialized"]; ok {
+				t.Fatal("database failure reported initialization state")
+			}
+			want := "Data source is temporarily unavailable; please try again later"
+			if payload["error"] != want {
+				t.Fatalf("error=%v want %q", payload["error"], want)
 			}
 		})
 	}

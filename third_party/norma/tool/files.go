@@ -14,7 +14,7 @@ import (
 func NewRead() CoreTool {
 	return Build(Spec{
 		Name:        "Read",
-		Description: "Reads a file from the local filesystem and returns its contents with line numbers. Use offset/limit for large files. Always read a file before editing it.",
+		Description: "Reads a file from the local filesystem and returns its contents with line numbers. Use offset/limit for large files. Always read a file before editing it.\nUsage:\n1) Call before Edit/MultiEdit or to page large files with 1-based offset/limit.\n2) Example: {\"file_path\":\"main.go\",\"offset\":1,\"limit\":200}",
 		Prompt:      "file_path may be absolute or relative to the working directory. Output lines are prefixed with their 1-based line number.",
 		Schema: map[string]any{
 			"type": "object",
@@ -146,7 +146,7 @@ func isBinary(data []byte) bool {
 func NewWrite() CoreTool {
 	return Build(Spec{
 		Name:        "Write",
-		Description: "Writes a file to the local filesystem, creating parent directories and overwriting any existing file. Prefer Edit for modifying existing files.",
+		Description: "Writes a file to the local filesystem, creating parent directories and overwriting any existing file. Prefer Edit for modifying existing files.\nUsage:\n1) Call for creating new files or replacing whole small files.\n2) Example: {\"file_path\":\"notes.txt\",\"content\":\"hello\\n\"}",
 		Prompt:      "Provide the complete file contents — Write replaces the whole file.",
 		Schema: map[string]any{
 			"type": "object",
@@ -195,7 +195,7 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 func NewEdit() CoreTool {
 	return Build(Spec{
 		Name:        "Edit",
-		Description: "Performs an exact string replacement in a file. old_string must match exactly once unless replace_all is set. Read the file first so old_string matches precisely.",
+		Description: "Performs an exact string replacement in a file. old_string must match exactly once unless replace_all is set. Read the file first so old_string matches precisely.\nUsage:\n1) Read first, then supply exact old_string/new_string (use MultiEdit for multiple edits).\n2) Example: {\"file_path\":\"a.go\",\"old_string\":\"foo()\",\"new_string\":\"bar()\"}",
 		Prompt:      "old_string must match the file exactly (whitespace included) and be unique unless replace_all is true. new_string must differ from old_string.",
 		Schema: map[string]any{
 			"type": "object",

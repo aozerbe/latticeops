@@ -1,7 +1,5 @@
 "use client";
 
-import { translate as swt } from "@/i18n/runtime";
-import { useI18n } from "@/i18n";
 import * as React from "react";
 
 import { CheckIcon, CopyIcon, FileTextIcon } from "lucide-react";
@@ -10,6 +8,8 @@ import { toast } from "sonner";
 import { Markdown } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useI18n } from "@/i18n";
+import { translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
 import { copyText } from "@/lib/utils";
 
@@ -57,7 +57,8 @@ export function ReportTab({ taskId }: { taskId: string }) {
     content = (
       <div className="flex flex-col items-center justify-center gap-2 rounded-md border border-dashed py-16 text-muted-foreground text-sm">
         <FileTextIcon className="size-8 opacity-40" />
-        {swt("interface.m0260")}</div>
+        {swt("interface.m0260")}
+      </div>
     );
   } else if (report) {
     content = (
@@ -69,7 +70,8 @@ export function ReportTab({ taskId }: { taskId: string }) {
     content = (
       <div className="flex flex-col items-center justify-center gap-2 rounded-md border border-dashed py-16 text-muted-foreground text-sm">
         <FileTextIcon className="size-8 opacity-40" />
-        {swt("interface.m0678")}</div>
+        {swt("interface.m0678")}
+      </div>
     );
   }
 
@@ -77,11 +79,13 @@ export function ReportTab({ taskId }: { taskId: string }) {
     <Card>
       <CardHeader className="flex-row items-center justify-between">
         <CardTitle className="flex items-center gap-2 text-sm">
-          <FileTextIcon className="size-4" /> {swt("interface.m0679")}</CardTitle>
+          <FileTextIcon className="size-4" /> {swt("interface.m0679")}
+        </CardTitle>
         <div className="flex gap-2">
           {report && (
             <Button size="sm" variant="outline" onClick={copy}>
-              {copied ? <CheckIcon /> : <CopyIcon />} {swt("interface.m0680")}</Button>
+              {copied ? <CheckIcon /> : <CopyIcon />} {swt("interface.m0680")}
+            </Button>
           )}
         </div>
       </CardHeader>

@@ -1,3 +1,5 @@
+import { resolveFontKey } from "./preferences-config";
+
 export function applyContentLayout(value: "centered" | "full-width") {
   const root = document.documentElement;
   root.setAttribute("data-content-layout", value);
@@ -20,5 +22,5 @@ export function applySidebarCollapsible(value: string) {
 
 export function applyFont(value: string) {
   const root = document.documentElement;
-  root.setAttribute("data-font", value);
+  root.setAttribute("data-font", resolveFontKey(value));
 }

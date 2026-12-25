@@ -3,18 +3,371 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/aozerbe/latticeops/locale"
 	"io"
 	"log"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/aozerbe/latticeops/agent"
 	"github.com/aozerbe/latticeops/db"
 	"github.com/aozerbe/latticeops/traffic"
 )
+
+// MCPDiag holds structured connection/discovery diagnostics for one MCP server.
+type MCPDiag struct {
+	LastError     string     `json:"last_error,omitempty"`
+	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
+	LatencyMS     int64      `json:"latency_ms,omitempty"`
+	Healthy       *bool      `json:"healthy,omitempty"`
+}
+
+type mcpPoolKey struct {
+	serverID int64
+	scope    string
+}
+
+type pooledMCP struct {
+	client     mcpClient
+	configHash string
+	stateful   bool
+	callMu     sync.Mutex
+	toolsMu    sync.Mutex
+	cached     []actool.CoreTool
+}
+
+// mcpPool manages stateful per-task/session/intent MCP connections and shared
+// stateless HTTP MCP connections, supporting synchronous Invalidate and CloseAll.
+type mcpPool struct {
+	mu          sync.Mutex
+	entries     map[mcpPoolKey]*pooledMCP
+	diag        map[int64]MCPDiag
+	ctxBound    map[context.Context]bool
+}
+
+var (
+	mcpPoolsMu sync.Mutex
+	mcpPools   = map[*db.DB]*mcpPool{}
+)
+
+func mcpPoolForDB(pg *db.DB) *mcpPool {
+	mcpPoolsMu.Lock()
+	defer mcpPoolsMu.Unlock()
+	p := mcpPools[pg]
+	if p == nil {
+		p = &mcpPool{
+			entries:  map[mcpPoolKey]*pooledMCP{},
+			diag:     map[int64]MCPDiag{},
+			ctxBound: map[context.Context]bool{},
+		}
+		mcpPools[pg] = p
+	}
+	return p
+}
+
+func (s *Server) mcpPool() *mcpPool {
+	var pg *db.DB
+	if s != nil && s.m != nil {
+		pg = s.m.pg
+	}
+	p := mcpPoolForDB(pg)
+	if s != nil && s.ctx != nil {
+		p.mu.Lock()
+		if !p.ctxBound[s.ctx] {
+			p.ctxBound[s.ctx] = true
+			ctx := s.ctx
+			context.AfterFunc(ctx, func() {
+				p.CloseAll()
+			})
+		}
+		p.mu.Unlock()
+	}
+	return p
+}
+
+// CloseMCPPool closes all pooled MCP clients associated with this server.
+func (s *Server) CloseMCPPool() {
+	if s == nil {
+		return
+	}
+	s.mcpPool().CloseAll()
+}
+
+func mcpConfigHash(m *db.MCPServer) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%t",
+		m.Transport, m.Command, string(m.Args), string(m.Env), m.URL, m.Insecure)
+}
+
+func mcpScopeKey(m *db.MCPServer, agentKey string, ri agent.RunInfo) string {
+	if m.Transport == "http" {
+		return "global"
+	}
+	switch {
+	case ri.IntentID > 0:
+		return fmt.Sprintf("task:%d:intent:%d", ri.TaskID, ri.IntentID)
+	case ri.TaskID > 0:
+		return fmt.Sprintf("task:%d:agent:%s", ri.TaskID, agentKey)
+	case ri.SessionID != "":
+		return "session:" + ri.SessionID
+	default:
+		return "" // non-pooled ephemeral test/ad-hoc run
+	}
+}
+
+func (p *mcpPool) RecordDiag(serverID int64, err error, latency time.Duration) {
+	if p == nil || serverID <= 0 {
+		return
+	}
+	now := time.Now().UTC()
+	healthy := err == nil
+	diag := MCPDiag{
+		LastCheckedAt: &now,
+		LatencyMS:     latency.Milliseconds(),
+		Healthy:       &healthy,
+	}
+	if err != nil {
+		diag.LastError = err.Error()
+	}
+	p.mu.Lock()
+	p.diag[serverID] = diag
+	p.mu.Unlock()
+}
+
+func (p *mcpPool) GetDiag(serverID int64) (MCPDiag, bool) {
+	if p == nil || serverID <= 0 {
+		return MCPDiag{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.diag[serverID]
+	return d, ok
+}
+
+func (p *mcpPool) ClearDiag(serverID int64) {
+	if p == nil || serverID <= 0 {
+		return
+	}
+	p.mu.Lock()
+	delete(p.diag, serverID)
+	p.mu.Unlock()
+}
+
+// Invalidate closes and evicts all pooled clients for serverID.
+func (p *mcpPool) Invalidate(serverID int64) {
+	if p == nil {
+		return
+	}
+	var toClose []mcpClient
+	p.mu.Lock()
+	for k, ent := range p.entries {
+		if k.serverID == serverID {
+			delete(p.entries, k)
+			if ent.client != nil {
+				toClose = append(toClose, ent.client)
+			}
+		}
+	}
+	p.mu.Unlock()
+	for _, cl := range toClose {
+		_ = cl.Close()
+	}
+}
+
+// CloseAll closes and evicts every pooled MCP client.
+func (p *mcpPool) CloseAll() {
+	if p == nil {
+		return
+	}
+	var toClose []mcpClient
+	p.mu.Lock()
+	for k, ent := range p.entries {
+		delete(p.entries, k)
+		if ent.client != nil {
+			toClose = append(toClose, ent.client)
+		}
+	}
+	p.mu.Unlock()
+	for _, cl := range toClose {
+		_ = cl.Close()
+	}
+}
+
+func (p *mcpPool) acquire(ctx context.Context, m *db.MCPServer, scope string) (*pooledMCP, []actool.CoreTool, error) {
+	hash := mcpConfigHash(m)
+	key := mcpPoolKey{serverID: m.ID, scope: scope}
+
+	p.mu.Lock()
+	ent := p.entries[key]
+	if ent != nil && ent.configHash != hash {
+		delete(p.entries, key)
+		stale := ent.client
+		ent = nil
+		p.mu.Unlock()
+		if stale != nil {
+			_ = stale.Close()
+		}
+	} else {
+		p.mu.Unlock()
+	}
+
+	if ent != nil {
+		ts, err := p.listEntryTools(ctx, ent)
+		if err == nil {
+			return ent, ts, nil
+		}
+		// Evict broken client and re-dial once.
+		p.mu.Lock()
+		if cur := p.entries[key]; cur == ent {
+			delete(p.entries, key)
+		}
+		p.mu.Unlock()
+		if ent.client != nil {
+			_ = ent.client.Close()
+		}
+	}
+
+	start := time.Now()
+	cl, err := connectMCP(ctx, m)
+	if err != nil {
+		p.RecordDiag(m.ID, err, time.Since(start))
+		return nil, nil, err
+	}
+	stateful := m.Transport != "http"
+	newEnt := &pooledMCP{
+		client:     cl,
+		configHash: hash,
+		stateful:   stateful,
+	}
+	ts, err := p.listEntryTools(ctx, newEnt)
+	p.RecordDiag(m.ID, err, time.Since(start))
+	if err != nil {
+		_ = cl.Close()
+		return nil, nil, err
+	}
+
+	p.mu.Lock()
+	if prev := p.entries[key]; prev != nil {
+		// Another goroutine raced us; reuse theirs and close ours.
+		p.mu.Unlock()
+		_ = cl.Close()
+		tsPrev, perr := p.listEntryTools(ctx, prev)
+		if perr != nil {
+			return nil, nil, perr
+		}
+		return prev, tsPrev, nil
+	}
+	p.entries[key] = newEnt
+	p.mu.Unlock()
+	return newEnt, ts, nil
+}
+
+func (p *mcpPool) listEntryTools(ctx context.Context, ent *pooledMCP) ([]actool.CoreTool, error) {
+	if !ent.stateful {
+		ent.toolsMu.Lock()
+		defer ent.toolsMu.Unlock()
+		if len(ent.cached) > 0 {
+			return append([]actool.CoreTool(nil), ent.cached...), nil
+		}
+		ts, err := ent.client.Tools(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ent.cached = append([]actool.CoreTool(nil), ts...)
+		return ts, nil
+	}
+	ent.callMu.Lock()
+	defer ent.callMu.Unlock()
+	return ent.client.Tools(ctx)
+}
+
+func sanitizeMCPToken(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "mcp"
+	}
+	return out
+}
+
+// sanitizeMCPServerNames deterministically maps each enabled MCP server ID to a
+// collision-free [a-zA-Z0-9_-] token (disambiguating collisions by _<id>).
+func sanitizeMCPServerNames(servers []*db.MCPServer) map[int64]string {
+	enabled := make([]*db.MCPServer, 0, len(servers))
+	for _, m := range servers {
+		if m != nil && m.Enabled {
+			enabled = append(enabled, m)
+		}
+	}
+	sort.Slice(enabled, func(i, j int) bool { return enabled[i].ID < enabled[j].ID })
+	used := map[string]bool{}
+	out := make(map[int64]string, len(enabled))
+	for _, m := range enabled {
+		base := sanitizeMCPToken(m.Name)
+		cand := base
+		if used[cand] {
+			cand = fmt.Sprintf("%s_%d", base, m.ID)
+			for used[cand] {
+				cand += "_"
+			}
+		}
+		used[cand] = true
+		out[m.ID] = cand
+	}
+	return out
+}
+
+func sanitizeMCPToolFullName(serverName, sanitizedServer, rawFullName string) string {
+	prefix := "mcp__" + serverName + "__"
+	toolPart := rawFullName
+	if strings.HasPrefix(rawFullName, prefix) {
+		toolPart = strings.TrimPrefix(rawFullName, prefix)
+	}
+	return "mcp__" + sanitizedServer + "__" + sanitizeMCPToken(toolPart)
+}
+
+type wrappedMCPTool struct {
+	actool.CoreTool
+	name string
+	mu   *sync.Mutex
+}
+
+func (w *wrappedMCPTool) Name() string { return w.name }
+
+func (w *wrappedMCPTool) IsReadOnly(in json.RawMessage) bool { return w.CoreTool.IsReadOnly(in) }
+
+func (w *wrappedMCPTool) IsConcurrencySafe(in json.RawMessage) bool {
+	if w.mu != nil {
+		return false
+	}
+	return w.CoreTool.IsConcurrencySafe(in)
+}
+
+func (w *wrappedMCPTool) CheckPermissions(ctx context.Context, in json.RawMessage, pc permission.Context) permission.Decision {
+	return w.CoreTool.CheckPermissions(ctx, in, pc)
+}
+
+func (w *wrappedMCPTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	if w.mu != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+	}
+	return w.CoreTool.Call(ctx, in, tc)
+}
 
 // wireAgentAugment connects the PG agent_visibility table into the agent runtime:
 // an agent's visible skills are loaded from the filesystem and packed into one
@@ -91,13 +444,15 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 		// always global (unlocked from session start). MCPs that are only referenced
 		// by a visible skill remain skill-gated until that skill is invoked.
 		var closers []io.Closer
-		serverTools := map[string][]string{} // server name → its tool names
+		serverTools := map[string][]string{} // canonical server name -> sanitized tool names
 		var allNames, globalNames []string
 		globalSet := map[string]bool{}
+		pool := mcpPoolForDB(pg)
 		{
 			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
 			want := idSet(mcpIDs)
 			all, _ := pg.ListMCP()
+			sanitizedServers := sanitizeMCPServerNames(all)
 			for _, m := range all {
 				if !m.Enabled {
 					continue
@@ -107,26 +462,61 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
 				}
-				cl, err := connectMCP(ctx, m)
-				if err != nil {
-					log.Printf(locale.Text(locale.ServerDefault(), "[mcp] Connection to %s failed: %v"), m.Name, err)
-					continue
+				scope := mcpScopeKey(m, a.Key, ri)
+				var (
+					ts  []actool.CoreTool
+					mu  *sync.Mutex
+					err error
+				)
+				if scope == "" {
+					start := time.Now()
+					cl, cerr := connectMCP(ctx, m)
+					if cerr != nil {
+						pool.RecordDiag(m.ID, cerr, time.Since(start))
+						log.Printf(locale.Text(locale.ServerDefault(), "[mcp] Connection to %s failed: %v"), m.Name, cerr)
+						continue
+					}
+					closers = append(closers, cl)
+					ts, err = cl.Tools(ctx)
+					pool.RecordDiag(m.ID, err, time.Since(start))
+					if err != nil {
+						log.Printf(locale.Text(locale.ServerDefault(), "[mcp] %s tools/list failed: %v"), m.Name, err)
+						continue
+					}
+					if m.Transport != "http" {
+						mu = &sync.Mutex{}
+					}
+				} else {
+					var ent *pooledMCP
+					ent, ts, err = pool.acquire(ctx, m, scope)
+					if err != nil {
+						log.Printf(locale.Text(locale.ServerDefault(), "[mcp] Connection to %s failed: %v"), m.Name, err)
+						continue
+					}
+					if ent.stateful {
+						mu = &ent.callMu
+					}
 				}
-				closers = append(closers, cl)
-				ts, err := cl.Tools(ctx)
-				if err != nil {
-					log.Printf(locale.Text(locale.ServerDefault(), "[mcp] %s tools/list failed: %v"), m.Name, err)
-					continue
+				sanitizedServer := sanitizedServers[m.ID]
+				if sanitizedServer == "" {
+					sanitizedServer = sanitizeMCPToken(m.Name)
 				}
+				seenToolNames := map[string]bool{}
 				for _, t := range ts {
-					extra = append(extra, t)
-					allNames = append(allNames, t.Name())
-					serverTools[m.Name] = append(serverTools[m.Name], t.Name())
+					toolName := sanitizeMCPToolFullName(m.Name, sanitizedServer, t.Name())
+					if seenToolNames[toolName] {
+						continue
+					}
+					seenToolNames[toolName] = true
+					wrapped := &wrappedMCPTool{CoreTool: t, name: toolName, mu: mu}
+					extra = append(extra, wrapped)
+					allNames = append(allNames, toolName)
+					serverTools[m.Name] = append(serverTools[m.Name], toolName)
 					if mcpGlobalVisible(directVisible, skillGated) || promote[m.Name] {
 						// directly visible (or promoted by an injected toolkit skill)
 						// → available from session start, even if a skill also references it
-						globalNames = append(globalNames, t.Name())
-						globalSet[t.Name()] = true
+						globalNames = append(globalNames, toolName)
+						globalSet[toolName] = true
 					}
 					// skill-only tools stay out of globalNames; unlocked via unlockSkill()
 				}
@@ -136,6 +526,17 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 		// Shared call-gate: global MCP tools are unlocked from the start; skill-gated
 		// ones are unlocked when their skill loads (or replayed from history — C2).
 		unlock := actool.NewUnlockSet(globalNames...)
+		if reg != nil {
+			for _, sk := range reg.List() {
+				for _, srv := range sk.MCPs {
+					for _, tn := range serverTools[srv] {
+						if !globalSet[tn] {
+							unlock.SetSkillGate(tn, sk.Name)
+						}
+					}
+				}
+			}
+		}
 		unlockSkill := newUnlockSkill(reg, serverTools, unlock)
 
 		// Skill meta-tool: on load, unlock the skill's MCPs and reveal their names
@@ -293,6 +694,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, metadata ...map[
 		localized = metadata[0]
 	}
 	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+	agent.WrapTool = func(t actool.CoreTool) actool.CoreTool { return wrapVPNTool(pg, t) }
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.
@@ -346,14 +748,14 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, metadata ...map[
 		out := tools[:0:0]
 		for _, t := range tools {
 			row, known := byKey[t.Name()]
-			if !known { // MCP/skill/host tool: no row → untouched
-				out = append(out, t)
+			if !known { // MCP/skill/host tool: no row → pass through with VPN guard if applicable
+				out = append(out, wrapVPNTool(pg, t))
 				continue
 			}
 			if !row.Enabled || !contains(row.Agents, agentKey) {
 				continue // disabled globally or not bound to this agent → drop
 			}
-			out = append(out, resolve(t, row))
+			out = append(out, wrapVPNTool(pg, resolve(t, row)))
 		}
 		// inject: domain tools bound to this agent in the DB but absent from the
 		// incoming list. Covers agents (Auto, custom) whose base only has DefaultTools
@@ -373,7 +775,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, metadata ...map[
 				if !ok {
 					continue // not a domain tool; custom/host tools are injected via hostTools()
 				}
-				out = append(out, resolve(inst, row))
+				out = append(out, wrapVPNTool(pg, resolve(inst, row)))
 			}
 		}
 		// shell hints: user-defined kind="shell" tools are not callable — they are

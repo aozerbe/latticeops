@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 )
@@ -115,16 +116,100 @@ ON CONFLICT (key) DO UPDATE
 	return err
 }
 
+// IsStockToolDescription and IsStockToolSchema are wired by package agent to
+// identify untouched prior-stock tool metadata so RefreshToolDefaults never
+// overwrites operator customizations.
+var (
+	IsStockToolDescription func(key, desc string) bool
+	IsStockToolSchema      func(key string, canonicalSchema []byte) bool
+)
+
+func canonicalSchemaJSON(raw json.RawMessage) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return []byte("{}"), true
+	}
+	var m map[string]any
+	if err := json.Unmarshal(trimmed, &m); err != nil || m == nil {
+		return nil, false
+	}
+	if len(m) == 0 {
+		return []byte("{}"), true
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
 // RefreshToolDefaults updates a system tool's model-facing description + schema to the
-// code defaults, PRESERVING the user's agent binding + enabled flag. Used by one-time
-// migrations to propagate a code schema change (SeedTool is first-insert-only, so a new
-// parameter added in code otherwise never reaches an already-seeded row). No-op for
+// code defaults ONLY when each stored field is empty or matches a known stock default,
+// PRESERVING operator customizations, agent bindings, and the enabled flag. No-op for
 // custom tools or unknown keys.
 func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error {
-	if len(schema) == 0 {
+	return d.RefreshToolDefaultsIfStock(
+		key,
+		desc,
+		schema,
+		func(cur string) bool {
+			return IsStockToolDescription != nil && IsStockToolDescription(key, cur)
+		},
+		func(canon []byte) bool {
+			return IsStockToolSchema != nil && IsStockToolSchema(key, canon)
+		},
+	)
+}
+
+// RefreshToolDefaultsIfStock updates a system tool's description and/or schema
+// independently when the stored value is empty, already equals the target default, or
+// satisfies the supplied prior-stock predicate. Operator-edited fields are preserved.
+func (d *DB) RefreshToolDefaultsIfStock(
+	key, desc string,
+	schema json.RawMessage,
+	isStockDesc func(string) bool,
+	isStockSchema func([]byte) bool,
+) error {
+	if len(bytes.TrimSpace(schema)) == 0 {
 		schema = json.RawMessage("{}")
 	}
-	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
+	var curDesc string
+	var curSchema []byte
+	err := d.QueryRow(`SELECT COALESCE(description,''), COALESCE(schema,'{}'::jsonb) FROM tools WHERE key=$1 AND system`, key).Scan(&curDesc, &curSchema)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	updateDesc := curDesc == "" || curDesc == desc || (isStockDesc != nil && isStockDesc(curDesc))
+
+	canonNew, okNew := canonicalSchemaJSON(schema)
+	canonCur, okCur := canonicalSchemaJSON(curSchema)
+	updateSchema := false
+	if okCur {
+		if len(canonCur) == 0 || bytes.Equal(canonCur, []byte("{}")) {
+			updateSchema = true
+		} else if okNew && bytes.Equal(canonCur, canonNew) {
+			updateSchema = true
+		} else if isStockSchema != nil && isStockSchema(canonCur) {
+			updateSchema = true
+		}
+	}
+
+	if !updateDesc && !updateSchema {
+		return nil
+	}
+	newDesc := curDesc
+	if updateDesc {
+		newDesc = desc
+	}
+	newSchema := json.RawMessage(curSchema)
+	if updateSchema {
+		newSchema = schema
+	}
+	_, err = d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, newDesc, newSchema)
 	return err
 }
 

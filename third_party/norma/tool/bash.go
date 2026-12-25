@@ -44,6 +44,7 @@ func NewBash() CoreTool {
 		}
 		desc += " Set run_in_background to return immediately and read the output later."
 	}
+	desc += "\nUsage:\n1) Call for shell/CLI execution; use Read/Write/Edit/Grep for files.\n2) Example: {\"command\":\"nmap -sV 127.0.0.1\",\"timeout_ms\":60000}"
 	return Build(Spec{
 		Name:        "Bash",
 		Description: desc,

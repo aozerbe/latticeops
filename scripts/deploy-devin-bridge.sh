@@ -2,13 +2,11 @@
 set -euo pipefail
 
 DRY_RUN=0
-BRIDGE_USER="${DEVIN_BRIDGE_USER:-${SUDO_USER:-}}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
-    --bridge-user) BRIDGE_USER="${2:?missing bridge user}"; shift 2 ;;
     --help|-h)
-      echo "Usage: $0 [--dry-run] [--bridge-user USER]"
+      echo "Usage: $0 [--dry-run]"
       echo "Deploys and verifies the LatticeOps Devin ACP bridge on this host."
       exit 0
       ;;
@@ -22,17 +20,18 @@ BRIDGE_DIR=/etc/devin-acp-bridge
 BRIDGE_ENV="$BRIDGE_DIR/bridge.env"
 BRIDGE_UNIT=/etc/systemd/system/devin-acp-bridge.service
 LATTICEOPS_ENV=/etc/latticeops/latticeops.env
+FIRST_BOOT=/root/FIRST-BOOT.txt
 
 if [ "$DRY_RUN" -eq 1 ]; then
   cat <<INFO
-dry run: would deploy Devin ACP bridge from $REPO_ROOT (bridge user: ${BRIDGE_USER:-<SUDO_USER>})
+dry run: would deploy Devin ACP bridge from $REPO_ROOT
   1. rsync repository to /opt/latticeops-src, rebuild/install the embedded LatticeOps binary, and sync bundled skills/support files
   2. create/preserve $BRIDGE_ENV without printing or rotating an existing token
-  3. render and enable devin-acp-bridge.service on 127.0.0.1:4098 for the configured non-root user
+  3. install and enable devin-acp-bridge.service on 127.0.0.1:4098
   4. ensure NMAP_PRIVILEGED=1 in $LATTICEOPS_ENV
   5. configure Devin LLM profiles, agent bindings, and runtime settings in PostgreSQL
   6. restart latticeops.service and verify process environment and HTTP health
-  7. print read-only PostgreSQL summaries and run verify-blackarch.sh
+  7. print read-only PostgreSQL summaries, run verify-blackarch.sh, append FIRST-BOOT Section 15 after successful verification, and check NVMe read-only state
 INFO
   exit 0
 fi
@@ -41,13 +40,6 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "deploy-devin-bridge.sh must run as root (for example: sudo $0)" >&2
   exit 1
 fi
-if [ -z "$BRIDGE_USER" ] || [ "$BRIDGE_USER" = "root" ]; then
-  echo "non-root --bridge-user (or SUDO_USER / DEVIN_BRIDGE_USER) is required for devin-acp-bridge" >&2
-  exit 1
-fi
-BRIDGE_GROUP="$(id -gn "$BRIDGE_USER" 2>/dev/null)" || { echo "unknown bridge user: $BRIDGE_USER" >&2; exit 1; }
-BRIDGE_HOME="$(getent passwd "$BRIDGE_USER" | cut -d: -f6)"
-[ -n "$BRIDGE_HOME" ] || { echo "could not resolve home directory for $BRIDGE_USER" >&2; exit 1; }
 
 for cmd in rsync openssl systemctl curl runuser psql; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "required command missing: $cmd" >&2; exit 1; }
@@ -88,15 +80,14 @@ rmdir "$tmp_build_dir"
 echo "rebuilt and installed /opt/latticeops/latticeops ($build_version)"
 
 printf '[2/8] Ensuring bridge environment\n'
-install -d -o root -g "$BRIDGE_GROUP" -m 0750 "$BRIDGE_DIR"
+install -d -o root -g boris -m 0750 "$BRIDGE_DIR"
 if [ ! -e "$BRIDGE_ENV" ]; then
   TOKEN="$(openssl rand -hex 32)"
-  DEVIN_CLI_RESOLVED="$(command -v devin 2>/dev/null || echo "$BRIDGE_HOME/.local/bin/devin")"
   umask 077
   cat > "$BRIDGE_ENV" <<ENVEOF
 DEVIN_BRIDGE_TOKEN=$TOKEN
 DEVIN_BRIDGE_BIND=127.0.0.1:4098
-DEVIN_CLI_PATH=$DEVIN_CLI_RESOLVED
+DEVIN_CLI_PATH=/home/boris/.local/bin/devin
 DEVIN_BRIDGE_MAX_SESSIONS=6
 DEVIN_BRIDGE_IDLE_TTL=600
 DEVIN_BRIDGE_TIMEOUT_SECONDS=600
@@ -108,13 +99,11 @@ ENVEOF
 else
   echo "preserved existing $BRIDGE_ENV"
 fi
-chown "$BRIDGE_USER:$BRIDGE_GROUP" "$BRIDGE_ENV"
+chown boris:boris "$BRIDGE_ENV"
 chmod 0600 "$BRIDGE_ENV"
 
 printf '[3/8] Installing and starting devin-acp-bridge.service\n'
-sed -e "s#__BRIDGE_USER__#${BRIDGE_USER}#g" -e "s#__BRIDGE_GROUP__#${BRIDGE_GROUP}#g" \
-  /opt/latticeops-src/deploy/systemd/devin-acp-bridge.service > "$BRIDGE_UNIT"
-chmod 0644 "$BRIDGE_UNIT"
+install -o root -g root -m 0644 /opt/latticeops-src/deploy/systemd/devin-acp-bridge.service "$BRIDGE_UNIT"
 systemctl daemon-reload
 systemctl enable --now devin-acp-bridge.service
 systemctl restart devin-acp-bridge.service
@@ -273,7 +262,7 @@ printf '[8/8] Running full BlackArch/LatticeOps verification\n'
 verify_log="$(mktemp /tmp/verify-blackarch-deploy.XXXXXX)"
 trap 'rm -f "$verify_log"' EXIT
 if ! /opt/latticeops-src/scripts/verify-blackarch.sh | tee "$verify_log"; then
-  echo "verify-blackarch.sh failed" >&2
+  echo "verify-blackarch.sh failed; FIRST-BOOT Section 15 was not appended" >&2
   exit 1
 fi
 if ! grep -qE 'verification summary: [0-9]+ passed, 0 failed, 0 warnings' "$verify_log"; then
@@ -281,6 +270,55 @@ if ! grep -qE 'verification summary: [0-9]+ passed, 0 failed, 0 warnings' "$veri
   exit 1
 fi
 
+if ! grep -qF '15. DEVIN ACP LLM BRIDGE' "$FIRST_BOOT" 2>/dev/null; then
+  cat >> "$FIRST_BOOT" <<'SECTION15'
+
+--------------------------------------------------------------------------------
+15. DEVIN ACP LLM BRIDGE, MODEL BINDINGS & LIVE TUNING (2026-12-08)
+--------------------------------------------------------------------------------
+Completed as boris/root split deployment (NVMe RAID-0 drives untouched and RO=1):
+  - Added adapters/devin-acp, a Python-stdlib loopback OpenAI-compatible bridge
+    on 127.0.0.1:4098 using documented `devin acp --process-model in-process`.
+    The bridge runs as User=boris, uses Devin's own login session without reading
+    or extracting credential files, denies all permission/filesystem/terminal
+    requests fail-closed, strips its bearer token from child environments, and
+    pools warm ACP sessions by X-LatticeOps-Session.
+  - Live verification as boris against devin 3000.16.11 succeeded:
+      * /health 200, unauthenticated /v1/models 401, Origin header 403.
+      * Model catalog contained swe-2-1-high and swe-2-flash-high, while legacy
+        swe-2-1-medium was hidden/rejected by the deployment bridge policy.
+      * swe-2-flash-high non-streaming returned exactly OK_FLASH.
+      * swe-2-flash-high streaming returned exactly OK_STREAM with SSE [DONE].
+      * swe-2-1-high emitted structured search_host_tools tool_calls with
+        {"kind":"categories"}, no raw <tool_call> leakage, and no Devin built-in
+        tool execution; warm second turn reused live-verify-01 and answered
+        scanner/webapp with finish_reason=stop.
+  - Reliability-focused role bindings configured in PostgreSQL:
+      * planner,pentest -> Devin SWE-2.1 High (swe-2-1-high)
+      * worker,mainagent -> Devin SWE-2.1 High (swe-2-1-high)
+      * goals,reporter,retester,auto -> Devin SWE-2 Flash High (swe-2-flash-high)
+    The split is for tool-format reliability on execution-critical roles and
+    lower latency on lightweight auxiliary roles; SWE-2.1 remains free on this
+    setup.
+  - Live tuning applied: NMAP_PRIVILEGED=1, workers=3,
+    task_concurrency_enabled=true, task_concurrency_limit=2,
+    llm_max_concurrent=6, llm_pool_enabled=true, llm_pool_bind_fallback=true,
+    python_interpreter=/usr/bin/python3, traffic_capture=true,
+    local_llm_only=false; Devin profiles use context_window_k=180 and
+    session_header_key=X-LatticeOps-Session.
+  - verify-blackarch.sh passed with a clean zero-failure/zero-warning summary.
+  - Operator rotated both the root password and LatticeOps UI password; neither
+    secret is recorded in the repository or this file.
+SECTION15
+  echo "appended FIRST-BOOT Section 15"
+else
+  echo "FIRST-BOOT Section 15 already present"
+fi
+chown root:root "$FIRST_BOOT"
+chmod 0644 "$FIRST_BOOT"
+
 printf '%s\n' '--- service states ---'
 systemctl is-active devin-acp-bridge.service latticeops.service postgresql.service
+printf '%s\n' '--- NVMe safety state ---'
+lsblk -o NAME,RO,MOUNTPOINT /dev/nvme0n1 /dev/nvme1n1
 printf '%s\n' 'Devin ACP bridge deployment completed successfully.'

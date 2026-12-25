@@ -1,38 +1,8 @@
 import { z } from "zod";
 import { translator } from "./messages.js";
 
-function validationError(language, t) {
-  const english = z.locales.en().localeError;
-  return issue => {
-    // Preserve Zod's installed English wording without changing global settings.
-    if (language === "en") return english(issue);
-    switch (issue.code) {
-      case "invalid_type": {
-        const received = issue.input === null ? "null" : Array.isArray(issue.input) ? "array"
-          : typeof issue.input === "number" && Number.isNaN(issue.input) ? "NaN" : typeof issue.input;
-        return t("validation.invalid_type", { expected: issue.expected, received });
-      }
-      case "invalid_value":
-        return t("validation.invalid_value", { values: issue.values.map(value => JSON.stringify(value)).join("|") });
-      case "too_small":
-      case "too_big": {
-        const minimum = issue.code === "too_small";
-        const length = issue.origin === "string" || issue.origin === "array";
-        return t("validation." + issue.code + (length ? "_length" : ""), {
-          type: issue.origin, comparison: (minimum ? ">" : "<") + (issue.inclusive ? "=" : ""),
-          bound: minimum ? issue.minimum : issue.maximum,
-          unit: length ? t(issue.origin === "string" ? "validation.unit.characters" : "validation.unit.items") : "",
-        });
-      }
-      case "invalid_format":
-        return t("validation.invalid_format", { pattern: issue.pattern });
-      case "unrecognized_keys":
-        return t(issue.keys.length === 1 ? "validation.unrecognized_key" : "validation.unrecognized_keys",
-          { keys: issue.keys.map(key => JSON.stringify(key)).join(", ") });
-      default:
-        return t("validation.invalid_input");
-    }
-  };
+function validationError() {
+  return z.locales.en().localeError;
 }
 
 
@@ -40,7 +10,7 @@ const outputSchema = z.object({ data: z.unknown() });
 
 export function createTools(client) {
   const t = translator(client.config.language);
-  const error = validationError(client.config.language || "en", t);
+  const error = validationError();
   const id = z.string({ error }).regex(/^[1-9][0-9]*$/, { error }).max(19, { error }).describe(t("schema.id.description"));
   const page = z.number({ error }).int({ error }).min(1, { error }).max(100000, { error }).default(1);
   const limit = z.number({ error }).int({ error }).min(1, { error }).max(100, { error }).default(20);
@@ -82,6 +52,14 @@ export function createTools(client) {
         name: z.string({ error }).max(200, { error }).optional(), description: z.string({ error }).trim().min(1, { error }).max(10000, { error }),
         goal: z.string({ error }).trim().min(1, { error }).max(10000, { error }), timeout_seconds: z.number({ error }).int({ error }).min(1, { error }).max(86400, { error }).default(600),
         company_ids: z.array(z.number({ error }).int({ error }).positive({ error }).max(Number.MAX_SAFE_INTEGER, { error }), { error }).max(32, { error }).optional(),
+        task_kind: z.enum(["pentest", "reverse_engineering", "source_audit", "general"], { error }).optional(),
+        source_dir: z.string({ error }).trim().max(500, { error }).optional(),
+        constraints: z.array(z.strictObject({
+          kind: z.enum(["allow", "deny"], { error }).optional(),
+          type: z.enum(["allow", "deny"], { error }).optional(),
+          text: z.string({ error }).trim().min(1, { error }).max(2000, { error }),
+        }, { error }), { error }).max(64, { error }).optional(),
+        scope: z.array(z.string({ error }).trim().min(1, { error }).max(500, { error }), { error }).max(128, { error }).optional(),
       }, false, (args, signal) => client.request("/api/tasks", { method: "POST", body: args, signal })),
       tool("control_task", t("tools.control_task.title"), t("tools.control_task.description"), {
         task_id: id, action: z.enum(["pause", "resume"], { error }),

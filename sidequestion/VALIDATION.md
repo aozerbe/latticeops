@@ -1,7 +1,5 @@
 # `/btw` verification record
 
-English · [한국어](../docs/ko/sidequestion/VALIDATION.md) · [简体中文](../docs/zh-Hans/sidequestion/VALIDATION.md) · [繁體中文](../docs/zh-Hant/sidequestion/VALIDATION.md) · [日本語](../docs/ja/sidequestion/VALIDATION.md) · [Español](../docs/es/sidequestion/VALIDATION.md)
-
 Historical upstream record. Date: 2026-09-10. Branch: `codex/btw-side-question`. Baseline: `8dae851b9b622f2ff2631f332fde9719d0b16fba`. These are not new LatticeOps results.
 
 Used an isolated PostgreSQL test database and data directory. Real-model credentials were injected only into that environment, never source or this record. The product default model was unchanged. Go 1.26.3, norma v0.3.6, Next.js 16.2.9.
@@ -16,7 +14,7 @@ Model conversations, returned objects, engineering assertions and the Qwen revie
 | Summary/compaction requests do not overwrite; complete replies and terminal states publish; partial replies excluded | Passed | `TestCheckpointDeepCopyAndBoundaries`, `TestSnapshotExcludesPartialStreamAndSelectsPoolMember` |
 | Actual model-pool member identity | Passed | `TestSnapshotExcludesPartialStreamAndSelectsPoolMember` |
 | Tool pairing, 20-exchange replay, budget trimming and overflow errors | Passed | `TestBuildRequestCompactionToolPairingAndBudget` |
-| Main/side concurrency and bidirectional cancellation isolation | Passed | Blocking provider，`TestMainSideConcurrencyAndIndependentCancellation` |
+| Main/side concurrency and bidirectional cancellation isolation | Passed | Blocking provider, `TestMainSideConcurrencyAndIndependentCancellation` |
 | No tool execution, streaming/non-streaming, available usage on failure | Passed | `TestServiceNoToolsAndUsageOnFailure` |
 | Real norma ChatAgent + local Read tool; main transcript/activity isolation | Passed | `TestSideActualChatCheckpointToolResultAndTranscriptIsolation`, streaming and non-streaming subtests |
 | Persistence, pagination, idempotency, partial answers after restart | Passed | `TestSideHistoryIdempotencyPagingAndRecovery` |

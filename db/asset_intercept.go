@@ -15,9 +15,10 @@ type AssetInterceptRule struct {
 	Builtin bool   `json:"builtin"`
 	// Action applies only to task rules: 'block' blocks and 'allow' permits (allowlist).
 	// Global rules (asset_intercept_rules) omit this column; empty always means block.
-	Action    string    `json:"action,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Action          string    `json:"action,omitempty"`
+	EffectiveAction string    `json:"effective_action,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 const assetInterceptRuleCols = `id, enabled, kind, pattern, note, builtin, created_at, updated_at`
@@ -25,6 +26,12 @@ const assetInterceptRuleCols = `id, enabled, kind, pattern, note, builtin, creat
 func scanAssetInterceptRule(row interface{ Scan(...any) error }) (AssetInterceptRule, error) {
 	var r AssetInterceptRule
 	err := row.Scan(&r.ID, &r.Enabled, &r.Kind, &r.Pattern, &r.Note, &r.Builtin, &r.CreatedAt, &r.UpdatedAt)
+	if err == nil && r.Action == "" {
+		r.Action = "block"
+	}
+	if err == nil {
+		r.EffectiveAction = r.Action
+	}
 	return r, err
 }
 

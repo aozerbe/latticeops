@@ -60,6 +60,8 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // Planner heartbeat interval in seconds.
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // Asset-coverage flag, fixed at creation and enabled by default.
+	TaskKind             string                 `json:"task_kind"`
+	SourceDir            string                 `json:"source_dir"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -909,6 +911,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
+		TaskKind:        pt.TaskKind,
+		SourceDir:       pt.SourceDir,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
@@ -965,6 +969,9 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		return nil, err
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	if strings.TrimSpace(m.dir) != "" && t.ID != "" {
+		_ = os.MkdirAll(filepath.Join(m.dir, "tasks", t.ID), 0o755)
+	}
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1164,6 +1171,9 @@ func (m *Manager) LoadExisting() []*Task {
 			continue
 		}
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	if strings.TrimSpace(m.dir) != "" && t.ID != "" {
+		_ = os.MkdirAll(filepath.Join(m.dir, "tasks", t.ID), 0o755)
+	}
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}
@@ -1230,34 +1240,46 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 
 	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
 	var committedMode string
-	err = m.pg.QueryRow(`UPDATE tasks
-	SET status=$2,
-	    completed_at=CASE
-	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
-	        ELSE NULL
-	    END,
-	    paused=false,
-	    queued=$3,
-	    queued_at=CASE
-	        WHEN NOT $3 THEN NULL
-	        WHEN $5 AND queued THEN COALESCE(queued_at, now())
-	        ELSE now()
-	    END,
-	    queue_mode=CASE
-	        WHEN NOT $3 THEN ''
-	        WHEN ($5 AND queued AND queue_mode='bootstrap') OR $4='bootstrap' THEN 'bootstrap'
-	        ELSE 'resume'
-	    END,
-	    first_run_at=CASE
-	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
-	        ELSE first_run_at
-	    END,
-	    deadline_at=CASE
-	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
-	        ELSE deadline_at
-	    END
-	WHERE id=$1 AND deleted_at IS NULL AND status=$6
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
+	err = m.pg.QueryRow(`WITH updated AS (
+		UPDATE tasks
+		SET status=$2,
+		    completed_at=CASE
+		        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
+		        ELSE NULL
+		    END,
+		    paused=false,
+		    queued=$3,
+		    queued_at=CASE
+		        WHEN NOT $3 THEN NULL
+		        WHEN $5 AND queued THEN COALESCE(queued_at, now())
+		        ELSE now()
+		    END,
+		    queue_mode=CASE
+		        WHEN NOT $3 THEN ''
+		        WHEN ($5 AND queued AND queue_mode='bootstrap') OR $4='bootstrap' THEN 'bootstrap'
+		        ELSE 'resume'
+		    END,
+		    first_run_at=CASE
+		        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
+		        ELSE first_run_at
+		    END,
+		    deadline_at=CASE
+		        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
+		        ELSE deadline_at
+		    END
+		WHERE id=$1 AND deleted_at IS NULL AND status=$6
+		RETURNING exploration_id, queued_at, queue_mode, completed_at, first_run_at, deadline_at
+	), exp_sync AS (
+		UPDATE explorations e
+		   SET status = CASE
+		       WHEN $2 = 'done' THEN 'achieved'
+		       WHEN $2 IN ('failed','timeout') THEN 'failed'
+		       ELSE 'open'
+		   END
+		  FROM updated u
+		 WHERE e.id = u.exploration_id
+	)
+	SELECT queued_at, queue_mode, completed_at, first_run_at, deadline_at FROM updated`, n, status, queued, mode, preservePosition, expectedStatus).
 		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return locale.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)

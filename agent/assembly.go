@@ -48,6 +48,10 @@ type InjectedSkill struct {
 // until a user assigns a skill/MCP to the agent in the UI.
 var ToolAugment func(ctx context.Context, agentKey string) (extra []actool.CoreTool, def DeferredInfo, cleanup func())
 
+// WrapTool, if set, wraps every session tool (including SDK-injected tools such
+// as WebFetch and web_search) right before the session registry is built.
+var WrapTool func(actool.CoreTool) actool.CoreTool
+
 // AugmentTools returns base plus the agent's visible skill/MCP tools, the
 // DeferredInfo, and a cleanup func the caller must defer (closes MCP clients).
 // Built-in base tools remain in code and are not filtered for visibility.

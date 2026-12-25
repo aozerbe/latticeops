@@ -22,6 +22,7 @@ GO_VERSION=1.26.3
 GO_SHA256=2b2cfc7148493da5e73981bffbf3353af381d5f93e789c82c79aff64962eb556
 GO_PREFIX=/opt/go
 LATTICEOPS_ENV=/etc/latticeops/latticeops.env
+FIRST_BOOT=/root/FIRST-BOOT.txt
 tmp_node=""
 tmp_go=""
 tmp_build_dir=""
@@ -47,7 +48,7 @@ dry run: would configure full BlackArch LatticeOps enrichment from $REPO_ROOT
   3. prepend /opt/node22/bin to PATH in $LATTICEOPS_ENV
   4. sync repository, rebuild/install the LatticeOps binary, install the systemd unit, apply file capabilities, and enable capture/mDNS support
   5. configure browser and blackarch-intel MCP servers, visibility, skills, shell tool hints, and interactive agents in PostgreSQL
-  6. restart LatticeOps, verify health/NoNewPrivs/MCP/PATH, and run verify-blackarch.sh
+  6. restart LatticeOps, verify health/NoNewPrivs/MCP/PATH, run verify-blackarch.sh, append FIRST-BOOT Section 16, and check NVMe read-only state
 INFO
   exit 0
 fi
@@ -376,7 +377,7 @@ SQL
 
 verify_log="$(mktemp /tmp/verify-blackarch-full.XXXXXX)"
 if ! /opt/latticeops-src/scripts/verify-blackarch.sh | tee "$verify_log"; then
-  echo "verify-blackarch.sh failed" >&2
+  echo "verify-blackarch.sh failed; FIRST-BOOT Section 16 was not appended" >&2
   exit 1
 fi
 if ! grep -qE 'verification summary: [0-9]+ passed, 0 failed, 0 warnings' "$verify_log"; then
@@ -384,6 +385,44 @@ if ! grep -qE 'verification summary: [0-9]+ passed, 0 failed, 0 warnings' "$veri
   exit 1
 fi
 
+if ! grep -qF '16. FULL BLACKARCH AGENTS/MCPS/TOOLS/SKILLS' "$FIRST_BOOT" 2>/dev/null; then
+  cat >> "$FIRST_BOOT" <<'SECTION16'
+
+--------------------------------------------------------------------------------
+16. FULL BLACKARCH AGENTS/MCPS/TOOLS/SKILLS & NODE 22 UNBLOCK (2026-12-08)
+--------------------------------------------------------------------------------
+Completed full local BlackArch enrichment (NVMe RAID-0 drives untouched and RO=1):
+  - Added blackarch-intel MCP, a read-only stdio adapter exposing
+    blackarch_searchsploit, blackarch_nuclei_templates, blackarch_wordlists,
+    and blackarch_net_interfaces. It uses no shell=True, rejects flag injection
+    and path traversal, and never executes exploits or vulnerability templates.
+  - Installed isolated Node.js v22.23.5 in /opt/node22 with SHA256 verification
+    and working @playwright/cli + @playwright/mcp, unblocking browser MCP and
+    playwright-cli without upgrading the pinned 2023 system Node v19.8.1.
+  - Installed isolated Go 1.26.3 in /opt/go with pinned SHA256 verification,
+    rebuilt the LatticeOps binary, and installed a systemd unit that preserves
+    scanner file capabilities (NoNewPrivs=0). Added the service user to the
+    wireshark group when present and enabled avahi-daemon for mDNS discovery.
+  - Enabled browser MCP (headless system Chromium through the capture proxy) and
+    blackarch-intel MCP; bound MCPs and shipped skills to planner/worker/pentest/
+    retester/mainagent/auto according to role.
+  - Added lan-recon and enriched blackarch-toolkit with LAN reconnaissance,
+    service fingerprinting, safe template selection, wordlist/exploit discovery,
+    anti-disruption guardrails, and NMAP_PRIVILEGED capability notes.
+  - Added netdiscover to capability provisioning and expanded Tier-1 shell hints
+    for 28 installed BlackArch tools. Enabled interactive_shell for the six
+    primary agent roles. No users, passwords, or authentication tables touched.
+  - verify-blackarch.sh passed cleanly with zero failures and zero warnings.
+SECTION16
+  echo "appended FIRST-BOOT Section 16"
+else
+  echo "FIRST-BOOT Section 16 already present"
+fi
+chown root:root "$FIRST_BOOT"
+chmod 0644 "$FIRST_BOOT"
+
 printf '%s\n' '--- service states ---'
 systemctl is-active devin-acp-bridge.service latticeops.service postgresql.service 2>/dev/null || systemctl is-active latticeops.service postgresql.service
+printf '%s\n' '--- NVMe safety state ---'
+lsblk -o NAME,RO,MOUNTPOINT /dev/nvme0n1 /dev/nvme1n1
 printf '%s\n' 'Full BlackArch LatticeOps enrichment completed successfully.'

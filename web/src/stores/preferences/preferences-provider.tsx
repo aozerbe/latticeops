@@ -1,10 +1,9 @@
 "use client";
-import { useI18n } from "@/i18n";
-
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 
 import { type StoreApi, useStore } from "zustand";
 
+import { useI18n } from "@/i18n";
 import { type FontKey, fontRegistry } from "@/lib/fonts/registry";
 import {
   CONTENT_LAYOUT_VALUES,
@@ -26,13 +25,19 @@ function getSafeValue<T extends string>(raw: string | null, allowed: readonly T[
   return allowed.includes(raw as T) ? (raw as T) : undefined;
 }
 
+function filterDefinedDomState(domState: Partial<PreferencesState>): Partial<PreferencesState> {
+  return Object.fromEntries(
+    Object.entries(domState).filter(([, value]) => value !== undefined),
+  ) as Partial<PreferencesState>;
+}
+
 function readDomState(): Partial<PreferencesState> {
   const root = document.documentElement;
 
   const themeModeAttr = getSafeValue(root.getAttribute("data-theme-mode"), THEME_MODE_VALUES);
   const resolvedMode = root.classList.contains("dark") ? "dark" : "light";
 
-  return {
+  return filterDefinedDomState({
     themeMode: themeModeAttr ?? resolvedMode,
     resolvedThemeMode: resolvedMode,
     themePreset: getSafeValue(root.getAttribute("data-theme-preset"), THEME_PRESET_VALUES),
@@ -41,7 +46,7 @@ function readDomState(): Partial<PreferencesState> {
     navbarStyle: getSafeValue(root.getAttribute("data-navbar-style"), NAVBAR_STYLE_VALUES),
     sidebarVariant: getSafeValue(root.getAttribute("data-sidebar-variant"), SIDEBAR_VARIANT_VALUES),
     sidebarCollapsible: getSafeValue(root.getAttribute("data-sidebar-collapsible"), SIDEBAR_COLLAPSIBLE_VALUES),
-  };
+  });
 }
 
 export const PreferencesStoreProvider = ({

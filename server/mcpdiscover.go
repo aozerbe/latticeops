@@ -2,15 +2,46 @@ package server
 
 import (
 	"context"
-	"github.com/aozerbe/latticeops/locale"
+	"fmt"
 	"log"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/aozerbe/latticeops/db"
+	"github.com/aozerbe/latticeops/locale"
 	"github.com/aozerbe/latticeops/mcphttp"
 )
+
+// validateMCPServer verifies required fields for an MCP server configuration.
+func validateMCPServer(m *db.MCPServer) error {
+	if m == nil {
+		return fmt.Errorf("mcp server config is required")
+	}
+	if strings.TrimSpace(m.Name) == "" {
+		return fmt.Errorf("name is required")
+	}
+	switch strings.TrimSpace(m.Transport) {
+	case "stdio":
+		if strings.TrimSpace(m.Command) == "" {
+			return fmt.Errorf("stdio transport requires a command")
+		}
+	case "http", "sse":
+		rawURL := strings.TrimSpace(m.URL)
+		if rawURL == "" {
+			return fmt.Errorf("%s transport requires a URL", m.Transport)
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			return fmt.Errorf("url must be a valid http:// or https:// URL")
+		}
+	default:
+		return fmt.Errorf("transport must be stdio, http, or sse")
+	}
+	return nil
+}
 
 // mcpClient is the shared surface of a connected MCP server (stdio, Streamable HTTP,
 // or legacy SSE),
@@ -47,13 +78,16 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
+	start := time.Now()
 	cl, err := connectMCP(ctx, m)
 	if err != nil {
+		s.mcpPool().RecordDiag(m.ID, err, time.Since(start))
 		return err
 	}
 	defer cl.Close()
 	ts, err := cl.Tools(ctx)
 	if err != nil {
+		s.mcpPool().RecordDiag(m.ID, err, time.Since(start))
 		return err
 	}
 	tools := make([]db.MCPTool, 0, len(ts))
@@ -61,8 +95,10 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 		tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})
 	}
 	if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
+		s.mcpPool().RecordDiag(m.ID, err, time.Since(start))
 		return err
 	}
+	s.mcpPool().RecordDiag(m.ID, nil, time.Since(start))
 	log.Printf(locale.Text(locale.ServerDefault(), "[mcp] %s discovered and cached %d tools"), m.Name, len(tools))
 	return nil
 }

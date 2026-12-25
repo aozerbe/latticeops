@@ -15,8 +15,6 @@ import {
 } from "@/components/ui/sidebar";
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { useI18n } from "@/i18n";
-import { LanguageSelector } from "@/i18n/language-selector";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
@@ -25,7 +23,6 @@ import { NavUser } from "./nav-user";
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   "use no memo";
-  const { locale: swLocale } = useI18n();
   const currentUser = useCurrentUser();
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((s) => ({
@@ -40,14 +37,32 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
 
   return (
     <Sidebar {...props} variant={variant} collapsible={collapsible}>
-      <SidebarHeader>
+      <SidebarHeader className="border-b border-sidebar-border/70 pb-2">
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton asChild>
+            <SidebarMenuButton
+              asChild
+              size="lg"
+              className="group/brand hover:bg-cyan-500/10 data-[active=true]:bg-cyan-500/10"
+            >
               <Link prefetch={false} href="/function/tasks">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src="/latticeops.svg" alt="LatticeOps" width={40} height={40} className="shrink-0" />
-                <span className="font-semibold text-base">{APP_CONFIG.name}</span>
+                <img
+                  src="/latticeops.svg"
+                  alt="LatticeOps"
+                  width={32}
+                  height={32}
+                  className="size-8 shrink-0 rounded-md"
+                />
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5 leading-none group-data-[collapsible=icon]:hidden">
+                  <span className="flex items-center gap-1 truncate font-mono font-bold text-cyan-600 text-xs tracking-wider dark:text-cyan-400">
+                    <span className="text-cyan-500">&gt;_</span>
+                    <span>[LATTICEOPS]</span>
+                  </span>
+                  <span className="truncate font-mono text-[10px] text-muted-foreground">
+                    v{APP_CONFIG.version} · ops
+                  </span>
+                </div>
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>
@@ -55,13 +70,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       </SidebarHeader>
       <SidebarContent>
         <NavMain items={sidebarItems} />
-        {/* <NavDocuments items={data.documents} /> */}
-        {/* <NavSecondary items={data.navSecondary} className="mt-auto" /> */}
       </SidebarContent>
-      <SidebarFooter>
-        <div className="group-data-[collapsible=icon]:hidden">
-          <LanguageSelector />
-        </div>
+      <SidebarFooter className="border-t border-sidebar-border/70 pt-2">
         <NavUser user={currentUser} />
       </SidebarFooter>
     </Sidebar>

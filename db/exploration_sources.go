@@ -208,9 +208,20 @@ func (s *ExplorationStore) FindingIntentsWithSources() (map[int64]int64, error) 
 // ActivityTraceWithSources returns a work trace when its intent belongs to the
 // current exploration or a direct source. It never searches indirect sources.
 func (s *ExplorationStore) ActivityTraceWithSources(nodeID int64, limit int) ([]Activity, error) {
-	acts, err := s.ActivityTrace(nodeID, limit)
+	return s.ActivityTraceWindowWithSources(nodeID, limit, 0, false)
+}
+
+// ActivityTraceWindowWithSources returns a head/tail window of a work trace in
+// chronological order across this exploration or a direct source.
+func (s *ExplorationStore) ActivityTraceWindowWithSources(nodeID int64, limit, offset int, fromTail bool) ([]Activity, error) {
+	acts, err := s.ActivityTraceWindow(nodeID, limit, offset, fromTail)
 	if err != nil || len(acts) > 0 {
 		return acts, err
+	}
+	if node, nodeErr := s.GetNode(nodeID); nodeErr != nil {
+		return nil, nodeErr
+	} else if node != nil {
+		return []Activity{}, nil
 	}
 	sources, err := s.DirectSourceStores()
 	if err != nil {
@@ -224,7 +235,7 @@ func (s *ExplorationStore) ActivityTraceWithSources(nodeID int64, limit int) ([]
 		if node == nil || node.Kind != KindIntent {
 			continue
 		}
-		acts, err = source.Store.ActivityTraceForTerminalIntent(nodeID, limit)
+		acts, err = source.Store.ActivityTraceWindowForTerminalIntent(nodeID, limit, offset, fromTail)
 		if err != nil {
 			return nil, err
 		}

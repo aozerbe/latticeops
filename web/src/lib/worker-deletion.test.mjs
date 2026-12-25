@@ -1,17 +1,22 @@
+import ts from "typescript";
+
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
-import ts from "typescript";
 
 // Exercise the actual row predicate without adding a component test framework.
-const source = fs.readFileSync(new URL("../app/(main)/function/tasks/detail/_tabs/sessions-tab.tsx", import.meta.url), "utf8");
+const source = fs.readFileSync(
+  new URL("../app/(main)/function/tasks/detail/_tabs/sessions-tab.tsx", import.meta.url),
+  "utf8",
+);
 const ast = ts.createSourceFile("sessions-tab.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const sessionItem = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "SessionItem");
 let predicate;
 function visit(node) {
-  if (ts.isVariableDeclaration(node) && node.name.getText(ast) === "cancellable") predicate = node.initializer.getText(ast);
+  if (ts.isVariableDeclaration(node) && node.name.getText(ast) === "cancellable")
+    predicate = node.initializer.getText(ast);
   ts.forEachChild(node, visit);
 }
 assert.ok(sessionItem, "SessionItem exists");
@@ -36,7 +41,8 @@ test("worker delete action accepts active and finished sessions, excluding inher
 // only for terminal states, so only a finished worker's output is described as withdrawn.
 let withdrawsOutputSource;
 for (const node of ast.statements) {
-  if (ts.isFunctionDeclaration(node) && node.name?.text === "withdrawsOutput") withdrawsOutputSource = node.getText(ast);
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "withdrawsOutput")
+    withdrawsOutputSource = node.getText(ast);
 }
 assert.ok(withdrawsOutputSource, "sessions-tab defines withdrawsOutput");
 const withdrawsOutput = vm.runInNewContext(
@@ -61,7 +67,9 @@ const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     const url = specifier.startsWith("@/")
       ? new URL(`../${specifier.slice(2)}`, import.meta.url)
-      : specifier.startsWith(".") ? new URL(specifier, context.parentURL) : null;
+      : specifier.startsWith(".")
+        ? new URL(specifier, context.parentURL)
+        : null;
     if (url && !/\.[a-z]+$/i.test(url.pathname)) {
       for (const suffix of [".ts", "/index.ts"]) {
         const candidate = new URL(url.href + suffix);
@@ -84,7 +92,11 @@ test("demo deletion accepts every active and finished state in both modes and re
       for (const mode of ["soft", "hard"]) {
         Object.assign(worker, original, { state });
         const index = intents.indexOf(worker);
-        const result = await mockHandle("POST", `/tasks/test/intents/${worker.id}/control`, JSON.stringify({ action: "cancel", reason: "Unreliable output", mode }));
+        const result = await mockHandle(
+          "POST",
+          `/tasks/test/intents/${worker.id}/control`,
+          JSON.stringify({ action: "cancel", reason: "Unreliable output", mode }),
+        );
         if (mode === "soft") {
           assert.equal(result.state, "deleted");
           assert.equal(worker.delete_reason, "Unreliable output");
@@ -96,9 +108,18 @@ test("demo deletion accepts every active and finished state in both modes and re
         }
       }
     }
-    for (const [state, inherited] of [["done", true], ["deleted", false]]) {
+    for (const [state, inherited] of [
+      ["done", true],
+      ["deleted", false],
+    ]) {
       Object.assign(worker, original, { state, inherited });
-      await assert.rejects(mockHandle("POST", `/tasks/test/intents/${worker.id}/control`, JSON.stringify({ action: "cancel", reason: "Unreliable output", mode: "hard" })));
+      await assert.rejects(
+        mockHandle(
+          "POST",
+          `/tasks/test/intents/${worker.id}/control`,
+          JSON.stringify({ action: "cancel", reason: "Unreliable output", mode: "hard" }),
+        ),
+      );
     }
   } finally {
     Object.assign(worker, original);

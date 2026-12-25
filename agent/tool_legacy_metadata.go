@@ -1,5 +1,10 @@
 package agent
 
+import (
+	"crypto/sha256"
+	"encoding/hex"
+)
+
 // Exact upstream 160fe13 stock description hashes, keyed by tool and schema path.
 // These identify untouched defaults without storing or translating user content.
 var legacyToolMetadataHashes = map[string]map[string]string{
@@ -56,27 +61,96 @@ var legacyToolMetadataHashes = map[string]map[string]string{
 	"update_skill_file":            {"description": "c9c09017e8049d928603dbbfbfc66078d64ef5889368d4f96eb954d86fb6d994", "schema/properties/content/description": "b3e4ee5381ed986532f7c6b580e2a26d9d5b4c744757ce65891ae6672fb04ae8", "schema/properties/file/description": "57aae6e9fe8d433145a091ecbced927608d9fe3e703514d7a36274005e617b33", "schema/properties/name/description": "75ff03de86ae228ba58fecf7007b1b55f8acbb296b737df7821628bfd4b5545b"},
 }
 
-// Exact pre-tightening add_intent stock metadata hashes in every shipped
-// locale. Persisted localized stock rows are recognized as stock (not user
-// edits) and therefore receive the smaller-batch wording in the caller's
-// current language. legacyToolMetadataHashes retains the older upstream hashes.
+// Exact pre-tightening English add_intent stock metadata hashes. Persisted stock
+// rows are recognized as stock (not user edits) and therefore receive the
+// smaller-batch wording. legacyToolMetadataHashes retains older upstream hashes.
 var legacyLocaleToolMetadataHashes = map[string]map[string][]string{
 	"add_intent": {
 		"description": {
 			"43cdd639848dda6afe846d8d2a567551c818a6eb4fe8d8e722b65cda7e5e3a3f", // en
-			"4c5262f3774560f1abd64a48b0fee1a60414e41ba9f785b39f5282187f7181b4", // ko
-			"6754abb7254a6a7ec1cf980f00a768d384d473f84d4c90b1e0446963c0a92767", // zh-Hans
-			"9dcf3e404b4c2de5e868b027dde2b34f1d23e8b1075f896842da3df1fb9d4f04", // zh-Hant
-			"b05a4c4ba35fcef85432afa596a34d406ad41b691ec570b0830be922e5d033ed", // ja
-			"7e9bfd87c802efa6f6aeb1f8c61af37643084dd7aba498c50e737a72247c57b7", // es
 		},
 		"schema/properties/intents/description": {
 			"307b4e86cd746bd093074f5f46cd226d20fae427dece88d451d21605864c0e9d", // en
-			"7fabe0364905d3e2cbdf6b3a4bf1e94ba52fdcb7053d18a2627f122f1caa0224", // ko
-			"ad103eeedb2328ccd7acbc1432535869429ff4bc990d58f30c4f44ead955b929", // zh-Hans
-			"f74c7dc60a89d396aa4addafd284ad72a93efa6a493c5e47c16f2ab93cdd5cc7", // zh-Hant
-			"09104aab78ae75ee1e07662af7ffd85453f3b8fc6f49ab2088558eea854adc8e", // ja
-			"4c24b92a5954d58e8ba88fb1e7db834f5d5b0aef66a5c1342fde0a283ef182b4", // es
 		},
 	},
+}
+
+// priorStockDescriptionHashes records SHA-256 digests of the untouched 4f15d20
+// stock tool descriptions (plus known pre-4f15d20 stock strings) so
+// RefreshToolDefaults can upgrade untouched stock rows without clobbering
+// operator-customized descriptions.
+var priorStockDescriptionHashes = map[string][]string{
+	"add_company_scope":            {"959e9aec27cd88a1d90afbcd9e7de0b20234f207db579c6861b8f457b30d3649"},
+	"add_hint":                     {"681dd1931fe1dfa1ee7c86ff7dd1468a531bce41ea0900f3d86af57e93428705"},
+	"add_intent":                   {"879703c901b194e57aabb9d9e508813f3d29ac5c2a6b59377425e89f1d38c648"},
+	"add_task_hint":                {"6fc2938c621b1309f0fa14acb2a8166fce54645408e70186b431facf5e3fc05f"},
+	"add_task_scope":               {"525f22212cd20c5cfcdc438b89668038e674cd543991734ca0c7d40cfdf639e7"},
+	"bind_finding_traffic":         {"a53967104ea46c0bf57ba9d3e18086224a4fc9571bb3d07b26cfaf5b42aea778"},
+	"create_custom_tool":           {"c0a8e973be46c36ee829808e9c23cf1e210c1f17806eafe1434c9b5cd038a792"},
+	"create_mcp":                   {"127a2655d2fdec56b359baf54f01150d682ff9c8fe477151e6b8f0b4db479619"},
+	"create_skill":                 {"7902744c33e19d2e8f129fdf097b672f1be91894f7616cafc3230bcfcab604f4"},
+	"delete_assets_by_host":        {"42b7f8301ed7f7bc2c1cad0833a21baed36979d664cc2b24e97bc08f338aea44"},
+	"expand_digest":                {"11aa4e31c9d287595c3c4faf2082b4fc9c62b86c18ef39ff42aec5f49199222d"},
+	"get_finding_retest_context":   {"3c854fddcf4b6c5bc4a2c884d65a1fefae6315b78e3b6924da99aa26bc241f67"},
+	"get_finding_traffic":          {"7b1456652bca48873bd4c53b08a01c558b823b323b8cc556e89765e609c35421"},
+	"get_task_graph":               {"0dfd9f6548167e14d735a9a288a390de33206deaefd05c36e6a3387763246021"},
+	"get_task_node_detail":         {"0a2d0cafa139bb1736f43209b9dc204e785716deee1e63b4cc0a0c64114a328b"},
+	"get_task_worker_trace":        {"ece28f95a0f54302853feac5033367f6afbb21e1831526b7761ca19c75f43486"},
+	"get_worker_output":            {"097aa434da0db928deb69380a9f8fdd6b559d567481b8b9ed80041924baa93d9"},
+	"get_worker_trace":             {"01133f088a83017a7e0822451d28017fe1a35c2cb3f3e3215d0c80f011197e56"},
+	"goal_met":                     {"584be509535a4540e8a79a68c4d4b450dbb85a444692b674462a7327a291675e"},
+	"graph_overview":               {"03943e9d5c842ccec947fb8d6839c724b4a9000c91b5cdb95d92a68627669947"},
+	"insert_assets":                {"0b6e3aee649e74128bf52ef6049490f87afd848ea2c2b22c72a249b08a66c763"},
+	"kill_work":                    {"b1ab5cb2c7d9b352e0b065e734373462cd21b4e13dc23fd591f67354483832c5"},
+	"list_assets":                  {"7eebfdca70af5e2ade7d82f22fae8a44028f1c56662f93b4d749a012765154b0"},
+	"list_companies":               {"536dc332faabaf041b4aa3ec8a709c3ccc0595413cfb2fd059769ee192691f69"},
+	"list_facts":                   {"952c3306689621f3f89294ecb30cc2749b6184e3d4b2de78887d765b57412a66"},
+	"list_findings":                {"ddfe567cbba8aa6e33dde000f35937f8b03b1540371f4eab9cf1af8173ab89b9"},
+	"list_goals":                   {"c2e16fc78d09a3a61048b60cd89ee817bfd9f0287d68dd848c28d2d59b041bdd"},
+	"list_llm_profiles":            {"8615171d19c2b38fd1eb173522bc3993dff621b5574f952188fd774a6564a185"},
+	"list_task_findings":           {"35d1d9fa4d6171ee00b5cc56bc7929cd8d4bf7f86d78d29a3e42387c3a6320af"},
+	"list_task_worker_traces":      {"3bbeac2afaa937ca60bec76133f0dfb51078edd5891aef81834e748b9a776025"},
+	"list_tasks":                   {"c83e38ee55ddf4efd1bb146b1f88ecc36be896e0181e99b669d0e5a6e0e30281"},
+	"list_untested_assets":         {"0e00f3b38ff9ad62de780c758e35d5322a0073450a8289dc01ad55680094017e"},
+	"node_detail":                  {"7288fa793f7bfc883813235fba856b37aea7db79450f7e71629875af732dda2d"},
+	"pause_task":                   {"2f81e7bd77c18f739d62909e765e5acbbf9205e279d48f793458b167f3f08827"},
+	"prove_goal":                   {"804765c463ccbd00dc1194694d6cb376792563cd505c9f13efb92b2be10623fe"},
+	"record_fact":                  {"113e82fd04bee814724cc7f267e35bececa3feb9fb0774739b620249f3f2c47c"},
+	"record_finding_retest_result": {"389182c930928a8078edd8c56482ff6d957f56f77790dec5d37771487cf9cf87"},
+	"report_finding":               {"038630fe87baf448aaa0a53dd9a7fd732ba76d77f40b4164834e91eef87f08c7"},
+	"search_all_worker_traces":     {"bcf221081c451b00c9a530f7732f98d5b69f6c3f20afc2c01cd7db7be47da049"},
+	"search_host_tools":            {"c807df5ca661c495671d57d1d026e1cb583f4f2b2c67832c5bd8811b804348d0"},
+	"search_task_worker_traces":    {"7588b9c7a66bc1286482df47d6ad680ea84b69978ce1afb8df47af393340a9ca"},
+	"set_constraints":              {"e239a1f7d4e228b1cf69fca7fb4d9a4c78489b02be73d5557a78719a0397ba2c"},
+	"set_goals":                    {"d4602faf5f67765a617cbb688ccb36d2b6d94fa8fa2a285400493762a8c65994"},
+	"spawn_task":                   {"8bf188e2607a8376d9cb08ad4826ed7207a8a77be5741667fde3f262871e8025"},
+	"steer_work":                   {"e88ef33696e44651c37dccec32e61dd5017cbcf3260f0fb3c1544b2eca1bb768"},
+	"traffic_blob":                 {"45628a316fd985ba1e4d0cd64a751770f78c4f40d1aeeb1b103dd5c207aa4d72"},
+	"traffic_get":                  {"ce9bfe4e5fc7096cae670c9ab7fb3ad52c4613a5763654c08d0bc50be10dec95"},
+	"traffic_search":               {"312bab1519286067e21c75c56d5eb153a36cceb92452e3bcc0447f3071696e04", "ac9b2941265d8daa410ca52cf00e0246fdb3c131552b0f0874cb6b63b2d7266f"},
+	"update_custom_tool":           {"d118ee2552a1aa52a72dd9bf06e13bfaab05a549834bab4a6b4bd6373e1cdb5f"},
+	"update_finding_report":        {"2ef0a3eb5e656d29f9d4548dd7c8e035e448010a79c1eb3f4cf4ecd33a45e019"},
+	"update_mcp":                   {"ced4650ac8001de9ef0f0c759d8e602504941de7305de50c8adaa1e9e3b25c3e"},
+	"update_skill_file":            {"2f65e86b4bcb5c8d3850b297a45c9101b5d4fce3bfa949238cb928fe0c9b3080"},
+}
+
+// IsPriorStockDescription reports whether desc exactly matches any registered
+// prior-stock description for key (used by db.RefreshToolDefaults).
+func IsPriorStockDescription(key, desc string) bool {
+	sum := sha256.Sum256([]byte(desc))
+	digest := hex.EncodeToString(sum[:])
+	for _, want := range priorStockDescriptionHashes[key] {
+		if digest == want {
+			return true
+		}
+	}
+	if legacy := legacyToolMetadataHashes[key]["description"]; legacy != "" && digest == legacy {
+		return true
+	}
+	for _, want := range legacyLocaleToolMetadataHashes[key]["description"] {
+		if digest == want {
+			return true
+		}
+	}
+	return false
 }

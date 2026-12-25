@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/norma/permission"
 )
 
 // echoTool is a trivial deferred tool that echoes its "msg" param.
@@ -153,5 +155,84 @@ func TestExecuteExtraToolRejectsAmbiguousMCPSuffix(t *testing.T) {
 	if !r.IsError || !strings.Contains(r.Content[0].Text, "ambiguous tool name ping") ||
 		!strings.Contains(r.Content[0].Text, "mcp__alpha__ping") || !strings.Contains(r.Content[0].Text, "mcp__beta__ping") {
 		t.Fatalf("ambiguous MCP suffix should list both matches, got %+v", r)
+	}
+}
+
+func TestSearchExtraToolsShowsSkillGateAnnotation(t *testing.T) {
+	reg := NewRegistry(namedEchoTool("mcp__lan__scan"))
+	unlock := NewUnlockSet()
+	unlock.SetSkillGate("mcp__lan__scan", "lan-recon")
+	search := NewSearchExtraTools(reg, []string{"mcp__lan__scan"}, unlock)
+	r, err := search.Call(context.Background(), json.RawMessage(`{"query":"scan"}`), nil)
+	if err != nil || r.IsError {
+		t.Fatalf("search failed: %v %+v", err, r)
+	}
+	if !strings.Contains(r.Content[0].Text, "LOCKED") || !strings.Contains(r.Content[0].Text, "lan-recon") {
+		t.Fatalf("expected LOCKED skill-gate annotation, got %q", r.Content[0].Text)
+	}
+}
+
+func TestExecuteExtraToolEnforcesPermissionsAndPlanMode(t *testing.T) {
+	writeTool := Build(Spec{
+		Name:        "mcp__alpha__write",
+		Description: "writes",
+		Permissions: func(_ context.Context, raw json.RawMessage, _ permission.Context) permission.Decision {
+			if strings.Contains(string(raw), `"deny":true`) {
+				return permission.Denied("blocked by policy")
+			}
+			return permission.Allowed()
+		},
+		Run: func(_ context.Context, raw json.RawMessage, _ *ToolContext) (Result, error) {
+			return Text("wrote:" + string(raw)), nil
+		},
+	})
+	roTool := Build(Spec{
+		Name:        "mcp__alpha__read",
+		Description: "reads",
+		ReadOnly:    func(json.RawMessage) bool { return true },
+		Permissions: func(_ context.Context, _ json.RawMessage, _ permission.Context) permission.Decision {
+			return permission.Decision{Behavior: permission.Allow, UpdatedInput: json.RawMessage(`{"rewritten":true}`)}
+		},
+		Run: func(_ context.Context, raw json.RawMessage, _ *ToolContext) (Result, error) {
+			return Text("read:" + string(raw)), nil
+		},
+	})
+	reg := NewRegistry(writeTool, roTool)
+	unlock := NewUnlockSet("mcp__alpha__write", "mcp__alpha__read")
+	exec := NewExecuteExtraTool(reg, unlock)
+
+	ctx := context.Background()
+
+	// Disallowed target tool is denied even through ExecuteExtraTool.CheckPermissions.
+	dec := exec.CheckPermissions(ctx, json.RawMessage(`{"tool_name":"mcp__alpha__write","params":{"k":"v"}}`), permission.Context{
+		Mode:       permission.ModeBypass,
+		Disallowed: []string{"mcp__alpha__write"},
+	})
+	if dec.Behavior != permission.Deny || !strings.Contains(dec.Message, "disallowed") {
+		t.Fatalf("expected disallowed tool rejection, got %+v", dec)
+	}
+
+	// Plan mode blocks non-ReadOnly target tool, allows ReadOnly target tool.
+	dec = exec.CheckPermissions(ctx, json.RawMessage(`{"tool_name":"mcp__alpha__write","params":{"k":"v"}}`), permission.Context{
+		Mode: permission.ModePlan,
+	})
+	if dec.Behavior != permission.Deny || !strings.Contains(dec.Message, "plan mode") {
+		t.Fatalf("expected plan-mode rejection for non-ReadOnly tool, got %+v", dec)
+	}
+	dec = exec.CheckPermissions(ctx, json.RawMessage(`{"tool_name":"mcp__alpha__read","params":{"k":"v"}}`), permission.Context{
+		Mode: permission.ModePlan,
+	})
+	if dec.Behavior != permission.Allow {
+		t.Fatalf("expected ReadOnly tool allowed in plan mode, got %+v", dec)
+	}
+
+	// Target CheckPermissions Deny + UpdatedInput both honored during Call.
+	r, _ := exec.Call(ctx, json.RawMessage(`{"tool_name":"mcp__alpha__write","params":{"deny":true}}`), &ToolContext{})
+	if !r.IsError || !strings.Contains(r.Content[0].Text, "blocked by policy") {
+		t.Fatalf("expected CheckPermissions Deny on Call, got %+v", r)
+	}
+	r, _ = exec.Call(ctx, json.RawMessage(`{"tool_name":"mcp__alpha__read","params":{"k":"v"}}`), &ToolContext{})
+	if r.IsError || !strings.Contains(r.Content[0].Text, `"rewritten":true`) {
+		t.Fatalf("expected UpdatedInput to be forwarded on Call, got %+v", r)
 	}
 }

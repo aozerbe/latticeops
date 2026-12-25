@@ -5,7 +5,7 @@ import (
 	"github.com/aozerbe/latticeops/locale"
 )
 
-// Localize exact stock metadata on a response copy; edited values remain verbatim.
+// Normalize exact stock metadata on a response copy; edited values remain verbatim.
 func localizeSeededAgentMetadata(a *db.Agent, lang locale.Lang) {
 	if a.Key == "reporter" {
 		if isStockMetadataText(a.Name, "Report writer") || a.Name == "\u62a5\u544a\u64b0\u5199" {
@@ -26,10 +26,5 @@ func localizeSeededAgentMetadata(a *db.Agent, lang locale.Lang) {
 }
 
 func isStockMetadataText(text, english string) bool {
-	for _, lang := range locale.Languages() {
-		if text == locale.Text(lang, english) {
-			return true
-		}
-	}
-	return false
+	return text == english
 }

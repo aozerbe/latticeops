@@ -38,7 +38,8 @@ func (s *Server) toolSearchHostTools(langs ...locale.Lang) actool.CoreTool {
 		},
 	})
 	return roTool("search_host_tools",
-		"Search locally installed security tools, BlackArch categories, wordlists, and raw-socket capabilities. Use this before choosing scanner commands or wordlist paths on the host.",
+		"Search locally installed security tools, BlackArch categories, wordlists, and raw-socket capabilities. Use this before choosing scanner commands or wordlist paths on the host.\n"+
+			"Usage:\n1) Call to check available binaries, wordlists, or capabilities before running Bash scans.\n2) Example: {\"query\":\"gobuster\",\"kind\":\"tools\",\"limit\":10}",
 		schema,
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var params hosttools.QueryParams

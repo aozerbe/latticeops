@@ -70,7 +70,3 @@ Thumbs.db
 # Local installer/disc images
 *.iso
 *.gguf
-
-# User-tailored SSD provisioning profiles
-scripts/ssd-v2/profile.env
-scripts/ssd-v2/*.local.env

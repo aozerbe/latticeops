@@ -1,8 +1,10 @@
 package db
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -705,4 +707,177 @@ func TestListTasksOrderByIDDesc(t *testing.T) {
 	if seen[0] != ids[2] || seen[1] != ids[1] || seen[2] != ids[0] {
 		t.Fatalf("order=%v, want descending %v", seen, []int64{ids[2], ids[1], ids[0]})
 	}
+}
+
+func TestCreateTaskWithOptionsWorkspaceConstraintsScopeAndArchiveCompat(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	destructive := false
+	scanners := true
+	tk, err := d.CreateTaskWithOptions("Audit source tree", "Find auth bugs", TaskCreateOptions{
+		Name:      "audit-1",
+		TaskKind:  "SOURCE_AUDIT",
+		SourceDir: "repos/app-audit/",
+		Constraints: []TaskConstraintInput{
+			{Kind: "deny", Text: "Do not modify files on disk"},
+			{Type: "allow", Text: "Read source files"},
+		},
+		Scope: []TaskScopeInput{
+			{Kind: "keyword", Value: "app-auth"},
+			{Value: "http://127.0.0.1:8080/login"},
+		},
+		DestructiveAllowed: &destructive,
+		ScannersAllowed:    &scanners,
+		ReviewPolicy:       "strict",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tk.ID)
+		_ = d.DeleteTask(tk.ID)
+	})
+
+	if tk.TaskKind != TaskKindSourceAudit {
+		t.Fatalf("TaskKind=%q, want %q", tk.TaskKind, TaskKindSourceAudit)
+	}
+	if tk.SourceDir != "repos/app-audit" {
+		t.Fatalf("SourceDir=%q, want repos/app-audit", tk.SourceDir)
+	}
+
+	wsMeta, err := d.TaskWorkspaceMetaAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := wsMeta[tk.ID]; got.TaskKind != TaskKindSourceAudit || got.SourceDir != "repos/app-audit" {
+		t.Fatalf("TaskWorkspaceMetaAll[%d]=%+v, want kind=%q dir=repos/app-audit", tk.ID, got, TaskKindSourceAudit)
+	}
+
+	facts, err := d.Exploration(tk.ExplorationID).ListByKind(KindFact, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(facts) == 0 {
+		t.Fatal("expected origin fact")
+	}
+	var origin map[string]any
+	if err := json.Unmarshal(facts[len(facts)-1].Payload, &origin); err != nil {
+		t.Fatal(err)
+	}
+	if origin["task_kind"] != TaskKindSourceAudit || origin["source_dir"] != "repos/app-audit" {
+		t.Fatalf("origin fact missing workspace metadata: %v", origin)
+	}
+	if origin["summary"] != "Task starting point: Audit source tree; objective: Find auth bugs" {
+		t.Fatalf("origin fact summary changed unexpectedly: %v", origin["summary"])
+	}
+
+	constraints, err := d.Exploration(tk.ExplorationID).ListConstraints()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var joinedTexts []string
+	for _, c := range constraints {
+		joinedTexts = append(joinedTexts, c.Kind+":"+c.Text)
+	}
+	allConstraints := fmt.Sprint(joinedTexts)
+	for _, want := range []string{
+		"deny:Do not modify files on disk",
+		"allow:Read source files",
+		"deny:Destructive testing or state-mutating actions are disallowed",
+		"allow:Automated scanners and active enumeration tools are allowed within task scope",
+		"review_policy=strict",
+	} {
+		if !containsFold(allConstraints, want) {
+			t.Fatalf("missing constraint %q in %v", want, joinedTexts)
+		}
+	}
+
+	scopes, err := d.Assets().ListTaskScope(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scopes) != 2 || scopes[0].Value != "app-auth" || scopes[0].Kind != "keyword" || scopes[1].Kind != "ip" || scopes[1].Net != "127.0.0.1/32" {
+		t.Fatalf("unexpected task scopes: %+v", scopes)
+	}
+
+	// Validation errors reject invalid task_kind, source_dir, constraints, and scope.
+	if _, err := d.CreateTaskWithOptions("bad", "goal", TaskCreateOptions{TaskKind: "bogus"}); !errors.Is(err, ErrTaskKindInvalid) {
+		t.Fatalf("bad task_kind err=%v, want ErrTaskKindInvalid", err)
+	}
+	if _, err := d.CreateTaskWithOptions("bad", "goal", TaskCreateOptions{SourceDir: "/abs/path"}); !errors.Is(err, ErrSourceDirInvalid) {
+		t.Fatalf("abs source_dir err=%v, want ErrSourceDirInvalid", err)
+	}
+	if _, err := d.CreateTaskWithOptions("bad", "goal", TaskCreateOptions{SourceDir: "../escape"}); !errors.Is(err, ErrSourceDirInvalid) {
+		t.Fatalf("traversal source_dir err=%v, want ErrSourceDirInvalid", err)
+	}
+	if _, err := d.CreateTaskWithOptions("bad", "goal", TaskCreateOptions{Constraints: []TaskConstraintInput{{Kind: "deny", Text: ""}}}); !errors.Is(err, ErrConstraintInvalid) {
+		t.Fatalf("bad constraint err=%v, want ErrConstraintInvalid", err)
+	}
+	if _, err := d.CreateTaskWithOptions("bad", "goal", TaskCreateOptions{Scope: []TaskScopeInput{{Value: ""}}}); !errors.Is(err, ErrTaskScopeInvalid) {
+		t.Fatalf("bad scope err=%v, want ErrTaskScopeInvalid", err)
+	}
+
+	// Legacy archive snapshot without task_kind / source_dir restores cleanly with pentest / "" defaults.
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetPaused(tk.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	arch, err := d.QueueTaskArchive(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedArch, err := d.ClaimTaskArchiveJob(t.Context())
+	if err != nil || claimedArch == nil || claimedArch.ID != arch.ID {
+		t.Fatalf("ClaimTaskArchiveJob: arch=%+v err=%v", claimedArch, err)
+	}
+	snap, err := d.SnapshotTaskArchive(tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CompleteTaskArchive(arch.ID, snap, filepath.Join(t.TempDir(), "legacy.tar.zst"), "fixture", 100, 50); err != nil {
+		t.Fatal(err)
+	}
+	var taskRows []map[string]any
+	if err := json.Unmarshal(snap.Tables["tasks"], &taskRows); err != nil || len(taskRows) != 1 {
+		t.Fatalf("decode archived tasks row: len=%d err=%v", len(taskRows), err)
+	}
+	delete(taskRows[0], "task_kind")
+	delete(taskRows[0], "source_dir")
+	snap.Tables["tasks"], _ = json.Marshal(taskRows)
+	if _, err := d.QueueTaskArchiveRestore(arch.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RestoreTaskArchive(arch.ID, snap, 0); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := d.GetTask(tk.ID)
+	if err != nil || restored == nil {
+		t.Fatalf("GetTask after restore: %+v, %v", restored, err)
+	}
+	if restored.TaskKind != TaskKindPentest || restored.SourceDir != "" {
+		t.Fatalf("restored task workspace=%q/%q, want %q/empty", restored.TaskKind, restored.SourceDir, TaskKindPentest)
+	}
+}
+
+func containsFold(haystack, needle string) bool {
+	return len(needle) == 0 || (len(haystack) >= len(needle) && (func() bool {
+		for i := 0; i+len(needle) <= len(haystack); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	})())
 }

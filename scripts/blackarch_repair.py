@@ -1564,7 +1564,7 @@ def print_plan(audit: dict) -> None:
     print("   " + (" ".join(seeds) or "none installed"))
     print("10. Attempt one tyton DKMS rebuild; investigate sslh generator read-only; refresh host-tools marker.")
     print("\nRecommended interactive root command:")
-    print("sudo python3 scripts/blackarch_repair.py apply --apply --with-compat")
+    print("sudo python3 /home/boris/Projects/scopeweaver/scripts/blackarch_repair.py apply --apply --with-compat")
     print("Add --remove-dead-ends only when ready to review/type REMOVE for the destructive cleanup transaction.")
 
 

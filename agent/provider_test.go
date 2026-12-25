@@ -8,9 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
+	"github.com/aozerbe/latticeops/opencodesdk"
 )
 
 func TestClaude55ConfigDisabledThinking(t *testing.T) {
@@ -67,5 +69,60 @@ func TestClaude55ConfigDisabledThinking(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestIsQuotaExhaustedMessage500AndDailyQuotaPhrase(t *testing.T) {
+	t.Parallel()
+	positive := []string{
+		`openai: status 500: Devin ACP bridge turn failed (acp_turn_error): Your daily usage quota has been exhausted.`,
+		`openai: status 502: {"error":{"code":"insufficient_quota","message":"quota has been exhausted"}}`,
+		`quota has been exhausted for this billing cycle`,
+	}
+	for _, msg := range positive {
+		if !IsQuotaExhaustedMessage(msg) {
+			t.Errorf("expected quota exhaustion for %q", msg)
+		}
+	}
+	negative := []string{
+		`openai: status 500: internal server error`,
+		`openai: status 503: insufficient_quota`,
+		`openai: status 401: quota has been exhausted`,
+	}
+	for _, msg := range negative {
+		if IsQuotaExhaustedMessage(msg) {
+			t.Errorf("unexpected quota exhaustion for %q", msg)
+		}
+	}
+}
+
+func TestOpenCodeSDKVersionOverrideAndClearDiagnostics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"protocol":"latticeops-opencode-sdk","version":1,"runtime":"native","sdk_version":"2.4.0","tool_execution":"capture-only","streaming":true}`)
+	}))
+	defer srv.Close()
+
+	// Without override: clear diagnostic includes runtime & sdk_version.
+	pDefault, err := opencodesdk.New(srv.URL, "secret", "opencode/model", opencodesdk.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pDefault.Capabilities(t.Context()); err == nil || !strings.Contains(err.Error(), `sdk_version="2.4.0"`) {
+		t.Fatalf("expected clear compatibility error with sdk_version, got %v", err)
+	}
+
+	// With Options.SDKVersion override: succeeds.
+	pOpt, err := opencodesdk.New(srv.URL, "secret", "opencode/model", opencodesdk.Options{SDKVersion: "native:2.4.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pOpt.Capabilities(t.Context()); err != nil {
+		t.Fatalf("expected Options.SDKVersion override to pass, got %v", err)
+	}
+
+	// With env override: succeeds.
+	t.Setenv("LATTICEOPS_OPENCODE_SDK_VERSION", "2.4.0")
+	if _, err := pDefault.Capabilities(t.Context()); err != nil {
+		t.Fatalf("expected env SDK version override to pass, got %v", err)
 	}
 }

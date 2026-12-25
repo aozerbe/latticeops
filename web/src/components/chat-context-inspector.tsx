@@ -1,23 +1,25 @@
 "use client";
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useRef, useState } from "react";
+
 import { Gauge, Loader2, X } from "lucide-react";
-import { useI18n } from "@/i18n";
-import { useIsMobile } from "@/hooks/use-mobile";
-import type { useChatControls } from "@/hooks/use-chat-controls";
-import type { ChatContextView, ChatCompactOptions } from "@/lib/types";
-import { formatChatContext, canCompactChatContext, chatCompactDefaults } from "@/lib/chat-context-view";
+
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Drawer,
   DrawerContent,
+  DrawerDescription,
   DrawerHeader,
   DrawerTitle,
-  DrawerDescription,
   DrawerTrigger,
 } from "@/components/ui/drawer";
+import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Textarea } from "@/components/ui/textarea";
+import type { useChatControls } from "@/hooks/use-chat-controls";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { useI18n } from "@/i18n";
+import { canCompactChatContext, chatCompactDefaults, formatChatContext } from "@/lib/chat-context-view";
+import type { ChatCompactOptions, ChatContextView } from "@/lib/types";
 
 type Controls = ReturnType<typeof useChatControls>;
 export type ChatContextHandle = { open: () => void; compact: (options: ChatCompactOptions) => Promise<boolean> };
@@ -36,6 +38,10 @@ export const ChatContextInspector = forwardRef<ChatContextHandle, { controls: Co
     const epoch = useRef(0);
     const alive = useRef(true);
     const panel = useRef<HTMLDivElement>(null);
+    const focusId = useId();
+    const keepId = useId();
+    const controlsRef = useRef(controls);
+    controlsRef.current = controls;
     useEffect(() => {
       if (open && panel.current) panel.current.scrollTop = 0;
     }, [open]);
@@ -68,22 +74,25 @@ export const ChatContextInspector = forwardRef<ChatContextHandle, { controls: Co
       setKeep(String(chatCompactDefaults.keep_recent));
       setOpen(false);
     }, [binding, session]);
-    async function load() {
-      if (!controls?.state || working.current) return;
+    const load = useCallback(async () => {
+      const currentControls = controlsRef.current;
+      if (!currentControls?.state || working.current) return;
       const token = ++epoch.current;
       try {
-        const next = await controls.context();
+        const next = await currentControls.context();
         if (alive.current && epoch.current === token) {
           setView(next);
           setError("");
         }
-      } catch (error) {
-        if (alive.current && epoch.current === token) setError((error as Error).message);
+      } catch (err) {
+        if (alive.current && epoch.current === token) setError((err as Error).message);
       }
-    }
+    }, []);
+    const controlsState = controls?.state;
     useEffect(() => {
+      if (!controlsState || !locale) return;
       void load();
-    }, [controls?.state, locale]);
+    }, [controlsState, locale, load]);
     function openFromComposer() {
       // Let the composer's pointer event finish before the popover installs
       // outside-click handling (including a previous closing layer).
@@ -136,19 +145,19 @@ export const ChatContextInspector = forwardRef<ChatContextHandle, { controls: Co
       <Button
         variant="ghost"
         size="sm"
-        className="h-7 max-w-full min-w-0 gap-1.5 px-2 text-xs"
+        className="h-7 max-w-full min-w-0 gap-1.5 px-2 font-mono text-xs transition-colors hover:bg-cyan-500/10 hover:text-cyan-700 dark:hover:text-cyan-300"
         data-chat-context-trigger
         title={t("interface.chatContext")}
       >
-        <Gauge className="size-3.5 shrink-0" />
+        <Gauge className="size-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
         <span className="truncate">
           {t("interface.chatContext")}: {formatted.usage}
         </span>
       </Button>
     );
     const header = (
-      <div className="flex shrink-0 items-center justify-between gap-3 px-4 pt-3 pb-2">
-        <h2 className="font-medium">{t("interface.chatContext")}</h2>
+      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-muted/20 px-4 pt-3 pb-2 dark:bg-slate-950/40">
+        <h2 className="font-mono text-xs font-semibold uppercase tracking-wider">{t("interface.chatContext")}</h2>
         <Button
           variant="ghost"
           size="icon-sm"
@@ -225,9 +234,10 @@ export const ChatContextInspector = forwardRef<ChatContextHandle, { controls: Co
             if (!disabled) void compact({ focus, keep_recent: Number(keep) });
           }}
         >
-          <label className="block space-y-1 text-xs">
+          <label htmlFor={focusId} className="block space-y-1 text-xs">
             <span>{t("interface.chatContextFocus")}</span>
             <Textarea
+              id={focusId}
               value={focus}
               onChange={(event) => setFocus(event.target.value)}
               disabled={busy}
@@ -235,9 +245,10 @@ export const ChatContextInspector = forwardRef<ChatContextHandle, { controls: Co
               rows={2}
             />
           </label>
-          <label className="block space-y-1 text-xs">
+          <label htmlFor={keepId} className="block space-y-1 text-xs">
             <span>{t("interface.chatContextKeep")}</span>
             <Input
+              id={keepId}
               type="number"
               min={1}
               step={1}

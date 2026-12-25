@@ -26,9 +26,14 @@ export function readyForSubmit(items: DraftAttachment[]): boolean {
 
 export function reduceAttachments(state: State, event: Event): State {
   const items = state[event.key] ?? EMPTY;
-  const next = event.type === "add" ? [...items, ...event.items]
-    : event.type === "patch" ? items.map((item) => item.id === event.id ? { ...item, ...event.patch } : item)
-      : event.type === "remove" ? items.filter((item) => item.id !== event.id) : [];
+  const next =
+    event.type === "add"
+      ? [...items, ...event.items]
+      : event.type === "patch"
+        ? items.map((item) => (item.id === event.id ? { ...item, ...event.patch } : item))
+        : event.type === "remove"
+          ? items.filter((item) => item.id !== event.id)
+          : [];
   return { ...state, [event.key]: next };
 }
 
@@ -41,32 +46,86 @@ export function createAttachmentStore(upload: (owner: UploadOwner, files: File[]
   const drafts = new Map<string, string>();
   const owners = new Map<string, Promise<UploadOwner>>();
   const listeners = new Set<() => void>();
-  const notify = () => { for (const listener of listeners) listener(); };
-  const dispatch = (event: Event) => { state = reduceAttachments(state, event); notify(); };
+  const notify = () => {
+    for (const listener of listeners) listener();
+  };
+  const dispatch = (event: Event) => {
+    state = reduceAttachments(state, event);
+    notify();
+  };
   function owner(key: string, ensureOwner: () => Promise<UploadOwner>) {
-    if (!owners.has(key)) owners.set(key, Promise.resolve().then(ensureOwner).catch((error) => { owners.delete(key); throw error; }));
+    if (!owners.has(key))
+      owners.set(
+        key,
+        Promise.resolve()
+          .then(ensureOwner)
+          .catch((error) => {
+            owners.delete(key);
+            throw error;
+          }),
+      );
     return owners.get(key)!;
   }
   async function send(key: string, entries: DraftAttachment[], ensureOwner: () => Promise<UploadOwner>) {
-    for (const item of entries) dispatch({ type: "patch", key, id: item.id, patch: { status: "uploading", error: undefined } });
+    for (const item of entries)
+      dispatch({ type: "patch", key, id: item.id, patch: { status: "uploading", error: undefined } });
     try {
       const target = await owner(key, ensureOwner);
-      const results = await upload(target, entries.map((item) => item.file!));
+      const results = await upload(
+        target,
+        entries.map((item) => item.file!),
+      );
       if (results.length !== entries.length) throw new Error("Incomplete attachment upload");
-      entries.forEach((item, index) => dispatch({ type: "patch", key, id: item.id, patch: { status: "ready", uploaded: results[index] } }));
+      for (const [index, item] of entries.entries()) {
+        dispatch({ type: "patch", key, id: item.id, patch: { status: "ready", uploaded: results[index] } });
+      }
     } catch (error) {
-      for (const item of entries) dispatch({ type: "patch", key, id: item.id, patch: { status: "failed", error: error instanceof Error ? error.message : String(error) } });
+      for (const item of entries)
+        dispatch({
+          type: "patch",
+          key,
+          id: item.id,
+          patch: { status: "failed", error: error instanceof Error ? error.message : String(error) },
+        });
     }
   }
   return {
     owner,
-    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    items(key: string) { return state[key] ?? EMPTY; },
-    draft(key: string) { return drafts.get(key) ?? ""; },
-    seedDraft(key: string, text: string) { if (!drafts.has(key)) { drafts.set(key, text); notify(); } },
-    setDraft(key: string, text: string) { drafts.set(key, text); notify(); },
-    async addFiles(key: string, files: File[], ensureOwner: () => Promise<UploadOwner>, meta?: Pick<DraftAttachment, "pastedText" | "source">) {
-      const entries = files.map((file) => ({ id: newChatID(), ownerKey: key, file, status: "pending" as const, ...meta }));
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    items(key: string) {
+      return state[key] ?? EMPTY;
+    },
+    draft(key: string) {
+      return drafts.get(key) ?? "";
+    },
+    seedDraft(key: string, text: string) {
+      if (!drafts.has(key)) {
+        drafts.set(key, text);
+        notify();
+      }
+    },
+    setDraft(key: string, text: string) {
+      drafts.set(key, text);
+      notify();
+    },
+    async addFiles(
+      key: string,
+      files: File[],
+      ensureOwner: () => Promise<UploadOwner>,
+      meta?: Pick<DraftAttachment, "pastedText" | "source">,
+    ) {
+      const entries = files.map((file) => ({
+        id: newChatID(),
+        ownerKey: key,
+        file,
+        status: "pending" as const,
+        ...meta,
+      }));
       dispatch({ type: "add", key, items: entries });
       await send(key, entries, ensureOwner);
     },
@@ -76,9 +135,18 @@ export function createAttachmentStore(upload: (owner: UploadOwner, files: File[]
     },
     loadUploaded(key: string, manifests: ChatAttachment[]) {
       dispatch({ type: "clear", key });
-      dispatch({ type: "add", key, items: manifests.map((uploaded) => ({ id: newChatID(), ownerKey: key, status: "ready", uploaded })) });
+      dispatch({
+        type: "add",
+        key,
+        items: manifests.map((uploaded) => ({ id: newChatID(), ownerKey: key, status: "ready", uploaded })),
+      });
     },
-    remove(key: string, id: string) { dispatch({ type: "remove", key, id }); },
-    clear(key: string) { owners.delete(key); dispatch({ type: "clear", key }); },
+    remove(key: string, id: string) {
+      dispatch({ type: "remove", key, id });
+    },
+    clear(key: string) {
+      owners.delete(key);
+      dispatch({ type: "clear", key });
+    },
   };
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/norma/harness"
@@ -139,5 +140,56 @@ func TestDeferredLockedToolRejected(t *testing.T) {
 	}
 	if len(results) == 0 || !results[0].IsError {
 		t.Fatalf("locked deferred tool should be rejected, got %+v", results)
+	}
+}
+
+// TestDeferredSearchShowsSkillLock verifies NewSession passes s.unlock into
+// NewSearchExtraTools so skill-locked deferred tools show their [LOCKED — load skill ...]
+// hint until unlocked.
+func TestDeferredSearchShowsSkillLock(t *testing.T) {
+	unlock := tool.NewUnlockSet()
+	unlock.SetSkillGate("echo", "my-skill")
+
+	turns := [][]llm.StreamEvent{
+		toolTurn("s1", tool.SearchExtraToolsName, `{"query":"echo"}`),
+		textTurn("done"),
+	}
+	var n int
+	callModel := func(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		evs := turns[n]
+		n++
+		return func(yield func(llm.StreamEvent, error) bool) {
+			for _, e := range evs {
+				if !yield(e, nil) {
+					return
+				}
+			}
+		}
+	}
+
+	sess := NewSession(Options{
+		SystemPrompt:   []string{"sys"},
+		Tools:          []tool.CoreTool{deferredEcho()},
+		DeferredTools:  []string{"echo"},
+		UnlockSet:      unlock,
+		PermissionMode: permission.ModeBypass,
+		Deps:           harness.QueryDeps{CallModel: callModel},
+	})
+
+	var results []llm.ContentBlock
+	for ev, err := range sess.Prompt(context.Background(), "find echo") {
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		if ev.Kind == harness.KindToolResult {
+			results = append(results, *ev.ToolResult)
+		}
+	}
+	if len(results) == 0 || results[0].IsError {
+		t.Fatalf("SearchExtraTools failed: %+v", results)
+	}
+	out := results[0].Content[0].Text
+	if !strings.Contains(out, `[LOCKED — load skill "my-skill" via Skill first]`) {
+		t.Fatalf("expected skill lock hint in SearchExtraTools output, got %q", out)
 	}
 }

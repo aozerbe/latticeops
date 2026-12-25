@@ -14,10 +14,7 @@ export function pullCommand(error: string, model: string) {
       if (!NAME_CONTINUES.test(error.slice(at + prefix.length))) return prefix;
     }
   }
-  // Otherwise drop one trailing prose separator (EN ": ", sentence "."); Korean particles
-  // and zh "：" are outside the name characters and never join it.
-  const named = [...error.matchAll(/ollama pull ([\w.:/-]+)/g)]
-    .map((m) => m[1].replace(/[.:]$/, ""))
-    .filter(Boolean);
+  // Otherwise drop one trailing prose separator (": ", sentence ".").
+  const named = [...error.matchAll(/ollama pull ([\w.:/-]+)/g)].map((m) => m[1].replace(/[.:]$/, "")).filter(Boolean);
   return `ollama pull ${named.at(-1) ?? entered}`;
 }

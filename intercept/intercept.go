@@ -15,6 +15,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -549,12 +551,36 @@ func judgeActionLabel(action string, langs ...locale.Lang) string {
 // Returns (Decision, true) for the first matching enabled rule, or
 // (Decision{}, false) if no rule matches.
 func (i *Interceptor) Match(toolName string, input []byte, langs ...locale.Lang) (Decision, bool) {
+	return i.MatchContext(context.Background(), toolName, input, langs...)
+}
+
+// MatchContext evaluates the rule list (priority DESC) against a tool call in ctx,
+// honoring per-task URL allowlist overrides in task_intercept_rules for built-in
+// endpoint rules (such as [Built-in] Deletion endpoints on explicitly permitted
+// sandbox targets).
+func (i *Interceptor) MatchContext(ctx context.Context, toolName string, input []byte, langs ...locale.Lang) (Decision, bool) {
 	rules, err := i.rules()
 	if err != nil || len(rules) == 0 {
 		return Decision{}, false
 	}
+	taskIDStr, _ := taskInfoFromCtx(ctx)
+	taskID, _ := strconv.ParseInt(strings.TrimSpace(taskIDStr), 10, 64)
 	for _, r := range rules {
 		if ruleMatches(r, toolName, input) {
+			if r.Action == "deny" && r.MatchTarget == "tool_input" && endpointRuleName(r.Name) && taskID > 0 && i.db != nil {
+				if allowRule, ok := endpointCallAllowedByTask(i.db, taskID, r.re, input); ok {
+					msg := fmt.Sprintf("Allowed by task intercept allowlist rule [%s: %s]", allowRule.Kind, allowRule.Pattern)
+					if note := strings.TrimSpace(allowRule.Note); note != "" {
+						msg += " (" + note + ")"
+					}
+					return Decision{
+						RuleName: fmt.Sprintf("Task allowlist [%s: %s]", allowRule.Kind, allowRule.Pattern),
+						Action:   "allow",
+						Message:  msg,
+						RuleID:   0,
+					}, true
+				}
+			}
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name, langs...)
@@ -767,7 +793,10 @@ func shellInterpreterNearby(words []shellWord, index int) string {
 		case "python", "python2", "python3", "perl", "ruby", "php", "node":
 			return "script"
 		case "", "sudo", "env", "command":
-			continue
+			// continue scanning backwards within the same simple command
+		}
+		if words[i].commandStart {
+			break
 		}
 	}
 	return ""
@@ -965,6 +994,25 @@ func scriptExecutionPayloads(command string) []string {
 
 func shellExecutionPayloads(command string) []string {
 	var out []string
+	words := lexShellWords(command)
+	for i, word := range words {
+		isEval := word.commandStart && shellExecutableName(word.text) == "eval"
+		isShellFlag := false
+		if !isEval && strings.HasPrefix(word.text, "-") && !strings.HasPrefix(word.text, "--") && strings.ContainsRune(word.text[1:], 'c') {
+			if shellInterpreterNearby(words, i) == "shell" {
+				isShellFlag = true
+			}
+		}
+		if !isEval && !isShellFlag {
+			continue
+		}
+		for j := i + 1; j < len(words); j++ {
+			if words[j].text != "" {
+				out = append(out, words[j].text)
+				break
+			}
+		}
+	}
 	for _, doc := range heredocPayloads(command) {
 		if launcherKind(doc.launcher) == "shell" {
 			out = append(out, doc.body)
@@ -980,7 +1028,7 @@ func endpointRuleMatches(re *regexp.Regexp, input []byte) bool {
 }
 
 func endpointRuleMatchesDepth(re *regexp.Regexp, input []byte, depth int) bool {
-	if re == nil || depth > 2 {
+	if re == nil || depth > 4 {
 		return false
 	}
 	command := executableShellInput(input)
@@ -1010,6 +1058,209 @@ func endpointRuleName(name string) bool {
 		return true
 	}
 	return false
+}
+
+func isEndpointTokenBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', '\'', '"', '`', '<', '>', '(', ')', ',', ';', '{', '}':
+		return true
+	}
+	return false
+}
+
+func extractMatchedTokens(re *regexp.Regexp, subject string) []string {
+	if re == nil || subject == "" {
+		return nil
+	}
+	indices := re.FindAllStringIndex(subject, -1)
+	if len(indices) == 0 {
+		return nil
+	}
+	var tokens []string
+	for _, span := range indices {
+		left, right := span[0], span[1]
+		for left > 0 && !isEndpointTokenBoundary(subject[left-1]) {
+			left--
+		}
+		for right < len(subject) && !isEndpointTokenBoundary(subject[right]) {
+			right++
+		}
+		tok := strings.TrimSpace(subject[left:right])
+		if tok != "" {
+			tokens = append(tokens, tok)
+		}
+	}
+	return tokens
+}
+
+func matchedEndpointTokensDepth(re *regexp.Regexp, input []byte, depth int, seen map[string]bool, out *[]string) {
+	if re == nil || depth > 4 {
+		return
+	}
+	command := executableShellInput(input)
+	if command == "" {
+		return
+	}
+	addTokens := func(subject string) {
+		for _, tok := range extractMatchedTokens(re, subject) {
+			if !seen[tok] {
+				seen[tok] = true
+				*out = append(*out, tok)
+			}
+		}
+	}
+	if networkClientInvoked(command) && re.MatchString(command) {
+		addTokens(command)
+	}
+	for _, payload := range scriptExecutionPayloads(command) {
+		if re.MatchString(payload) && scriptNetworkClientPattern.MatchString(payload) {
+			addTokens(payload)
+		}
+	}
+	for _, payload := range shellExecutionPayloads(command) {
+		nested, _ := json.Marshal(map[string]string{"command": payload})
+		matchedEndpointTokensDepth(re, nested, depth+1, seen, out)
+	}
+}
+
+func matchedEndpointTokens(re *regexp.Regexp, input []byte) []string {
+	seen := map[string]bool{}
+	var out []string
+	matchedEndpointTokensDepth(re, input, 0, seen, &out)
+	return out
+}
+
+func normalizeEndpointToken(tok string) (fullURL, cleanPath string, ok bool) {
+	raw := strings.TrimSpace(tok)
+	if raw == "" {
+		return "", "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", false
+	}
+	p := strings.ReplaceAll(u.Path, "\\", "/")
+	if p == "" {
+		p = "/"
+	} else if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	cleanP := path.Clean(p)
+	if u.Scheme != "" && u.Host != "" {
+		return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + cleanP, cleanP, true
+	}
+	if strings.Contains(raw, "://") {
+		return "", "", false
+	}
+	return cleanP, cleanP, true
+}
+
+func taskURLAllowRuleMatches(r db.AssetInterceptRule, tok string) bool {
+	if !r.Enabled || r.Action != "allow" {
+		return false
+	}
+	pat := strings.TrimSpace(r.Pattern)
+	if pat == "" {
+		return false
+	}
+	tokFull, tokPath, ok := normalizeEndpointToken(tok)
+	if !ok {
+		return false
+	}
+	patFull, patPath, pok := normalizeEndpointToken(pat)
+	if !pok {
+		return false
+	}
+	switch r.Kind {
+	case "exact_url":
+		if strings.Contains(pat, "://") {
+			return tokFull == patFull
+		}
+		if strings.HasPrefix(pat, "/") {
+			return tokPath == patPath
+		}
+		return tokFull == patFull
+	case "fuzzy_url":
+		if strings.Contains(pat, "://") {
+			return strings.Contains(strings.ToLower(tokFull), strings.ToLower(patFull))
+		}
+		if strings.HasPrefix(pat, "/") {
+			return strings.Contains(strings.ToLower(tokPath), strings.ToLower(patPath))
+		}
+		if strings.Contains(pat, "/") {
+			hostAndPath := tokFull
+			if idx := strings.Index(hostAndPath, "://"); idx >= 0 {
+				hostAndPath = hostAndPath[idx+3:]
+			}
+			return strings.Contains(strings.ToLower(hostAndPath), strings.ToLower(strings.TrimPrefix(patFull, "/")))
+		}
+		return strings.Contains(strings.ToLower(tokPath), strings.ToLower(strings.TrimPrefix(patPath, "/")))
+	default:
+		return false
+	}
+}
+
+func endpointTokenCandidates(tok string) (domains, ips, urls []string) {
+	urls = []string{tok}
+	if idx := strings.Index(tok, "://"); idx > 0 {
+		rest := tok[idx+3:]
+		if slash := strings.IndexAny(rest, "/?#"); slash >= 0 {
+			rest = rest[:slash]
+		}
+		if colon := strings.LastIndex(rest, ":"); colon >= 0 && !strings.Contains(rest, "]") {
+			rest = rest[:colon]
+		}
+		rest = strings.Trim(rest, "[]")
+		if rest != "" {
+			domains = []string{rest}
+			ips = []string{rest}
+		}
+	}
+	return domains, ips, urls
+}
+
+func endpointCallAllowedByTask(d *db.DB, taskID int64, re *regexp.Regexp, input []byte) (db.AssetInterceptRule, bool) {
+	if d == nil || taskID <= 0 || re == nil {
+		return db.AssetInterceptRule{}, false
+	}
+	blockRules, allowRules, err := d.Assets().TaskInterceptRulesSplit(taskID)
+	if err != nil {
+		return db.AssetInterceptRule{}, false
+	}
+	var urlAllowRules []db.AssetInterceptRule
+	for _, r := range allowRules {
+		if r.Enabled && r.Action == "allow" && (r.Kind == "exact_url" || r.Kind == "fuzzy_url") && strings.TrimSpace(r.Pattern) != "" {
+			urlAllowRules = append(urlAllowRules, r)
+		}
+	}
+	if len(urlAllowRules) == 0 {
+		return db.AssetInterceptRule{}, false
+	}
+	tokens := matchedEndpointTokens(re, input)
+	if len(tokens) == 0 {
+		return db.AssetInterceptRule{}, false
+	}
+	var firstMatch db.AssetInterceptRule
+	for _, tok := range tokens {
+		domains, ips, urls := endpointTokenCandidates(tok)
+		if _, _, blocked := db.MatchAssetInterceptRules(blockRules, domains, ips, urls); blocked {
+			return db.AssetInterceptRule{}, false
+		}
+		matched := false
+		for _, ar := range urlAllowRules {
+			if taskURLAllowRuleMatches(ar, tok) {
+				if !matched {
+					firstMatch = ar
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return db.AssetInterceptRule{}, false
+		}
+	}
+	return firstMatch, true
 }
 
 func shellRuleMatches(re *regexp.Regexp, input []byte) bool {

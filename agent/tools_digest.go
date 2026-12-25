@@ -119,8 +119,9 @@ func (t *ToolSet) resolveDigest(id int64) (*db.Node, *db.ExplorationStore, int64
 // a distinct tool from node_detail because it returns a LIST of members, not one
 // node's full detail.
 func (t *ToolSet) expandDigest() actool.CoreTool {
-	return t.writeExpTool("expand_digest",
-		locale.Text(t.language, "Expand a cold digest into compact member entries (id/summary/state/confidence), shaped like overview recent_facts/recent_done_intents. Use node_detail(member_id) for full details/evidence."),
+	return t.readExpTool("expand_digest",
+		locale.Text(t.language, "Expand a cold digest into compact member entries (id/summary/state/confidence), shaped like overview recent_facts/recent_done_intents. Use node_detail(member_id) for full details/evidence.\n")+
+			locale.Text(t.language, "Usage:\n1) Call when graph_overview lists cold_digests or cold_digests_more needing inspection.\n2) Example: {\"id\": 42}\n3) Next: call node_detail(id=<member_id>) for full evidence."),
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -135,7 +136,7 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 			_ = json.Unmarshal(raw, &in)
 			n, store, srcTaskID := t.resolveDigest(in.ID)
 			if n == nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf(locale.Text(locale.FromContext(ctx), "#%d is not a digest node in this task or directly associated tasks"), in.ID)})
+				return actool.Errorf(fmt.Sprintf(locale.Text(locale.FromContext(ctx), "#%d is not a digest node in this task or directly associated tasks"), in.ID)), nil
 			}
 			var p struct {
 				Body string `json:"body"`

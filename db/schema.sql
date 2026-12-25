@@ -539,6 +539,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     archived_at    TIMESTAMPTZ,
     deleted_at     TIMESTAMPTZ,
     completed_at   TIMESTAMPTZ,
+    task_kind      TEXT NOT NULL DEFAULT 'pentest'
+                     CHECK (task_kind IN ('pentest','reverse_engineering','source_audit','general')),
+    source_dir     TEXT NOT NULL DEFAULT '',
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -567,6 +570,11 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_chain_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_kind TEXT NOT NULL DEFAULT 'pentest';
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_task_kind_check;
+ALTER TABLE tasks ADD CONSTRAINT tasks_task_kind_check
+    CHECK (task_kind IN ('pentest','reverse_engineering','source_audit','general'));
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_dir TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id, created_at DESC)
     WHERE deleted_at IS NULL AND category_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_pinned ON tasks(pinned_at DESC)
@@ -743,7 +751,7 @@ WHERE t.active_llm_profile_id IS NULL
 --   To block out-of-scope tool calls, configure matching Interception deny rules.
 --   Network isolation requires egress control outside LatticeOps.
 --   Automatic (source='auto'): top-level insertAssets adds conservative scope for explicitly inserted worker asset types.
---     （root_domain→root_domain，subdomain/service/endpoint→subdomain(host)，ip→ip）；
+--     (root_domain->root_domain, subdomain/service/endpoint->subdomain(host), ip->ip);
 --     Side-effect-derived assets do not expand scope: the hook is in the handler, derivation stays inside the DB layer.
 --   Agent (source='agent'): add_task_scope adds company/root_domain/subdomain/ip.
 -- Coverage is the fraction of assets matching active scope rows (denominator) anchored by fact nodes (numerator).
@@ -964,15 +972,21 @@ CREATE TRIGGER trg_tools_upd BEFORE UPDATE ON tools
 -- I. Conversations (chat page).
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS conversations (
-    id             BIGSERIAL PRIMARY KEY,
-    agent_key      TEXT NOT NULL,
-    title          TEXT NOT NULL DEFAULT '',
-    llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
-    pinned_at      TIMESTAMPTZ,
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              BIGSERIAL PRIMARY KEY,
+    agent_key       TEXT NOT NULL,
+    title           TEXT NOT NULL DEFAULT '',
+    kind            TEXT NOT NULL DEFAULT 'chat' CHECK (kind IN ('chat','master')),
+    llm_profile_id  BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
+    context_task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    active_run_id   TEXT NOT NULL DEFAULT '',
+    run_status      TEXT NOT NULL DEFAULT 'idle',
+    workspace_path  TEXT NOT NULL DEFAULT '',
+    pinned_at       TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS workspace_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS exploration_id BIGINT UNIQUE REFERENCES explorations(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_llm_profile ON conversations(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned_at DESC) WHERE pinned_at IS NOT NULL;
@@ -1543,3 +1557,8 @@ ALTER TABLE chat_control_gates ADD COLUMN IF NOT EXISTS closed BOOLEAN NOT NULL 
 ALTER TABLE chat_control_inputs ADD COLUMN IF NOT EXISTS language TEXT NOT NULL DEFAULT 'en';
 ALTER TABLE chat_control_runs ADD COLUMN IF NOT EXISTS language TEXT NOT NULL DEFAULT 'en';
 ALTER TABLE chat_control_inputs ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'chat' CHECK (kind IN ('chat','master'));
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS context_task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS active_run_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS run_status TEXT NOT NULL DEFAULT 'idle';
+CREATE INDEX IF NOT EXISTS idx_conversations_kind ON conversations(kind, updated_at DESC, id DESC);

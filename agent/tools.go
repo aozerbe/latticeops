@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -390,7 +391,8 @@ func jsonResult(v any) (actool.Result, error) {
 
 func (t *ToolSet) graphOverview() actool.CoreTool {
 	return t.readExpTool("graph_overview",
-		locale.Text(t.language, "(Exploration graph) Distilled situation: asset counts, sites without endpoints, frontier, findings, and hints from the human/main agent. Incorporate hints when creating intents. Read this first when planning."),
+		locale.Text(t.language, "(Exploration graph) Distilled situation: asset counts, sites without endpoints, frontier, findings, and hints from the human/main agent. Incorporate hints when creating intents. Read this first when planning.\n")+
+			locale.Text(t.language, "Usage:\n1) Call at the start of planning or after worker updates to view goals, frontier, and recent facts.\n2) Example: {}"),
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			return jsonResult(t.graphOverviewData())
@@ -954,7 +956,8 @@ func compactFinding(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", locale.Text(t.language, "List confirmed vulnerabilities in this task and directly associated tasks (compact: id/task_id/intent_id/vulnclass/severity/summary/status). Inherited entries have source_task_id/inherited=true and are read-only. Ordinary exploration facts are in list_facts; use node_detail(id) for full details."),
+	return t.readExpTool("list_findings", locale.Text(t.language, "List confirmed vulnerabilities in this task and directly associated tasks (compact: id/task_id/intent_id/vulnclass/severity/summary/status). Inherited entries have source_task_id/inherited=true and are read-only. Ordinary exploration facts are in list_facts; use node_detail(id) for full details.\n")+
+		locale.Text(t.language, "Usage:\n1) Call before report_finding to avoid duplicates or to find finding_id/finding_node_id.\n2) Example: {}"),
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
@@ -992,7 +995,8 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 const factsPageSize = 20
 
 func (t *ToolSet) listFacts() actool.CoreTool {
-	return t.readExpTool("list_facts", locale.Text(t.language, "Paginate exploration facts/conclusions from this task and directly associated tasks, newest first (id/summary/state; long summaries are truncated, use node_detail(id) for full text). Optional limit defaults to 20, maximum 100. before uses the previous next_before cursor for older facts; omitted/0 starts at newest. q filters summary keywords. Returns {facts,total,has_more,next_before}; total is filtered count. Inherited entries have source_task_id/inherited=true and are read-only. Use list_findings for vulnerabilities."),
+	return t.readExpTool("list_facts", locale.Text(t.language, "Paginate exploration facts/conclusions from this task and directly associated tasks, newest first (id/summary/state; long summaries are truncated, use node_detail(id) for full text). Optional limit defaults to 20, maximum 100. before uses the previous next_before cursor for older facts; omitted/0 starts at newest. q filters summary keywords. Returns {facts,total,has_more,next_before}; total is filtered count. Inherited entries have source_task_id/inherited=true and are read-only. Use list_findings for vulnerabilities.\n")+
+		locale.Text(t.language, "Usage:\n1) Call to page through older facts or filter by keyword q.\n2) Example: {\"q\":\"auth\",\"limit\":20}"),
 		obj(map[string]any{
 			"limit":  intp(locale.Text(t.language, "Result count, default 20, maximum 100")),
 			"before": intp(locale.Text(t.language, "Pagination cursor: return facts with smaller IDs; omitted/0 means newest page")),
@@ -1045,7 +1049,8 @@ func compactFact(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) nodeDetail() actool.CoreTool {
-	return t.readExpTool("node_detail", locale.Text(t.language, "Get an exploration node's full content by ID from this task or a directly associated task. Inherited nodes have source_task_id/inherited=true and are read-only. Only pass exploration IDs from list_facts/list_findings/graph_overview. Use list_assets/asset_neighbors for assets."),
+	return t.readExpTool("node_detail", locale.Text(t.language, "Get an exploration node's full content by ID from this task or a directly associated task. Inherited nodes have source_task_id/inherited=true and are read-only. Only pass exploration IDs from list_facts/list_findings/graph_overview. Use list_assets/asset_neighbors for assets.\n")+
+		locale.Text(t.language, "Usage:\n1) Call to inspect full evidence/detail of a fact, finding, intent, or digest member.\n2) Example: {\"id\": 12}"),
 		obj(map[string]any{"id": idp(locale.Text(t.language, "Exploration node ID, not an asset ID"))}, "id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1145,7 +1150,8 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 
 func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", locale.Text(t.language, "Create exploration directions in the frontier and link them into the exploration graph. Intents are open-ended: describe what to explore/verify/exploit in one summary sentence.\n")+
-		locale.Text(t.language, "Prefer small batches: submit at most 1-2 related new directions together in intents; use separate calls for complex or unrelated work. Returned ids match input length/order; failed items have id=0 and details in errors. For one item, omit intents and provide top-level summary."),
+		locale.Text(t.language, "Prefer small batches: submit at most 1-2 related new directions together in intents; use separate calls for complex or unrelated work. Returned ids match input length/order; failed items have id=0 and details in errors. For one item, omit intents and provide top-level summary.\n")+
+		locale.Text(t.language, "Usage:\n1) Call when queuing worker directions; anchor parent_ids only to fact/finding IDs (never intent/goal/hint IDs).\n2) Example: {\"summary\":\"Test /api/login for SQLi\",\"asset_ids\":[5],\"priority\":8}"),
 		obj(map[string]any{
 			"intents": map[string]any{"type": "array", "description": locale.Text(t.language, "Small batch form for 1-2 related new directions processed in order. Each item uses summary/asset_ids/parent_ids/priority. Returned ids match input length/order."), "items": obj(map[string]any{
 				"summary":    str(locale.Text(t.language, "One sentence describing what to do and why. A clear direction does not require an asset ID.")),
@@ -1206,7 +1212,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 }
 
 func (t *ToolSet) listGoals() actool.CoreTool {
-	return t.readExpTool("list_goals", locale.Text(t.language, "List this task's goal nodes and open/met states to assess achievement."),
+	return t.readExpTool("list_goals", locale.Text(t.language, "List this task's goal nodes and open/met states to assess achievement.\n")+
+		locale.Text(t.language, "Usage:\n1) Call to check open goal IDs and criteria before prove_goal.\n2) Example: {}"),
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			g, _ := t.ts.ListByKind(db.KindGoal, 100)
@@ -1215,7 +1222,8 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpToolTC("prove_goal", locale.Text(t.language, "Call when a finding/fact proves an objective: link the evidence node to the goal and mark it met."),
+	return t.writeExpToolTC("prove_goal", locale.Text(t.language, "Call when a finding/fact proves an objective: link the evidence node to the goal and mark it met.\n")+
+		locale.Text(t.language, "Usage:\n1) Call once a recorded fact or finding proves every condition of an open goal.\n2) Example: {\"goal_id\":3,\"evidence_id\":19,\"reason\":\"Confirmed admin access via finding #19\"}"),
 		obj(map[string]any{
 			"goal_id":     idp(locale.Text(t.language, "Goal node ID")),
 			"evidence_id": idp(locale.Text(t.language, "Finding/fact node ID proving the goal")),
@@ -1276,7 +1284,8 @@ func (t *ToolSet) goalResult() (bool, string) {
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeToolTC("goal_met", locale.Text(t.language, "End the ENTIRE task immediately only when ALL objectives are truly achieved. One objective/flag/vulnerability alone is insufficient; use prove_goal for that goal instead. This is NOT for ending a planning round: no new intents or waiting for workers means simply end the round without calling this tool; zero intents can be normal. Prefer proving goals individually with prove_goal. goal_met bypasses individual proof to close the whole engagement."),
+	return writeToolTC("goal_met", locale.Text(t.language, "End the ENTIRE task immediately only when ALL objectives are truly achieved. One objective/flag/vulnerability alone is insufficient; use prove_goal for that goal instead. This is NOT for ending a planning round: no new intents or waiting for workers means simply end the round without calling this tool; zero intents can be normal. Prefer proving goals individually with prove_goal. goal_met bypasses individual proof to close the whole engagement.\n")+
+		locale.Text(t.language, "Usage:\n1) Call ONLY when explicitly bound and every task objective is proven.\n2) Example: {\"reason\":\"All objectives verified; proof evidence recorded\"}"),
 		obj(map[string]any{"reason": str(locale.Text(t.language, "Evidence that the objective was genuinely achieved, not a reason to end this round such as no new directions"))}, "reason"),
 		func(_ context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 			var a struct{ Reason string }
@@ -1290,8 +1299,12 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", locale.Text(t.language, "Record a confirmed vulnerability with verifiable command output/logs in evidence. In task context supply the current intent_id. Returned finding_id is the independent finding record ID; finding_node_id is the exploration node ID, retained on the first output line."), obj(map[string]any{
-		"vulnclass": str(locale.Text(t.language, "Vulnerability class")), "name": str(locale.Text(t.language, "Vulnerability name")), "severity": str("critical|high|medium|low"), "summary": str(locale.Text(t.language, "Finding summary")),
+	return writeTool("report_finding", locale.Text(t.language, "Record a confirmed vulnerability with verifiable command output/logs in evidence. In task context supply the current intent_id. Returned finding_id is the independent finding record ID; finding_node_id is the exploration node ID, retained on the first output line.\n")+
+		locale.Text(t.language, "Usage:\n1) Call after list_findings confirms no duplicate and you have verifiable PoC output.\n2) Example: {\"vulnclass\":\"SQLi\",\"name\":\"Login SQLi\",\"severity\":\"high\",\"summary\":\"...\",\"intent_id\":7,\"evidence\":\"...\"}\n3) IDs: finding_id -> get_finding_traffic/bind_finding_traffic; finding_node_id -> update_finding_report."), obj(map[string]any{
+		"vulnclass": str(locale.Text(t.language, "Vulnerability class")),
+		"name":      str(locale.Text(t.language, "Vulnerability name")),
+		"severity":  map[string]any{"type": "string", "enum": []string{"critical", "high", "medium", "low"}, "description": locale.Text(t.language, "Severity level: critical, high, medium, or low")},
+		"summary":   str(locale.Text(t.language, "Finding summary")),
 		"intent_id": idp(locale.Text(t.language, "Intent ID in the current task")), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": locale.Text(t.language, "Affected asset ID")},
 		"evidence":         str(locale.Text(t.language, "Evidence/PoC text")),
 		"evidence_hint_id": idp(locale.Text(t.language, "Optional hint node ID in this task for this finding; includes its structured traffic_refs. Do not reference inherited hints or another finding's hint.")),
@@ -1430,14 +1443,26 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		locale.Text(t.language, "Record only conclusions actually observed in tool output; never invent them. evidence and confidence prevent unsupported conclusions from polluting the graph:\n")+
 		locale.Text(t.language, "  - evidence: ONE concise line containing the command and the one or two strongest output lines. Keep details in detail; do not paste large output again.\n")+
 		locale.Text(t.language, "  - confidence: observed (directly seen in output) or inferred (deduced from observations).\n")+
-		locale.Text(t.language, "  - Negative conclusions should state actual observations plus a tentative interpretation; the planner decides whether to abandon the direction using the full situation. Always provide evidence. Incomplete methods or weak evidence (one attempt, apparent similarity) require inferred; use observed only when methods are exhausted and the result is directly seen."),
+		locale.Text(t.language, "  - Negative conclusions should state actual observations plus a tentative interpretation; the planner decides whether to abandon the direction using the full situation. Always provide evidence. Incomplete methods or weak evidence (one attempt, apparent similarity) require inferred; use observed only when methods are exhausted and the result is directly seen.\n")+
+		locale.Text(t.language, "Usage:\n1) Call before finishing an intent to persist consolidated positive or negative findings.\n2) Example: {\"summary\":\"Port 8080 runs nginx 1.24\",\"intent_id\":7,\"evidence\":\"curl -I -> Server: nginx\",\"confidence\":\"observed\"}"),
 		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": locale.Text(t.language, "Use for multiple distinct conclusions. Each fact has summary/detail/evidence/confidence/intent_id/asset_ids; omitted intent_id uses the top-level value. Returned ids match input length/order."), "items": map[string]any{"type": "object"}},
+			"facts": map[string]any{
+				"type":        "array",
+				"description": locale.Text(t.language, "Use for multiple distinct conclusions. Each fact has summary/detail/evidence/confidence/intent_id/asset_ids; omitted intent_id uses the top-level value. Returned ids match input length/order."),
+				"items": obj(map[string]any{
+					"summary":    str(locale.Text(t.language, "One-sentence conclusion summarizing detail")),
+					"detail":     str(locale.Text(t.language, "Related details: consolidate observations here")),
+					"evidence":   str(locale.Text(t.language, "ONE concise evidence line: command plus strongest output lines")),
+					"confidence": map[string]any{"type": "string", "enum": []string{"observed", "inferred"}, "description": locale.Text(t.language, "observed (directly seen) or inferred (deduced)")},
+					"intent_id":  idp(locale.Text(t.language, "Optional producing intent ID (defaults to top-level intent_id)")),
+					"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": locale.Text(t.language, "Optional related asset IDs (zero/one/many)")},
+				}, "summary"),
+			},
 			"summary":    str(locale.Text(t.language, "One-sentence conclusion summarizing detail")),
 			"intent_id":  idp(locale.Text(t.language, "Producing intent ID: your assigned intent, used as the default for batch items")),
 			"detail":     str(locale.Text(t.language, "Related details: consolidate this exploration's observations here")),
 			"evidence":   str(locale.Text(t.language, "ONE concise evidence line: command plus the one or two strongest output lines. Put large output/details in detail.")),
-			"confidence": str(locale.Text(t.language, "observed means directly seen in output; inferred means deduced. Label negative conclusions honestly.")),
+			"confidence": map[string]any{"type": "string", "enum": []string{"observed", "inferred"}, "description": locale.Text(t.language, "observed means directly seen in output; inferred means deduced. Label negative conclusions honestly.")},
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": locale.Text(t.language, "Optional related asset IDs (zero/one/many)")},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1548,9 +1573,17 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 	return writeTool("set_goals",
 		locale.Text(t.language, "Add exploration goals to THIS task. A goal is a final deliverable/verifiable outcome, not an attack step or reconnaissance action.\n")+
 			locale.Text(t.language, "Prefer a single batch in goals. Returned ids match its length/order; failures have id=0 with details in errors. For one goal, omit goals and provide top-level text.\n")+
-			locale.Text(t.language, "Optional vulnclass identifies a vulnerability class such as SQLi/IDOR; leave empty for business-logic goals. The system marks achievement as met; this tool only adds goals."),
+			locale.Text(t.language, "Optional vulnclass identifies a vulnerability class such as SQLi/IDOR; leave empty for business-logic goals. The system marks achievement as met; this tool only adds goals.\n")+
+			locale.Text(t.language, "Usage:\n1) Call during goal decomposition or when adding new operator objectives.\n2) Example: {\"goals\":[{\"text\":\"Extract admin API token via auth bypass\",\"vulnclass\":\"AuthBypass\"}]}"),
 		obj(map[string]any{
-			"goals":     map[string]any{"type": "array", "description": locale.Text(t.language, "Preferred: ordered goals array. Each item has required text (one independent verifiable final objective) and optional vulnclass. Returned ids match length/order."), "items": map[string]any{"type": "object"}},
+			"goals": map[string]any{
+				"type":        "array",
+				"description": locale.Text(t.language, "Preferred: ordered goals array. Each item has required text (one independent verifiable final objective) and optional vulnclass. Returned ids match length/order."),
+				"items": obj(map[string]any{
+					"text":      str(locale.Text(t.language, "One independent verifiable final objective")),
+					"vulnclass": str(locale.Text(t.language, "Optional vulnerability class such as SQLi/IDOR; empty for business-logic goals")),
+				}, "text"),
+			},
 			"text":      str(locale.Text(t.language, "Single item: one independent verifiable final objective")),
 			"vulnclass": str(locale.Text(t.language, "Single item: specific vulnerability class such as SQLi/IDOR; empty for business-logic goals")),
 		}),
@@ -1615,6 +1648,7 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 type constraintItem struct {
 	Text string `json:"text"`
 	Type string `json:"type"` // allow | deny
+	Kind string `json:"kind"` // alias for type (matches REST /constraints)
 }
 
 // addOneConstraint writes task_constraints with origin t.worker (default system):
@@ -1624,7 +1658,11 @@ func (t *ToolSet) addOneConstraint(it constraintItem) (int64, error) {
 	if text == "" {
 		return 0, locale.Errorf("text cannot be empty")
 	}
-	kind := strings.TrimSpace(strings.ToLower(it.Type))
+	rawKind := it.Type
+	if strings.TrimSpace(rawKind) == "" {
+		rawKind = it.Kind
+	}
+	kind := strings.TrimSpace(strings.ToLower(rawKind))
 	if kind == "" {
 		kind = "deny" // Default to deny when unspecified, as the conservative interpretation.
 	}
@@ -1642,11 +1680,21 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 		locale.Text(t.language, "Add operating constraints to THIS task: type=allow for permitted operations or deny for prohibited operations.\n")+
 			locale.Text(t.language, "Constraints define what may/may not be done (only the target port, no scanning other ports, no production database writes, passive reconnaissance only). They are not objectives or attack steps.\n")+
 			locale.Text(t.language, "Prefer one constraints batch. Returned ids match input length/order; failures have id=0 with details in errors. For one item, omit constraints and provide top-level text/type.\n")+
-			locale.Text(t.language, "Register only constraints explicitly stated in the task objective/description. Do not invent them; use deny conservatively if the type is uncertain."),
+			locale.Text(t.language, "Register only constraints explicitly stated in the task objective/description. Do not invent them; use deny conservatively if the type is uncertain.\n")+
+			locale.Text(t.language, "Usage:\n1) Call to record explicit allow/deny operational guardrails (accepts type or kind).\n2) Example: {\"constraints\":[{\"type\":\"deny\",\"text\":\"No brute-force scanning\"}]}"),
 		obj(map[string]any{
-			"constraints": map[string]any{"type": "array", "description": locale.Text(t.language, "Preferred: ordered constraints array. Each item has required text and type (allow or deny). Returned ids match length/order."), "items": map[string]any{"type": "object"}},
-			"text":        str(locale.Text(t.language, "Single item: the operating constraint text")),
-			"type":        str(locale.Text(t.language, "Single item: allow or deny; defaults to deny")),
+			"constraints": map[string]any{
+				"type":        "array",
+				"description": locale.Text(t.language, "Preferred: ordered constraints array. Each item has required text and type (allow or deny; alias: kind). Returned ids match length/order."),
+				"items": obj(map[string]any{
+					"text": str(locale.Text(t.language, "The operating constraint text")),
+					"type": map[string]any{"type": "string", "enum": []string{"allow", "deny"}, "description": locale.Text(t.language, "allow or deny (alias: kind); defaults to deny")},
+					"kind": map[string]any{"type": "string", "enum": []string{"allow", "deny"}, "description": locale.Text(t.language, "Optional alias for type (allow or deny)")},
+				}, "text"),
+			},
+			"text": str(locale.Text(t.language, "Single item: the operating constraint text")),
+			"type": map[string]any{"type": "string", "enum": []string{"allow", "deny"}, "description": locale.Text(t.language, "Single item: allow or deny; defaults to deny")},
+			"kind": map[string]any{"type": "string", "enum": []string{"allow", "deny"}, "description": locale.Text(t.language, "Single item optional alias for type")},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {
@@ -1688,7 +1736,8 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 
 func (t *ToolSet) addHint() actool.CoreTool {
 	return t.writeExpTool("add_hint", locale.Text(t.language, "Attach a strategic hint from the human/main agent to the exploration graph for the planner's next intent-generation round.\n")+
-		locale.Text(t.language, "Prefer one hints batch to reduce round trips. Returned ids match length/order; failures have id=0 and details in errors. For one hint, omit hints and provide top-level text."),
+		locale.Text(t.language, "Prefer one hints batch to reduce round trips. Returned ids match length/order; failures have id=0 and details in errors. For one hint, omit hints and provide top-level text.\n")+
+		locale.Text(t.language, "Usage:\n1) Call when steering planner focus without creating an explicit intent.\n2) Example: {\"text\":\"Check /admin/metrics for unauth exposure\",\"asset_ids\":[5]}"),
 		obj(map[string]any{
 			"hints":        map[string]any{"type": "array", "description": locale.Text(t.language, "Preferred: ordered hints array; each item uses text/asset_ids/traffic_refs. Returned ids match input length/order."), "items": obj(map[string]any{"text": str(locale.Text(t.language, "Hint text")), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": HintTrafficSchema(t.language)})},
 			"text":         str(locale.Text(t.language, "Single hint, for example focus on authenticated interfaces")),
@@ -1745,9 +1794,10 @@ func (t *ToolSet) addHint() actool.CoreTool {
 		})
 }
 
-// killWorkTool lets the planner terminate a single running work (by intent id).
+// killWorkTool lets the planner or mainagent terminate a single running work (by intent id).
 func (t *ToolSet) killWorkTool() actool.CoreTool {
-	return t.writeExpTool("kill_work", locale.Text(t.language, "Terminate a running intent/worker that has drifted or is no longer useful. It becomes stopped and is not automatically reclaimed. Inspect get_worker_output before deciding."),
+	return t.writeExpTool("kill_work", locale.Text(t.language, "Stop, kill, or terminate a running intent/worker that has drifted or is no longer useful. It becomes stopped and is not automatically reclaimed. Prefer steer_work to wrap up active or finding-producing workers before killing; inspect get_worker_output or get_worker_trace first.\n")+
+		locale.Text(t.language, "Usage:\n1) Call only when steer_work cannot fix a stalled or off-track worker.\n2) Example: {\"intent_id\": 14}"),
 		obj(map[string]any{"intent_id": idp(locale.Text(t.language, "Intent ID to terminate (worker handle)"))}, "intent_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.killWork == nil {
@@ -1765,6 +1815,37 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 			if err != nil || node == nil || node.Kind != db.KindIntent {
 				return actool.Errorf(locale.Text(locale.FromContext(ctx), "intent_id must belong to this task; associated-task intents are read-only")), nil
 			}
+			// Soften premature planner kills when a worker is actively producing findings
+			// or mid-verification: deliver a wrap-up steer first unless a planner steer
+			// was already attempted for this intent. Operator/MainAgent kills stay immediate.
+			if t.worker == "planner" && t.steerWork != nil && t.ts != nil {
+				hasFinding := false
+				if fi, err := t.ts.FindingIntents(); err == nil {
+					for _, fid := range fi {
+						if fid == id {
+							hasFinding = true
+							break
+						}
+					}
+				}
+				alreadySteered := false
+				recentlyActive := false
+				if recent, _, err := t.ts.ActivityPage(db.ActivitySessionFilter{NodeID: &id}, 0, 20); err == nil {
+					for _, act := range recent {
+						if act.Kind == "system" && strings.Contains(strings.ToLower(act.Summary), "planner correction") {
+							alreadySteered = true
+						}
+						if !act.IsError && (act.Kind == "tool_use" || act.Kind == "tool_result") && time.Since(act.CreatedAt) < 2*time.Minute {
+							recentlyActive = true
+						}
+					}
+				}
+				if (hasFinding || recentlyActive) && !alreadySteered {
+					if err := t.steerWork(id, "Planner requested wrap-up: save any verified facts or findings via record_fact / report_finding, then conclude cleanly."); err == nil {
+						return actool.Text(fmt.Sprintf(locale.Text(locale.FromContext(ctx), "Worker for intent %d is actively producing findings or mid-verification; sent a wrap-up steering instruction instead of abruptly killing it. Inspect get_worker_trace/get_worker_output and only call kill_work again if it fails to wrap up."), id)), nil
+					}
+				}
+			}
 			if err := t.killWork(id); err != nil {
 				return actool.Errorf(locale.ErrorMessage(locale.FromContext(ctx), err)), nil
 			}
@@ -1777,7 +1858,8 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 // which re-plans its next step (already-gathered context is kept). For in-intent
 // nudges such as stop X/focus Y; an entirely wrong direction needs kill_work and a new intent.
 func (t *ToolSet) steerWorkTool() actool.CoreTool {
-	return t.writeExpTool("steer_work", locale.Text(t.language, "Steer a running intent/worker without interruption or lost progress; the worker receives the correction before its next action. Use for within-intent guidance such as stop X/focus Y. If the entire direction is wrong, use kill_work then create another intent. Inspect get_worker_output first."),
+	return t.writeExpTool("steer_work", locale.Text(t.language, "Steer a running intent/worker without interruption or lost progress; the worker receives the correction before its next action. Use for within-intent guidance such as stop X/focus Y. If the entire direction is wrong, use kill_work then create another intent. Inspect get_worker_output first.\n")+
+		locale.Text(t.language, "Usage:\n1) Call to redirect an active worker mid-run without losing context.\n2) Example: {\"intent_id\":14,\"message\":\"Skip port 22 and test /api/v2/users instead\"}"),
 		obj(map[string]any{
 			"intent_id": idp(locale.Text(t.language, "Intent ID to steer (worker handle)")),
 			"message":   str(locale.Text(t.language, "Clear correction specifying what the worker should stop and focus on instead")),
@@ -1809,9 +1891,10 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 		})
 }
 
-// getWorkerOutput returns final output, or output up to interruption, by intent ID.
+// getWorkerOutput returns final output, a live preview while running, or output up to interruption, by intent ID.
 func (t *ToolSet) getWorkerOutput() actool.CoreTool {
-	return t.readExpTool("get_worker_output", locale.Text(t.language, "Get an intent/worker's final output from this task or a directly associated task. Inherited results have source_task_id/inherited=true and are read-only. Normal completion returns its summary; stopped/failed work returns the last output before interruption."),
+	return t.readExpTool("get_worker_output", locale.Text(t.language, "Get an intent/worker's final output from this task or a directly associated task. Inherited results have source_task_id/inherited=true and are read-only. Normal completion returns its summary; while running without a final result yet, returns a bounded live preview of recent steps; stopped/failed work returns the last output before interruption.\n")+
+		locale.Text(t.language, "Usage:\n1) Call to check a worker's conclusion or live progress before steering/killing.\n2) Example: {\"intent_id\": 14}"),
 		obj(map[string]any{"intent_id": idp(locale.Text(t.language, "Intent ID (worker handle)"))}, "intent_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1848,6 +1931,50 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 				pick = fallback
 			}
 			if pick == nil {
+				if intentNode.State == "running" {
+					const maxPreviewSteps = 8
+					var previewSteps []db.Activity
+					for i := range acts {
+						if acts[i].Kind == "thinking" {
+							continue
+						}
+						previewSteps = append(previewSteps, acts[i])
+					}
+					if len(previewSteps) > maxPreviewSteps {
+						previewSteps = previewSteps[len(previewSteps)-maxPreviewSteps:]
+					}
+					if len(previewSteps) > 0 {
+						lines := make([]string, 0, len(previewSteps))
+						recent := make([]map[string]any, 0, len(previewSteps))
+						for _, st := range previewSteps {
+							label := st.Kind
+							if st.Tool != "" {
+								label += "/" + st.Tool
+							}
+							summary := firstLine(st.Summary, 120)
+							lines = append(lines, fmt.Sprintf("[%s] %s", label, summary))
+							recent = append(recent, map[string]any{
+								"step_id":  st.ID,
+								"kind":     st.Kind,
+								"tool":     st.Tool,
+								"is_error": st.IsError,
+								"summary":  summary,
+							})
+						}
+						live := map[string]any{
+							"intent_id":    id,
+							"status":       intentNode.State,
+							"in_progress":  true,
+							"recent_steps": recent,
+							"live_preview": strings.Join(lines, "\n"),
+							"hint":         locale.Text(locale.FromContext(ctx), "Worker is still running; call get_worker_trace(intent_id) for full step details."),
+						}
+						if intentNode.Inherited {
+							inheritedMap(live, intentNode.SourceTaskID)
+						}
+						return t.withdrawnResult(live)
+					}
+				}
 				if intentNode.Inherited {
 					return t.withdrawnResult(inheritedMap(map[string]any{
 						"intent_id": id, "final_text": locale.Text(locale.FromContext(ctx), "(This worker has no output yet)"),
@@ -1862,6 +1989,10 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 			result := map[string]any{
 				"intent_id": id, "final_text": detail,
 				"summary": pick.Summary, "is_error": pick.IsError,
+				"status": intentNode.State,
+			}
+			if intentNode.State == "running" && chosen == nil {
+				result["in_progress"] = true
 			}
 			if intentNode.Inherited {
 				inheritedMap(result, intentNode.SourceTaskID)
@@ -1894,15 +2025,19 @@ func traceSteps(acts []db.Activity) []map[string]any {
 func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 	return t.readExpTool("get_worker_trace",
 		locale.Text(t.language, "Inspect an intent/worker's execution trace, unlike get_worker_output which returns only the conclusion. Three modes:\n")+
-			locale.Text(t.language, "1. intent_id only: per-step summaries up to 100 characters with step_id; action outline, not full output.\n")+
+			locale.Text(t.language, "1. intent_id only: per-step summaries up to 100 characters with step_id; action outline, not full output. Defaults to newest steps (order=\"tail\", chronological).\n")+
 			locale.Text(t.language, "2. intent_id + q: summaries for steps whose summary or full output matches the keyword; use mode 3 for content.\n")+
 			locale.Text(t.language, "3. intent_id + step_ids: full detail for at most 5 steps. Extra IDs are reported in notice/omitted_step_ids.\n")+
-			locale.Text(t.language, "Locate step_ids using mode 1/2, then retrieve full output with mode 3. Thinking steps are excluded. Directly associated tasks' historical traces are supported with source_task_id/inherited=true and are read-only."),
+			locale.Text(t.language, "Locate step_ids using mode 1/2, then retrieve full output with mode 3. Thinking steps are excluded. Directly associated tasks' historical traces are supported with source_task_id/inherited=true and are read-only.\n")+
+			locale.Text(t.language, "Usage:\n1) List recent steps with {\"intent_id\":14}, then fetch detail with {\"intent_id\":14,\"step_ids\":[101,102]}."),
 		obj(map[string]any{
 			"intent_id": idp(locale.Text(t.language, "Intent ID (worker handle)")),
 			"q":         str(locale.Text(t.language, "Optional keyword matching summary/full output; mutually exclusive with step_ids")),
 			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": locale.Text(t.language, "step_ids from summary/search to retrieve in full, at most 5; extra IDs appear in omitted_step_ids")},
 			"limit":     intp(locale.Text(t.language, "Optional result limit for summary/search")),
+			"offset":    intp(locale.Text(t.language, "Optional pagination offset (from tail when order=\"tail\", from head when order=\"head\"), default 0")),
+			"order":     map[string]any{"type": "string", "enum": []string{"tail", "head"}, "description": locale.Text(t.language, "Window ordering: \"tail\" (default, newest steps in chronological order) or \"head\" (oldest steps)")},
+			"tail":      map[string]any{"type": "boolean", "description": locale.Text(t.language, "Optional boolean alias for order (default true = newest steps)")},
 		}, "intent_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1910,6 +2045,9 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 				Q        string            `json:"q"`
 				StepIDs  []json.RawMessage `json:"step_ids"`
 				Limit    int               `json:"limit"`
+				Offset   int               `json:"offset"`
+				Order    string            `json:"order"`
+				Tail     *bool             `json:"tail"`
 			}
 			_ = json.Unmarshal(in, &a)
 			id := pid(a.IntentID)
@@ -1979,17 +2117,32 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 				return t.withdrawnResult(result)
 			}
 			// ①/② summary stream, optionally keyword-filtered; 100-char summaries.
+			fromTail := true
+			switch strings.ToLower(strings.TrimSpace(a.Order)) {
+			case "head":
+				fromTail = false
+			case "tail":
+				fromTail = true
+			default:
+				if a.Tail != nil {
+					fromTail = *a.Tail
+				}
+			}
 			var acts []db.Activity
 			var err error
 			if strings.TrimSpace(a.Q) != "" {
 				acts, err = t.ts.ActivityTraceSearchWithSources(id, a.Q, a.Limit)
 			} else {
-				acts, err = t.ts.ActivityTraceWithSources(id, a.Limit)
+				acts, err = t.ts.ActivityTraceWindowWithSources(id, a.Limit, a.Offset, fromTail)
 			}
 			if err != nil {
 				return actool.Errorf(locale.ErrorMessage(locale.FromContext(ctx), err)), nil
 			}
-			result := map[string]any{"intent_id": id, "steps": traceSteps(acts)}
+			orderName := "tail"
+			if !fromTail {
+				orderName = "head"
+			}
+			result := map[string]any{"intent_id": id, "order": orderName, "offset": max(0, a.Offset), "steps": traceSteps(acts)}
 			if intentNode.Inherited {
 				inheritedMap(result, intentNode.SourceTaskID)
 			}
@@ -2004,7 +2157,8 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 	return t.readExpTool("search_all_worker_traces",
 		locale.Text(t.language, "Usually unnecessary because most context is already supplied. Search other workers' execution traces in this task by q to recover observations not saved as facts, such as paths/tokens/errors.")+
 			locale.Text(t.language, "Your own intent's steps are excluded because they are already in your context.")+
-			locale.Text(t.language, "Returns only matching step summaries (up to 100 characters) with intent_id. Use get_worker_trace(intent_id, step_ids=[...]) for full content."),
+			locale.Text(t.language, "Returns only matching step summaries (up to 100 characters) with intent_id. Use get_worker_trace(intent_id, step_ids=[...]) for full content.\n")+
+			locale.Text(t.language, "Usage:\n1) Call when you suspect another worker saw a path/token/error not saved as a fact.\n2) Example: {\"q\":\"jwt\",\"limit\":20}"),
 		obj(map[string]any{
 			"q":     str(locale.Text(t.language, "Keyword searched in all workers' step summaries and full output")),
 			"limit": intp(locale.Text(t.language, "Optional result limit, default 100")),
@@ -2053,7 +2207,8 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 	return t.readExpTool("list_worker_traces",
 		locale.Text(t.language, "Usually unnecessary because most information is supplied. List executed worker/intent entries in this task: intent_id, one-sentence direction summary, and state.")+
 			locale.Text(t.language, "Workers cannot browse the exploration graph directly. Use this to locate relevant work, then get_worker_trace(intent_id) for steps and get_worker_trace(intent_id, step_ids=[...]) for details.")+
-			locale.Text(t.language, "Includes running/done/exhausted/blocked/stopped intents, not unexecuted open ones. Your scope remains your assigned intent; other traces are only to reuse observations and avoid duplicate work."),
+			locale.Text(t.language, "Includes running/done/exhausted/blocked/stopped intents, not unexecuted open ones. Your scope remains your assigned intent; other traces are only to reuse observations and avoid duplicate work.\n")+
+			locale.Text(t.language, "Usage:\n1) Call to find past worker intent_ids matching a keyword before calling get_worker_trace.\n2) Example: {\"q\":\"login\",\"limit\":20}"),
 		obj(map[string]any{
 			"q":     str(locale.Text(t.language, "Optional summary keyword filter")),
 			"limit": intp(locale.Text(t.language, "Optional result limit, default 50")),

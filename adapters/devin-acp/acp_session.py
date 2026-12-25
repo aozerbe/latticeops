@@ -53,7 +53,7 @@ class ACPError(Exception):
 
 
 RATE_LIMIT_RE = re.compile(
-    r"rate[\s_-]*limit|too many requests|quota[\s_-]*exceeded|limit will reset|reached .*limit"
+    r"rate[\s_-]*limit|too many requests|quota[\s_-]*exceeded|quota.*exhausted|limit will reset|reached .*limit"
     r"|usage[\s_-]*limit|(?:hourly|daily|weekly|monthly)[\s_-]*limit|429",
     re.IGNORECASE,
 )
@@ -140,8 +140,10 @@ class ACPSession:
         self.state_dir = state_dir
         self.proc = None
         self.session_id = None
+        self.scratch_cwd = None
         self._next_id = 1
         self._send_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._pending = {}
         self._pending_lock = threading.Lock()
         self._stderr_tail = deque(maxlen=40)
@@ -154,6 +156,9 @@ class ACPSession:
         self._generation = 0
         self._tools_hash = None
         self._sent_hashes = []
+        self._turn_permission_denials = 0
+        self._last_turn_permission_denied = False
+        self._cancel_sent = False
 
     def start(self):
         config_path, scratch_root = prepare_runtime(self.state_dir)
@@ -290,10 +295,27 @@ class ACPSession:
         mid = msg.get("id")
         method = msg.get("method")
         if method == "session/request_permission":
+            self._turn_permission_denials += 1
             response = {"jsonrpc": "2.0", "id": mid, "result": {"outcome": {"outcome": "cancelled"}}}
         else:
+            if isinstance(method, str) and (method.startswith("fs/") or method.startswith("terminal/")):
+                self._turn_permission_denials += 1
             response = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Denied by LatticeOps Devin ACP bridge"}}
-        self._send(response)
+        try:
+            self._send(response)
+        except ACPError:
+            return
+        if (
+            self._turn_permission_denials >= 3
+            and not self._cancel_sent
+            and self.session_id
+            and not any("<sw_tool" in p.lower() or "<tool_call" in p.lower() for p in self._text_parts)
+        ):
+            self._cancel_sent = True
+            try:
+                self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session_id}})
+            except ACPError:
+                pass
 
     def _chunk_text(self, value):
         if isinstance(value, str):
@@ -323,12 +345,17 @@ class ACPSession:
                 self._on_reasoning(text)
 
     def _send(self, obj):
-        if not self.proc or not self.proc.stdin:
-            raise ACPError("Devin ACP process is not running")
         data = json.dumps(obj, separators=(",", ":")) + "\n"
         with self._send_lock:
-            self.proc.stdin.write(data)
-            self.proc.stdin.flush()
+            proc = self.proc
+            stdin = proc.stdin if proc else None
+            if not proc or not stdin or getattr(stdin, "closed", False):
+                raise ACPError("Devin ACP process is not running")
+            try:
+                stdin.write(data)
+                stdin.flush()
+            except (BrokenPipeError, OSError, EOFError, ValueError) as exc:
+                raise ACPError(f"Devin ACP process pipe closed: {exc}") from exc
 
     def _request(self, method, params, timeout):
         mid = self._next_id
@@ -359,6 +386,8 @@ class ACPSession:
     def _prompt(self, prompt, timeout_seconds, on_text, on_reasoning):
         self._text_parts = []
         self._reasoning_parts = []
+        self._turn_permission_denials = 0
+        self._cancel_sent = False
         self._emitted.clear()
         self._on_text = on_text
         self._on_reasoning = on_reasoning
@@ -371,6 +400,10 @@ class ACPSession:
             self._on_text = None
             self._on_reasoning = None
         return result, "".join(self._text_parts), "".join(self._reasoning_parts)
+
+    def _has_sw_tool_markup(self, text: str) -> bool:
+        lower = (text or "").lower()
+        return "<sw_tool" in lower or "<tool_call" in lower
 
     def run_turn(self, turns, tools, tool_choice, timeout_seconds, prompt_token_budget, on_text=None, on_reasoning=None) -> TurnResult:
         incoming_hashes = [turn_hash(t) for t in turns]
@@ -387,7 +420,7 @@ class ACPSession:
             delta = turns[len(self._sent_hashes):]
             if not delta:
                 raise ACPError("no new transcript turns for incremental ACP prompt")
-            prompt = format_delta_prompt(delta, has_tools=bool(tools))
+            prompt = format_delta_prompt(delta, has_tools=bool(tools), native_tool_rejected=self._last_turn_permission_denied)
             try:
                 result, text, reasoning = self._prompt(prompt, timeout_seconds, on_text, on_reasoning)
                 reused = True
@@ -406,26 +439,60 @@ class ACPSession:
             prompt = format_initial_prompt(turns, tools or [], tool_choice, prompt_token_budget)
             result, text, reasoning = self._prompt(prompt, timeout_seconds, on_text, on_reasoning)
             reused = False
+
+        had_denial = self._turn_permission_denials > 0
+        self._last_turn_permission_denied = had_denial
+        if (
+            tools
+            and had_denial
+            and not self._has_sw_tool_markup(text)
+            and self.alive()
+            and self.session_id
+            and (self._cancel_sent or self._turn_permission_denials >= 2 or not text.strip())
+        ):
+            corrective = format_delta_prompt(
+                [
+                    "System: [Bridge notice] Native Devin tools are disabled and your permission request was cancelled. "
+                    'Do NOT call native tools. Emit a plain-text <sw_tool>{"name":"<tool_name>","arguments":{}}</sw_tool> block for the required declared host tool now, or answer directly without tools if none is needed.'
+                ],
+                has_tools=True,
+                native_tool_rejected=True,
+            )
+            c_result, c_text, c_reasoning = self._prompt(corrective, timeout_seconds, on_text, on_reasoning)
+            result = c_result or result
+            if c_text:
+                text = (text + "\n" + c_text).strip() if text.strip() else c_text
+            if c_reasoning:
+                reasoning = (reasoning + "\n" + c_reasoning).strip() if reasoning else c_reasoning
+            self._last_turn_permission_denied = self._turn_permission_denials > 0
+
         self._sent_hashes = incoming_hashes
         self._tools_hash = incoming_tools_hash
         stop = result.get("stopReason") or result.get("stop_reason") or "end_turn"
         return TurnResult(text, reasoning, stop, len(prompt), reused)
 
     def close(self):
-        self._generation += 1
-        proc = self.proc
-        self.proc = None
-        self.session_id = None
-        self._sent_hashes = []
-        self._tools_hash = None
+        with self._close_lock:
+            self._generation += 1
+            proc = self.proc
+            self.proc = None
+            self.session_id = None
+            self._sent_hashes = []
+            self._tools_hash = None
+            scratch = self.scratch_cwd
+            self.scratch_cwd = None
         if not proc:
-            shutil.rmtree(self.scratch_cwd, ignore_errors=True)
+            if scratch:
+                shutil.rmtree(scratch, ignore_errors=True)
+            self._fail_pending(ACPError("Devin ACP session closed"))
+            self._closed.set()
             return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except Exception:
-            pass
+        with self._send_lock:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
         if proc.poll() is None:
             try:
                 proc.send_signal(signal.SIGTERM)
@@ -446,7 +513,8 @@ class ACPSession:
             except Exception:
                 pass
         self._fail_pending(ACPError("Devin ACP session closed"))
-        shutil.rmtree(self.scratch_cwd, ignore_errors=True)
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
         self._closed.set()
 
 
@@ -554,6 +622,13 @@ class ACPSessionPool:
             with entry.lock:
                 if entry.session:
                     entry.session.close()
+
+    def cancel_key(self, session_key, model_uid):
+        key = (session_key, model_uid)
+        with self._lock:
+            entry = self._entries.pop(key, None)
+        if entry and entry.session:
+            entry.session.close()
 
     def active_count(self):
         with self._lock:

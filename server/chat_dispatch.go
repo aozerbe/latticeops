@@ -210,6 +210,7 @@ func (s *Server) executeChatRun(ctx context.Context, run chatstate.Run) (runErr 
 			return chatstate.ErrGone
 		}
 		ctx = intercept.WithConvID(ctx, c.ID)
+		ctx = agent.WithTaskContext(ctx, s.conversationAgentContext(c))
 		if run.SourceKind == "external" {
 			return s.executeExternalConversation(ctx, c, message)
 		}
@@ -268,6 +269,7 @@ func (s *Server) executeChatRun(ctx context.Context, run chatstate.Run) (runErr 
 	}
 	s.engine.BeginLLMCall(t.ID)
 	defer s.engine.EndLLMCall(t.ID)
+	ctx = agent.WithTaskContext(ctx, taskAgentContext(t))
 	_, err = ma.Chat(ctx, run.Session.TaskID, seg, s.m.Assets(), t.Store, t.Goal, message, emit, t.Notify, func() { s.reviveTask(t) }, t.NotifyGoal, t.NotifyHint)
 	return err
 }

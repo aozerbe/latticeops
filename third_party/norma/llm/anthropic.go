@@ -1,12 +1,15 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"net/http"
+	"strings"
 )
 
 type anthropicProvider struct{ cfg Config }
@@ -57,14 +60,14 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	// only when thinking is actively "enabled"; any other mode (incl. "disabled")
 	// strips them so Anthropic does not reject the request.
 	thinkingType := p.cfg.ThinkingType
-	thinkingEnabled := thinkingType != ""
 	if req.Thinking != "" {
 		thinkingType = req.Thinking
-		thinkingEnabled = req.Thinking == "enabled"
 	}
+	thinkingEnabled := thinkingType != "" && thinkingType != "disabled"
+	msgs := sanitizeAnthropicMessages(req.Messages, thinkingEnabled)
 	body := anthropicReq{
 		Model:         p.cfg.Model,
-		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
+		Messages:      msgs,
 		MaxTokens:     maxTok,
 		Temperature:   req.Temperature,
 		StopSequences: req.Stop,
@@ -72,7 +75,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 		System:        buildAnthropicSystem(req),
 	}
 	for _, t := range req.Tools {
-		body.Tools = append(body.Tools, anthropicTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
+		body.Tools = append(body.Tools, anthropicTool{Name: t.Name, Description: t.Description, InputSchema: normalizeToolSchema(t.InputSchema)})
 	}
 	if thinkingType != "" {
 		body.Thinking = &anthropicThinking{Type: thinkingType}
@@ -105,6 +108,8 @@ func buildAnthropicSystem(req CompletionRequest) []anthropicSystemBlock {
 	}
 }
 
+var errAnthropicStreamTruncated = errors.New("anthropic: stream ended before message_stop")
+
 func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
 		body, err := p.buildBody(req, true)
@@ -123,10 +128,27 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			return
 		}
 		defer resp.Body.Close()
-		scan := newSSEScanner(resp.Body)
+		rawJSON, isJSON, bodyReader, perr := peekLeadingJSON(resp.Body)
+		if perr != nil {
+			yield(StreamEvent{}, perr)
+			return
+		}
+		if isJSON {
+			if err := parseAnthropicErrorBody(rawJSON); err != nil {
+				yield(StreamEvent{}, err)
+				return
+			}
+			yield(StreamEvent{}, errAnthropicStreamTruncated)
+			return
+		}
+		scan := newSSEScanner(bodyReader)
+		sawStop := false
 		for {
 			_, data, serr := scan.next()
 			if serr == io.EOF {
+				if !sawStop {
+					yield(StreamEvent{}, errAnthropicStreamTruncated)
+				}
 				return
 			}
 			if serr != nil {
@@ -143,6 +165,9 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			}
 			if !ok {
 				continue
+			}
+			if ev.Type == SEMessageStop {
+				sawStop = true
 			}
 			if !yield(ev, nil) {
 				return
@@ -299,12 +324,36 @@ func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
 		return StreamEvent{Type: SEMessageStop}, true, nil
 	case "error":
 		msg := "stream error"
-		if f.Error != nil {
-			msg = f.Error.Message
+		if f.Error != nil && strings.TrimSpace(f.Error.Message) != "" {
+			msg = strings.TrimSpace(f.Error.Message)
 		}
 		return StreamEvent{}, false, fmt.Errorf("anthropic: %s", msg)
 	}
+	if f.Error != nil && strings.TrimSpace(f.Error.Message) != "" {
+		return StreamEvent{}, false, fmt.Errorf("anthropic: %s", strings.TrimSpace(f.Error.Message))
+	}
 	return StreamEvent{}, false, nil
+}
+
+func parseAnthropicErrorBody(raw []byte) error {
+	var f struct {
+		Type  string `json:"type"`
+		Error *struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return fmt.Errorf("anthropic: unexpected JSON stream body: %s", truncate(string(bytes.TrimSpace(raw)), 500))
+	}
+	if f.Error != nil || f.Type == "error" {
+		msg := "error response"
+		if f.Error != nil && strings.TrimSpace(f.Error.Message) != "" {
+			msg = strings.TrimSpace(f.Error.Message)
+		}
+		return fmt.Errorf("anthropic: %s", msg)
+	}
+	return nil
 }
 
 type anthropicUsage struct {
@@ -383,4 +432,64 @@ func mergeAdjacentSameRole(msgs []Message) []Message {
 		out = append(out, m)
 	}
 	return out
+}
+
+// sanitizeAnthropicMessages filters thinking blocks when disabled, enforces
+// strict adjacent assistant(tool_use) -> user(tool_result) pairing, normalizes
+// empty tool_use inputs to "{}", drops emptied turns, and coalesces adjacent
+// same-role messages so Anthropic never rejects orphaned blocks or role repeats.
+func sanitizeAnthropicMessages(msgs []Message, thinkingEnabled bool) []Message {
+	filtered := mergeAdjacentSameRole(filterThinkingBlocks(msgs, thinkingEnabled))
+	if len(filtered) == 0 {
+		return filtered
+	}
+
+	// First pass: for each assistant message at i, keep tool_use blocks only if
+	// i+1 is a user message containing a matching non-empty tool_result.
+	pairedUse := make([]map[string]bool, len(filtered))
+	for i, m := range filtered {
+		if m.Role != RoleAssistant {
+			continue
+		}
+		nextResults := map[string]bool{}
+		if i+1 < len(filtered) && filtered[i+1].Role == RoleUser {
+			for _, b := range filtered[i+1].Content {
+				if b.Type == BlockToolResult && b.ToolUseID != "" {
+					nextResults[b.ToolUseID] = true
+				}
+			}
+		}
+		used := map[string]bool{}
+		for _, b := range m.Content {
+			if b.Type == BlockToolUse && b.ID != "" && nextResults[b.ID] {
+				used[b.ID] = true
+			}
+		}
+		pairedUse[i] = used
+	}
+
+	out := make([]Message, 0, len(filtered))
+	for i, m := range filtered {
+		kept := make([]ContentBlock, 0, len(m.Content))
+		for _, b := range m.Content {
+			switch b.Type {
+			case BlockToolUse:
+				if m.Role != RoleAssistant || b.ID == "" || !pairedUse[i][b.ID] {
+					continue
+				}
+				if len(bytes.TrimSpace(b.Input)) == 0 {
+					b.Input = json.RawMessage("{}")
+				}
+			case BlockToolResult:
+				if m.Role != RoleUser || i == 0 || !pairedUse[i-1][b.ToolUseID] {
+					continue
+				}
+			}
+			kept = append(kept, b)
+		}
+		if len(kept) > 0 {
+			out = append(out, Message{Role: m.Role, Content: kept})
+		}
+	}
+	return mergeAdjacentSameRole(out)
 }

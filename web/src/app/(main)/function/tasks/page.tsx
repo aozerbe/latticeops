@@ -18,14 +18,15 @@ import {
 import {
   ArchiveIcon,
   ArrowDownIcon,
+  ArrowRightIcon,
   ArrowUpDownIcon,
   ArrowUpIcon,
-  ChevronRightIcon,
+  CpuIcon,
   EyeIcon,
+  FolderIcon,
   FolderInputIcon,
   GripVerticalIcon,
   Loader2Icon,
-  PaperclipIcon,
   PauseIcon,
   PencilIcon,
   PinIcon,
@@ -37,17 +38,17 @@ import {
   SlidersHorizontalIcon,
   StarIcon,
   TagsIcon,
+  TargetIcon,
   Trash2Icon,
   Undo2Icon,
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
-import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
-import { TaskTemplateControls } from "@/components/task-template-controls";
+import { TaskCreateSheet } from "@/components/task-create-sheet";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -63,18 +64,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import {
-  Combobox,
-  ComboboxChip,
-  ComboboxChips,
-  ComboboxChipsInput,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxItem,
-  ComboboxList,
-  ComboboxValue,
-} from "@/components/ui/combobox";
 import {
   Dialog,
   DialogClose,
@@ -85,7 +74,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Field,
   FieldContent,
@@ -98,6 +87,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { Label } from "@/components/ui/label";
+import {
+  SectionDivider,
+  SectionEyebrow,
+  SpotlightCard,
+  TerminalBootCard,
+  type TerminalBootLine,
+} from "@/components/ui/ozerol-primitives";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -111,64 +107,40 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/i18n";
 import { getIntlLocale, translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { taskSubtitle, taskTitle } from "@/lib/task-title";
 import type {
-  AssetInterceptRuleInput,
-  ChatAttachment,
-  Company,
   DeleteTaskOptions,
   DeleteTaskResult,
-  LLMProfile,
   Task,
   TaskArchive,
   TaskArchiveState,
   TaskCategory,
+  TaskKind,
   TaskStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-// fmtBytes renders a human file size for the upload manifest.
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
-
-// UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
-// description, so re-uploads append under the same block instead of adding a new header.
-const UPLOAD_MARKER = swt("interface.m0816");
-
-// appendUploads folds newly-uploaded files' ABSOLUTE paths into the description as a
-// Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block:
-// first upload adds the header, later uploads append bullets under it.
-function appendUploads(desc: string, atts: ChatAttachment[]): string {
-  const bullets = atts.map((a) => `- ${a.abs ?? a.path}（${fmtBytes(a.size)}）`).join("\n");
-  if (desc.includes(UPLOAD_MARKER)) {
-    return `${desc.replace(/\s*$/, "")}\n${bullets}\n`;
-  }
-  const head = desc.trim() ? `${desc.replace(/\s*$/, "")}\n\n` : "";
-  return swt("interface.m0817", { p0: head, p1: UPLOAD_MARKER, p2: bullets });
-}
+import { buildWorkspaceHubLink, normalizeTaskKind, TASK_KIND_META } from "@/lib/workspace-helpers";
 
 // POLL_MS is the task-list refresh interval. Task state moves on the server (planner /
 // worker), so pull the list; 10 seconds is sufficient for status, progress, and token changes.
 const POLL_MS = 10_000;
-const MAX_SOURCE_TASKS = 8;
+const SERVER_UNREACHABLE = "app.serverUnreachable";
 
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
 function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
+  if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
   return String(n);
 }
 
@@ -217,7 +189,7 @@ function deleteDetails(result: DeleteCounts): string[] {
 
 function deleteSummary(result: DeleteTaskResult): string {
   const details = deleteDetails(result);
-  return details.length > 0 ? swt("interface.m0824", { p0: details.join("，") }) : swt("interface.m0825");
+  return details.length > 0 ? swt("interface.m0824", { p0: details.join(", ") }) : swt("interface.m0825");
 }
 
 // fmtDateTime renders a unix-seconds timestamp as a compact local date-time
@@ -340,9 +312,14 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 
 export default function TasksPage() {
   "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
+  const { t: swt } = useI18n();
 
   const [activeTab, setActiveTab] = React.useState("current");
+  const [loaded, setLoaded] = React.useState(false);
+  const [loadError, setLoadError] = React.useState("");
+  const [createOpen, setCreateOpen] = React.useState(false);
+  const [initialSourceDir, setInitialSourceDir] = React.useState<string | undefined>(undefined);
+  const [initialTaskKind, setInitialTaskKind] = React.useState<TaskKind | undefined>(undefined);
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
@@ -496,14 +473,19 @@ export default function TasksPage() {
     api
       .tasks()
       .then((r) => {
+        setLoaded(true);
+        setLoadError("");
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
         lastRef.current = sig;
         setTasks(next);
       })
-      .catch(() => {
-        // Polling is best-effort; the next interval retries automatically.
+      .catch((error: Error) => {
+        // The next interval retries. Say so: an unreachable server is not an empty list.
+        // fetch rejects with a TypeError whose text is the browser's own, not a server message.
+        // Keep the message key and translate it on render, so a language switch neither refetches nor leaves old text.
+        setLoadError(error instanceof TypeError || !error.message ? SERVER_UNREACHABLE : error.message);
       });
   }, []);
 
@@ -517,6 +499,25 @@ export default function TasksPage() {
       .catch(() => {
         // Category management remains retryable without blocking the task list.
       });
+  }, []);
+
+  // The setup guide or Workspace IDE links here with ?new=1 to start a task.
+  React.useEffect(() => {
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get("new") !== "1") return;
+    const srcDir = sp.get("source_dir")?.trim();
+    const kindParam = sp.get("task_kind")?.trim();
+    if (srcDir) setInitialSourceDir(srcDir);
+    if (
+      kindParam === "pentest" ||
+      kindParam === "reverse_engineering" ||
+      kindParam === "source_audit" ||
+      kindParam === "general"
+    ) {
+      setInitialTaskKind(kindParam);
+    }
+    setCreateOpen(true);
+    window.history.replaceState(null, "", window.location.pathname);
   }, []);
 
   React.useEffect(() => {
@@ -579,7 +580,7 @@ export default function TasksPage() {
         throw e;
       }
     },
-    [load, swt],
+    [swt, load],
   );
 
   // controlTask handles inline pause/resume; bulk uses controlTasksBatch, avoiding selection for single-row actions.
@@ -607,7 +608,7 @@ export default function TasksPage() {
         load();
       }
     },
-    [load, swt],
+    [swt, load],
   );
 
   const renameTask = React.useCallback(
@@ -622,7 +623,7 @@ export default function TasksPage() {
         throw error;
       }
     },
-    [load, swt],
+    [swt, load],
   );
 
   const toggleTaskPinned = React.useCallback(
@@ -643,7 +644,7 @@ export default function TasksPage() {
         throw error;
       }
     },
-    [load, swt],
+    [swt, load],
   );
 
   const queueTaskArchive = React.useCallback(
@@ -659,7 +660,7 @@ export default function TasksPage() {
         throw error;
       }
     },
-    [load, swt],
+    [swt, load],
   );
 
   // deleteTasks processes selected tasks individually because no bulk endpoint exists and each deletion
@@ -687,7 +688,7 @@ export default function TasksPage() {
           total.files_deleted = total.files_deleted || r.files_deleted;
           total.findings_deleted += r.findings_deleted;
           total.llm_records_deleted += r.llm_records_deleted;
-          if (r.cleanup_warning) warnings.push(`#${id}：${r.cleanup_warning}`);
+          if (r.cleanup_warning) warnings.push(`#${id}: ${r.cleanup_warning}`);
           deleted.push(id);
         } catch (e) {
           failed.push({ id, message: (e as Error).message });
@@ -703,9 +704,9 @@ export default function TasksPage() {
         });
         const details = deleteDetails(total);
         const summary =
-          swt("interface.m0839", { p0: deleted.length }) + (details.length > 0 ? `（${details.join("，")}）` : "");
+          swt("interface.m0839", { p0: deleted.length }) + (details.length > 0 ? ` (${details.join(", ")})` : "");
         if (warnings.length > 0) {
-          toast.warning(swt("interface.m0829", { p0: summary, p1: warnings.join("；") }));
+          toast.warning(swt("interface.m0829", { p0: summary, p1: warnings.join("; ") }));
         } else {
           toast.success(summary);
         }
@@ -713,15 +714,15 @@ export default function TasksPage() {
       if (failed.length > 0) {
         const head = failed
           .slice(0, 3)
-          .map((f) => `#${f.id}（${f.message}）`)
-          .join("；");
+          .map((f) => `#${f.id} (${f.message})`)
+          .join("; ");
         toast.error(
           swt("interface.m0840", { p0: failed.length, p1: head, p2: failed.length > 3 ? swt("interface.m0114") : "" }),
         );
       }
       load();
     },
-    [load, swt],
+    [swt, load],
   );
 
   const selectedTasks = React.useMemo(() => tasks.filter((task) => selectedIds.has(task.id)), [tasks, selectedIds]);
@@ -750,8 +751,8 @@ export default function TasksPage() {
           p0: failed.length,
           p1: failed
             .slice(0, 3)
-            .map((item) => `#${item.id}（${item.error || swt("interface.m0843")}）`)
-            .join("；"),
+            .map((item) => `#${item.id} (${item.error || swt("interface.m0843")})`)
+            .join("; "),
         }),
       );
     }
@@ -759,7 +760,7 @@ export default function TasksPage() {
     setActiveTab("archived");
     lastRef.current = "";
     load();
-  }, [archivableTaskIDs, load, swt]);
+  }, [swt, archivableTaskIDs, load]);
 
   const controlSelectedTasks = React.useCallback(
     async (action: "pause" | "resume", ids: string[]) => {
@@ -786,8 +787,8 @@ export default function TasksPage() {
         if (failed.length > 0) {
           const details = failed
             .slice(0, 3)
-            .map((item) => `#${item.id}（${item.error || swt("interface.m0843")}）`)
-            .join("；");
+            .map((item) => `#${item.id} (${item.error || swt("interface.m0843")})`)
+            .join("; ");
           toast.error(
             swt("interface.m0848", {
               p0: failed.length,
@@ -809,7 +810,7 @@ export default function TasksPage() {
         setBatchControlling(null);
       }
     },
-    [batchControlling, load, swt],
+    [swt, batchControlling, load],
   );
 
   // Category updates are transactional, so failures can only be tasks deleted after selection.
@@ -834,8 +835,8 @@ export default function TasksPage() {
         if (failed.length > 0) {
           const details = failed
             .slice(0, 3)
-            .map((item) => `#${item.id}（${item.error || swt("interface.m0853")}）`)
-            .join("；");
+            .map((item) => `#${item.id} (${item.error || swt("interface.m0853")})`)
+            .join("; ");
           toast.error(
             swt("interface.m0854", {
               p0: failed.length,
@@ -851,22 +852,160 @@ export default function TasksPage() {
         setMovingCategory(false);
       }
     },
-    [movingCategory, refreshCategoriesAndTasks, selectedIds, swt],
+    [swt, movingCategory, refreshCategoriesAndTasks, selectedIds],
+  );
+
+  const taskSummary = React.useMemo(() => {
+    let running = 0;
+    let queued = 0;
+    let paused = 0;
+    let done = 0;
+    let failed = 0;
+    let totalFindings = 0;
+    let inFlight = 0;
+    for (const t of tasks) {
+      if (t.status === "running") running++;
+      else if (t.status === "queued" || t.queued) queued++;
+      else if (t.status === "paused") paused++;
+      else if (t.status === "done") done++;
+      else if (t.status === "failed" || t.status === "timeout") failed++;
+      inFlight += t.in_flight ?? 0;
+      if (t.findings) {
+        totalFindings += t.findings.critical + t.findings.high + t.findings.medium + t.findings.low;
+      }
+    }
+    return { running, queued, paused, done, failed, totalFindings, inFlight };
+  }, [tasks]);
+
+  const telemetryLines = React.useMemo<TerminalBootLine[]>(
+    () => [
+      {
+        label: swt("app.telemetryActiveTasks"),
+        value: `${taskSummary.running} running · ${taskSummary.queued} queued · ${taskSummary.paused} paused`,
+        tone: taskSummary.running > 0 ? "cyan" : "muted",
+      },
+      {
+        label: swt("app.telemetryWorkers"),
+        value: `${taskSummary.inFlight} active workers`,
+        tone: taskSummary.inFlight > 0 ? "cyan" : "muted",
+      },
+      {
+        label: swt("app.telemetryFindings"),
+        value: `${taskSummary.totalFindings} across ${tasks.length} tasks`,
+        tone: taskSummary.totalFindings > 0 ? "emerald" : "muted",
+      },
+      {
+        label: swt("app.telemetryCategories"),
+        value: String(categories.length),
+        tone: "muted",
+      },
+    ],
+    [swt, taskSummary, tasks.length, categories.length],
   );
 
   return (
-    <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
-      <TabsList className="mx-4 lg:mx-6">
-        <TabsTrigger value="current">{swt("interface.m0856")}</TabsTrigger>
-        <TabsTrigger value="archived">{swt("interface.m0857")}</TabsTrigger>
-      </TabsList>
+    <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-5">
+      {/* ── ozerol Asymmetric 7:5 Command Overview Hero Band ── */}
+      <section className="relative overflow-hidden rounded-xl border border-border/80 bg-card/70 p-5 shadow-xs sm:p-6 dark:border-slate-800/90 dark:bg-slate-950/60">
+        <div
+          aria-hidden="true"
+          className="bg-dot-grid pointer-events-none absolute inset-0 opacity-35 dark:opacity-45"
+        />
+        <div className="relative z-10 grid grid-cols-1 items-center gap-6 lg:grid-cols-12">
+          <div className="animate-fade-in min-w-0 space-y-4 lg:col-span-7">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+              <span className="inline-flex items-center gap-2 rounded border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 font-semibold text-cyan-700 dark:text-cyan-400">
+                <span className="inline-block size-2 animate-pulse rounded-full bg-cyan-500" />
+                {swt("app.commandQueueStatus")}
+              </span>
+              <span className="rounded border border-border/80 bg-background/70 px-2 py-1 text-[11px] tabular-nums text-muted-foreground dark:bg-slate-900/70">
+                {taskSummary.running} running · {taskSummary.paused} paused · {taskSummary.done} done
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              <h1 className="font-bold text-2xl tracking-tight sm:text-3xl">{swt("interface.m0190")}</h1>
+              <p className="font-mono font-semibold text-base text-cyan-600 sm:text-lg dark:text-cyan-400">
+                {swt("app.tasksHeroAccent")}
+              </p>
+            </div>
+
+            <div className="border-cyan-500 border-l-2 pl-4">
+              <p className="max-w-2xl text-sm leading-relaxed text-muted-foreground">{swt("app.tasksHeroLead")}</p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Button asChild size="sm" className="gap-1.5 font-mono text-xs">
+                <Link href="/master">
+                  <CpuIcon className="size-3.5" />
+                  {swt("app.launchMasterAgent")}
+                  <ArrowRightIcon className="size-3.5" />
+                </Link>
+              </Button>
+              <TaskCreateSheet
+                open={createOpen}
+                onOpenChange={(nextOpen) => {
+                  setCreateOpen(nextOpen);
+                  if (!nextOpen) {
+                    setInitialSourceDir(undefined);
+                    setInitialTaskKind(undefined);
+                  }
+                }}
+                tasks={tasks}
+                categories={categories}
+                initialSourceDir={initialSourceDir}
+                initialTaskKind={initialTaskKind}
+                onCreated={() => {
+                  setActiveTab("current");
+                  refreshCategoriesAndTasks();
+                }}
+                onCategoriesChanged={refreshCategoriesAndTasks}
+              />
+              <ConcurrencySettingsDialog />
+              <CategoryManagementSheet
+                categories={categories}
+                tasks={tasks}
+                onChanged={refreshCategoriesAndTasks}
+                onTaskMoved={applyTaskCategoryMove}
+              />
+            </div>
+          </div>
+
+          <div className="min-w-0 lg:col-span-5">
+            <SpotlightCard reticles className="border-slate-800/80 bg-slate-950/90 py-0">
+              <TerminalBootCard
+                title={swt("app.telemetryTitle")}
+                statusText={
+                  taskSummary.running > 0 ? swt("app.telemetryStatusActive") : swt("app.telemetryStatusStandby")
+                }
+                lines={telemetryLines}
+                footerHint={swt("app.telemetryFooterLoopback")}
+                className="border-0 bg-transparent shadow-none"
+              />
+            </SpotlightCard>
+          </div>
+        </div>
+      </section>
+
+      <SectionDivider />
+      <SectionEyebrow
+        eyebrow={swt("app.sectionTaskQueue")}
+        subtitle={swt("app.tasksHelp")}
+        rightSlot={
+          <TabsList>
+            <TabsTrigger value="current">{swt("interface.m0856")}</TabsTrigger>
+            <TabsTrigger value="archived">{swt("interface.m0857")}</TabsTrigger>
+          </TabsList>
+        }
+      />
       <TabsContent value="current">
         <Card>
-          <CardContent className="flex flex-col gap-4 px-0 pt-6">
+          <CardContent className="flex flex-col gap-4 px-0">
             <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
               <div className="relative w-full sm:max-w-xs">
-                <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+                <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
                 <Input
+                  aria-label={swt("interface.m0858")}
                   placeholder={swt("interface.m0858")}
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
@@ -877,7 +1016,7 @@ export default function TasksPage() {
                     type="button"
                     onClick={() => setQuery("")}
                     aria-label={swt("interface.m0859")}
-                    className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2"
                   >
                     <XIcon className="size-4" />
                   </button>
@@ -914,8 +1053,10 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
+              {/* The sortable column headers are hidden on narrow screens. */}
+              <TaskSortSelect field={sortField} direction={sortDirection} onSort={sortTasksBy} className="md:hidden" />
               <span className="text-muted-foreground text-xs tabular-nums">
-                {filtered.length}/{tasks.length} {swt("interface.m0328")}
+                {loaded ? `${filtered.length}/${tasks.length} ${swt("interface.m0328")}` : null}
               </span>
               {selectedIds.size > 0 && (
                 <>
@@ -976,29 +1117,51 @@ export default function TasksPage() {
                   <BulkDeleteTasksDialog ids={[...selectedIds]} onDelete={deleteTasks} />
                 </>
               )}
-              <ConcurrencySettingsDialog />
-              <CategoryManagementSheet
-                categories={categories}
-                tasks={tasks}
-                onChanged={refreshCategoriesAndTasks}
-                onTaskMoved={applyTaskCategoryMove}
-              />
-              <CreateTaskSheet
-                tasks={tasks}
-                categories={categories}
-                onCreated={refreshCategoriesAndTasks}
-                onCategoriesChanged={refreshCategoriesAndTasks}
-              />
             </div>
 
-            {tasks.length === 0 ? (
-              <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
-                {swt("interface.m0865")}
-              </div>
+            {loadError ? (
+              <Alert variant="destructive" className="mx-4 w-auto lg:mx-6">
+                <AlertTitle>{loaded ? swt("app.connectionLost") : swt("app.tasksLoadFailed")}</AlertTitle>
+                <AlertDescription className="flex flex-col items-start gap-2">
+                  {loaded ? null : loadError === SERVER_UNREACHABLE ? swt(SERVER_UNREACHABLE) : loadError}
+                  <Button size="sm" variant="outline" className="text-foreground" onClick={load}>
+                    {swt("interface.m0225")}
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            ) : null}
+            {!loaded ? (
+              loadError ? null : (
+                <TaskListSkeleton />
+              )
+            ) : tasks.length === 0 ? (
+              <Empty className="mx-4 w-auto border border-dashed lg:mx-6">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <TargetIcon />
+                  </EmptyMedia>
+                  <EmptyTitle>{swt("interface.m0152")}</EmptyTitle>
+                  <EmptyDescription>{swt("app.tasksEmptyHelp")}</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
             ) : filtered.length === 0 ? (
-              <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
-                {swt("interface.m0866")}
-              </div>
+              <Empty className="mx-4 w-auto border border-dashed lg:mx-6">
+                <EmptyHeader>
+                  <EmptyTitle>{swt("interface.m0866")}</EmptyTitle>
+                  <EmptyDescription>{swt("app.tasksNoMatchHelp")}</EmptyDescription>
+                </EmptyHeader>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setQuery("");
+                    setStatusFilter("all");
+                    setCategoryFilter("all");
+                  }}
+                >
+                  {swt("interface.m1093")}
+                </Button>
+              </Empty>
             ) : (
               <Table className="**:data-[slot='table-cell']:px-3 **:data-[slot='table-head']:px-3">
                 <TableHeader className="[&_tr]:border-t">
@@ -1015,33 +1178,34 @@ export default function TasksPage() {
                       label="ID"
                       activeField={sortField}
                       direction={sortDirection}
-                      className="font-mono"
+                      className="hidden font-mono md:table-cell"
                       onSort={sortTasksBy}
                     />
-                    <TableHead>{swt("interface.m0868")}</TableHead>
-                    <TableHead>{swt("interface.m0605")}</TableHead>
-                    <TableHead>{swt("interface.m0523")}</TableHead>
+                    <TableHead>{swt("app.taskColumn")}</TableHead>
                     <SortableTaskHead
                       field="status"
                       label={swt("interface.m0191")}
                       activeField={sortField}
                       direction={sortDirection}
+                      className="hidden md:table-cell"
                       onSort={sortTasksBy}
                     />
-                    <TableHead className="text-center">{swt("interface.m0193")}</TableHead>
-                    <TableHead className="text-center" title={swt("interface.m0869")}>
+                    <TableHead className="hidden min-w-20 whitespace-normal break-keep text-center md:table-cell">
+                      {swt("interface.m0193")}
+                    </TableHead>
+                    <TableHead className="hidden text-center md:table-cell" title={swt("interface.m0869")}>
                       <span className="block">{swt("interface.m0188")}</span>
-                      <span className="block font-normal text-[10px] text-muted-foreground">
+                      <span className="block text-muted-foreground text-[11px] font-normal">
                         {swt("interface.m0870")}
                       </span>
                     </TableHead>
-                    <TableHead className="text-center">{swt("interface.m0642")}</TableHead>
                     <SortableTaskHead
                       field="created"
                       label={swt("interface.m0871")}
                       activeField={sortField}
                       direction={sortDirection}
                       align="right"
+                      className="hidden min-w-[118px] whitespace-normal break-keep md:table-cell"
                       onSort={sortTasksBy}
                     />
                     <SortableTaskHead
@@ -1050,10 +1214,11 @@ export default function TasksPage() {
                       activeField={sortField}
                       direction={sortDirection}
                       align="right"
+                      className="hidden min-w-[110px] whitespace-normal break-keep md:table-cell"
                       onSort={sortTasksBy}
                     />
-                    <TableHead className="text-right">{swt("english.e077")}</TableHead>
-                    <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+                    <TableHead className="hidden text-right md:table-cell">{swt("english.e077")}</TableHead>
+                    <TableHead className="sticky right-0 z-10 hidden bg-card text-right md:table-cell shadow-[-1px_0_0_0_var(--border)]">
                       {swt("interface.m0228")}
                     </TableHead>
                   </TableRow>
@@ -1078,16 +1243,18 @@ export default function TasksPage() {
                 </TableBody>
               </Table>
             )}
-            <TablePagination
-              page={page}
-              pageSize={pageSize}
-              total={filtered.length}
-              onPageChange={setPage}
-              onPageSizeChange={(nextPageSize) => {
-                setPageSize(nextPageSize);
-                setPage(1);
-              }}
-            />
+            {loaded ? (
+              <TablePagination
+                page={page}
+                pageSize={pageSize}
+                total={filtered.length}
+                onPageChange={setPage}
+                onPageSizeChange={(nextPageSize) => {
+                  setPageSize(nextPageSize);
+                  setPage(1);
+                }}
+              />
+            ) : null}
           </CardContent>
         </Card>
       </TabsContent>
@@ -1143,7 +1310,7 @@ function SortableTaskHead({
         type="button"
         className={cn(
           "group/sort inline-flex h-full w-full items-center gap-1 outline-none focus-visible:underline",
-          align === "right" && "justify-end",
+          align === "right" && "justify-end text-right",
         )}
         aria-label={actionLabel}
         onClick={() => onSort(field)}
@@ -1152,6 +1319,61 @@ function SortableTaskHead({
         {taskSortIcon(active, direction)}
       </button>
     </TableHead>
+  );
+}
+
+function TaskSortSelect({
+  field,
+  direction,
+  onSort,
+  className,
+}: {
+  field: TaskSortField;
+  direction: SortDirection;
+  onSort: (field: TaskSortField) => void;
+  className?: string;
+}) {
+  "use no memo";
+  const { t: swt } = useI18n();
+
+  const labels: Record<TaskSortField, string> = {
+    id: "ID",
+    created: swt("interface.m0871"),
+    duration: swt("interface.m0872"),
+    status: swt("interface.m0191"),
+  };
+  const directionLabel = swt("interface.m0874", {
+    p0: labels[field],
+    p1: direction === "asc" ? swt("interface.m0594") : swt("interface.m0595"),
+  });
+
+  return (
+    <div className={cn("flex items-center gap-1", className)}>
+      <Select value={field} onValueChange={(value) => onSort(value as TaskSortField)}>
+        <SelectTrigger aria-label={swt("app.sortBy")}>
+          <span className="text-muted-foreground">{swt("app.sortBy")}</span>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectGroup>
+            {TASK_SORT_FIELDS.map((option) => (
+              <SelectItem key={option} value={option}>
+                {labels[option]}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+      <Button
+        size="icon"
+        variant="outline"
+        aria-label={directionLabel}
+        title={directionLabel}
+        onClick={() => onSort(field)}
+      >
+        {taskSortIcon(true, direction)}
+      </Button>
+    </div>
   );
 }
 
@@ -1197,7 +1419,7 @@ function ConcurrencySettingsDialog() {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button size="sm" variant="outline" className="ml-auto" aria-label={swt("interface.m0877")}>
+        <Button size="sm" variant="outline" aria-label={swt("interface.m0877")}>
           <SlidersHorizontalIcon /> {swt("interface.m0878")}
         </Button>
       </DialogTrigger>
@@ -1270,6 +1492,16 @@ const TaskRow = React.memo(function TaskRow({
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
 
+  const subtitle = taskSubtitle(task);
+  const hasGoals = typeof task.goals_total === "number" && task.goals_total > 0;
+  const goalProgress = hasGoals ? `${task.goals_met}/${task.goals_total}` : "—";
+  const findingCounts = <FindingCounts findings={task.findings} />;
+  const runtimeSecs = taskDuration(task, nowSec);
+  const runtime = runtimeSecs > 0 ? fmtDuration(runtimeSecs) : "—";
+  const actionProps = { task, onDelete, onControl, onTogglePinned, onArchive };
+  const kind = normalizeTaskKind(task.task_kind);
+  const kindMeta = TASK_KIND_META[kind];
+
   return (
     <TableRow className="group border-border/60" data-state={selected ? "selected" : undefined}>
       <TableCell>
@@ -1279,82 +1511,102 @@ const TaskRow = React.memo(function TaskRow({
           aria-label={swt("interface.m0884", { p0: task.id })}
         />
       </TableCell>
-      <TableCell>
-        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{task.id}</code>
+      <TableCell className="hidden md:table-cell">
+        <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">{task.id}</code>
       </TableCell>
-      <TableCell className="font-medium">
-        <div className="flex max-w-xs items-center gap-2">
+      {/* Takes the width the other columns leave, so long text truncates instead of pushing them out. */}
+      <TableCell className="w-full max-w-0 whitespace-normal md:min-w-48">
+        <div className="flex min-w-0 items-center gap-2 font-medium">
           <TaskNameEditor task={task} onRename={onRename} />
+          <Badge
+            variant="outline"
+            className={cn("hidden shrink-0 font-mono text-[10px] sm:inline-flex", kindMeta.badgeClass)}
+          >
+            {kindMeta.shortLabel}
+          </Badge>
+          {task.source_dir ? (
+            <Link
+              href={buildWorkspaceHubLink(task.source_dir)}
+              className="hidden max-w-44 items-center gap-1 truncate rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:border-cyan-500/40 hover:text-foreground lg:inline-flex"
+              title={task.source_dir}
+            >
+              <FolderIcon className="size-2.5 shrink-0" />
+              <span className="truncate">{task.source_dir}</span>
+            </Link>
+          ) : null}
           {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && (
-            <PinIcon className="size-4 shrink-0 text-primary" aria-label={swt("interface.m0094")} />
+            <PinIcon className="text-primary size-4 shrink-0" aria-label={swt("interface.m0094")} />
           )}
         </div>
-      </TableCell>
-      <TableCell className="max-w-40 text-muted-foreground">
-        <Link
-          href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
-          className="block truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          title={task.description}
-        >
-          {task.description}
-        </Link>
-      </TableCell>
-      <TableCell className="max-w-40 truncate text-muted-foreground" title={task.goal}>
-        {task.goal}
-      </TableCell>
-      <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
-      </TableCell>
-      <TableCell className="text-center text-muted-foreground text-xs tabular-nums">
-        {typeof task.goals_total === "number" && task.goals_total > 0 ? (
-          `${task.goals_met}/${task.goals_total}`
-        ) : (
-          <span className="text-muted-foreground">—</span>
+        {subtitle && (
+          <p className="truncate text-muted-foreground text-xs" title={task.description}>
+            {subtitle}
+          </p>
         )}
-      </TableCell>
-      <TableCell className="text-center text-xs tabular-nums">
-        {(() => {
-          const f = task.findings;
-          const total = f ? f.critical + f.high + f.medium + f.low : 0;
-          if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
-          const seg = (n: number, cls: string) => <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>;
-          return (
-            <span className="whitespace-nowrap font-medium" title={swt("interface.m0869")}>
-              {seg(f.critical, "text-rose-600 dark:text-rose-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.high, "text-red-600 dark:text-red-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.medium, "text-amber-600 dark:text-amber-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.low, "text-slate-600 dark:text-slate-400")}
+        <p className="flex min-w-0 items-center gap-1 text-muted-foreground text-xs" title={task.goal}>
+          <TargetIcon className="size-3 shrink-0" aria-label={swt("interface.m0523")} />
+          <span className="truncate">{task.goal}</span>
+        </p>
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground text-xs tabular-nums md:hidden">
+          <span>
+            ID <code className="text-foreground">{task.id}</code>
+          </span>
+          <span>
+            {swt("app.metricValue", { label: swt("interface.m0871"), value: fmtDateTime(task.created_unix) })}
+          </span>
+          <span>{swt("app.metricValue", { label: swt("interface.m0872"), value: runtime })}</span>
+          {task.tokens ? (
+            <span>
+              {swt("english.e077")} {swt("interface.m0164")} {fmtTokens(task.tokens.input_tokens)}
+              {swt("interface.m0886")}
+              {fmtTokens(task.tokens.cache_read_tokens)}
+              {swt("interface.m0887")}
+              {fmtTokens(task.tokens.output_tokens)}
             </span>
-          );
-        })()}
+          ) : null}
+        </div>
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 md:hidden">
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <StatusBadge domain="task" value={task.status} dot />
+            {hasGoals && (
+              <span className="text-muted-foreground tabular-nums">
+                {swt("app.metricValue", { label: swt("interface.m0193"), value: goalProgress })}
+              </span>
+            )}
+            <span className="flex items-center gap-1">
+              <span className="text-muted-foreground">{swt("interface.m0188")}</span>
+              {findingCounts}
+            </span>
+          </span>
+          <TaskRowActions {...actionProps} />
+        </div>
       </TableCell>
-      <TableCell className="text-center text-xs tabular-nums">
-        {task.in_flight && task.in_flight > 0 ? (
-          <span className="font-medium text-foreground">{task.in_flight}</span>
-        ) : (
-          <span className="text-muted-foreground">0</span>
-        )}
+      <TableCell className="hidden md:table-cell">
+        <StatusBadge domain="task" value={task.status} dot />
+        {task.bootstrapping ? (
+          <p className="mt-1 whitespace-normal break-keep font-mono text-[10px] text-cyan-600 dark:text-cyan-400">
+            {task.phase ?? swt("app.taskBootstrapping")}
+          </p>
+        ) : null}
+        {task.in_flight ? (
+          <p className="mt-1 whitespace-normal break-keep text-muted-foreground text-xs tabular-nums">
+            {swt("app.metricValue", { label: swt("interface.m0642"), value: task.in_flight })}
+          </p>
+        ) : null}
       </TableCell>
-      <TableCell className="whitespace-nowrap text-right text-muted-foreground text-xs tabular-nums">
+      <TableCell className="hidden md:table-cell text-muted-foreground text-center text-xs tabular-nums">
+        {goalProgress}
+      </TableCell>
+      <TableCell className="hidden md:table-cell text-center text-xs tabular-nums">{findingCounts}</TableCell>
+      <TableCell className="hidden md:table-cell text-muted-foreground text-right text-xs whitespace-nowrap tabular-nums">
         {fmtDateTime(task.created_unix)}
       </TableCell>
-      <TableCell className="whitespace-nowrap text-right text-xs tabular-nums">
-        {(() => {
-          const secs = taskDuration(task, nowSec);
-          if (secs <= 0) return <span className="text-muted-foreground">—</span>;
-          return (
-            <span className={task.status === "running" ? "text-foreground" : "text-muted-foreground"}>
-              {fmtDuration(secs)}
-            </span>
-          );
-        })()}
+      <TableCell className="hidden md:table-cell text-right text-xs whitespace-nowrap tabular-nums">
+        <span className={task.status === "running" ? "text-foreground" : "text-muted-foreground"}>{runtime}</span>
       </TableCell>
       <TableCell
-        className="whitespace-nowrap text-right text-xs tabular-nums"
+        className="hidden md:table-cell text-right text-xs whitespace-nowrap tabular-nums"
         title={
           task.tokens
             ? swt("interface.m0885", {
@@ -1368,37 +1620,93 @@ const TaskRow = React.memo(function TaskRow({
         {task.tokens ? (
           <span className="text-muted-foreground">
             {swt("interface.m0164")} <span className="text-foreground">{fmtTokens(task.tokens.input_tokens)}</span>
-            {swt("interface.m0886")}
+            <br />
+            {swt("interface.m0886").replace(/^[\s·]+/, "")}
             <span className="text-foreground">{fmtTokens(task.tokens.cache_read_tokens)}</span>
-            {swt("interface.m0887")}
+            <br />
+            {swt("interface.m0887").replace(/^[\s·]+/, "")}
             <span className="text-foreground">{fmtTokens(task.tokens.output_tokens)}</span>
           </span>
         ) : (
           "—"
         )}
       </TableCell>
-      <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted/50">
-        <div className="flex items-center justify-end gap-0.5">
-          <Button
-            size="icon"
-            variant="ghost"
-            asChild
-            aria-label={swt("interface.m0888")}
-            title={swt("interface.m0888")}
-          >
-            <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
-              <EyeIcon />
-            </Link>
-          </Button>
-          <TaskControlButton task={task} onControl={onControl} />
-          <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
-          <TaskArchiveAction task={task} onArchive={onArchive} />
-          <DeleteTaskDialog task={task} onDelete={onDelete} />
-        </div>
+      <TableCell className="sticky right-0 z-10 hidden bg-card md:table-cell text-right shadow-[-1px_0_0_0_var(--border)] group-hover:bg-muted/50">
+        <TaskRowActions {...actionProps} />
       </TableCell>
     </TableRow>
   );
 });
+
+// Critical, high, medium and low counts of one task.
+function FindingCounts({ findings: f }: { findings: Task["findings"] }) {
+  "use no memo";
+  const { t: swt } = useI18n();
+
+  const total = f ? f.critical + f.high + f.medium + f.low : 0;
+  if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
+  const seg = (n: number, cls: string) => <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>;
+  return (
+    <span className="font-medium whitespace-nowrap" title={swt("interface.m0869")}>
+      {seg(f.critical, "text-rose-600 dark:text-rose-400")}
+      <span className="text-muted-foreground">/</span>
+      {seg(f.high, "text-red-600 dark:text-red-400")}
+      <span className="text-muted-foreground">/</span>
+      {seg(f.medium, "text-amber-600 dark:text-amber-400")}
+      <span className="text-muted-foreground">/</span>
+      {seg(f.low, "text-slate-600 dark:text-slate-400")}
+    </span>
+  );
+}
+
+function TaskRowActions({
+  task,
+  onDelete,
+  onControl,
+  onTogglePinned,
+  onArchive,
+}: {
+  task: Task;
+  onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
+  onControl: (id: string, action: "pause" | "resume") => Promise<void>;
+  onTogglePinned: (task: Task) => Promise<void>;
+  onArchive: (task: Task) => Promise<void>;
+}) {
+  "use no memo";
+  const { t: swt } = useI18n();
+
+  return (
+    <div className="flex items-center justify-end gap-0.5">
+      {/* The title is the link on wide screens. */}
+      <Button
+        size="icon"
+        variant="ghost"
+        asChild
+        className="md:hidden"
+        aria-label={swt("interface.m0888")}
+        title={swt("interface.m0888")}
+      >
+        <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
+          <EyeIcon />
+        </Link>
+      </Button>
+      <TaskControlButton task={task} onControl={onControl} />
+      <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
+      <TaskArchiveAction task={task} onArchive={onArchive} />
+      <DeleteTaskDialog task={task} onDelete={onDelete} />
+    </div>
+  );
+}
+
+function TaskListSkeleton() {
+  return (
+    <div className="flex flex-col gap-3 px-4 lg:px-6" aria-busy="true">
+      {[0, 1, 2, 3].map((row) => (
+        <Skeleton key={row} className="h-14 w-full" />
+      ))}
+    </div>
+  );
+}
 
 function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task, name: string) => Promise<void> }) {
   "use no memo";
@@ -1475,9 +1783,9 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
       <Link
         href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
         className="min-w-0 truncate rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        title={task.name?.trim() ? task.name : task.description}
+        title={taskTitle(task)}
       >
-        {task.name?.trim() ? task.name : <span className="text-muted-foreground">{swt("interface.m0890")}</span>}
+        {taskTitle(task)}
       </Link>
       <Button
         type="button"
@@ -1775,7 +2083,7 @@ function ArchiveDeleteDialog({
 
 function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
+  const { t: swt } = useI18n();
 
   const [archives, setArchives] = React.useState<TaskArchive[]>([]);
   const [query, setQuery] = React.useState("");
@@ -1818,7 +2126,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
     } finally {
       setLoading(false);
     }
-  }, [onChanged, page, pageSize, query, stateFilter, swt]);
+  }, [swt, onChanged, page, pageSize, query, stateFilter]);
 
   React.useEffect(() => {
     void load();
@@ -1992,7 +2300,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
             <Spinner />
           </div>
         ) : archives.length === 0 ? (
-          <Empty className="mx-4 border border-dashed lg:mx-6">
+          <Empty className="mx-4 w-auto border border-dashed lg:mx-6">
             <EmptyHeader>
               <EmptyTitle>{swt("interface.m0929")}</EmptyTitle>
               <EmptyDescription>{swt("interface.m0930")}</EmptyDescription>
@@ -2050,7 +2358,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                             archive.task_description ||
                             swt("interface.m0401", { p0: archive.task_id })}
                         </span>
-                        <span className="truncate text-muted-foreground text-xs">
+                        <span className="text-muted-foreground truncate text-xs">
                           #{archive.task_id} · {archive.task_description}
                         </span>
                       </div>
@@ -2061,7 +2369,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                     <TableCell className="text-muted-foreground">
                       {archive.category_name || swt("interface.m0326")}
                     </TableCell>
-                    <TableCell className="whitespace-nowrap text-muted-foreground text-xs">
+                    <TableCell className="text-muted-foreground whitespace-nowrap text-xs">
                       {archiveDate(archive.archived_at || archive.requested_at)}
                     </TableCell>
                     <TableCell
@@ -2327,19 +2635,19 @@ function DeleteTaskDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>
             {swt("interface.m0955")}
-            {task.id}？
+            {task.id}?
           </AlertDialogTitle>
           <AlertDialogDescription className="break-words">
             {task.description ? (
               <>
-                「
+                “
                 <span className="break-all">
                   {task.description.length > 80 ? `${task.description.slice(0, 80)}…` : task.description}
                 </span>
-                」
+                ”{" "}
               </>
             ) : (
-              swt("interface.m0956")
+              <>{swt("interface.m0956")} </>
             )}
             {swt("interface.m0957")}
           </AlertDialogDescription>
@@ -2496,9 +2804,9 @@ function BulkDeleteTasksDialog({
           </AlertDialogTitle>
           <AlertDialogDescription>{swt("interface.m0969")}</AlertDialogDescription>
         </AlertDialogHeader>
-        <div className="flex flex-wrap gap-1 text-muted-foreground text-xs">
+        <div className="text-muted-foreground flex flex-wrap gap-1 text-xs">
           {ids.slice(0, 30).map((id) => (
-            <code key={id} className="rounded bg-muted px-1.5 py-0.5 font-mono">
+            <code key={id} className="bg-muted rounded px-1.5 py-0.5 font-mono">
               #{id}
             </code>
           ))}
@@ -2527,306 +2835,6 @@ function BulkDeleteTasksDialog({
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
-  );
-}
-
-// CreateTaskSheet owns the New task form state rather than TasksPage:
-// keeping description/objectives in the page caused every keystroke to rerender the whole task table
-// behind the drawer (plus its sticky column and 20 AlertDialog trees), which showed up as
-// input lag. Now typing only re-renders the drawer.
-function SourceTaskPicker({
-  tasks,
-  value,
-  onValueChange,
-  portalContainer,
-}: {
-  tasks: Task[];
-  value: string[];
-  onValueChange: (value: string[]) => void;
-  portalContainer?: React.RefObject<HTMLElement | null>;
-}) {
-  "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
-
-  const tasksByID = React.useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
-  const taskIDs = React.useMemo(() => tasks.map((task) => task.id), [tasks]);
-  const atLimit = value.length >= MAX_SOURCE_TASKS;
-
-  const handleValueChange = (next: string[]) => {
-    onValueChange(next.slice(0, MAX_SOURCE_TASKS));
-  };
-
-  return (
-    <Combobox
-      items={taskIDs}
-      itemToStringValue={(taskID) => {
-        const task = tasksByID.get(taskID);
-        return task ? `${task.id} ${task.description} ${task.goal}` : taskID;
-      }}
-      multiple
-      value={value}
-      onValueChange={handleValueChange}
-    >
-      <ComboboxChips>
-        <ComboboxValue>
-          {value.map((taskID) => (
-            <ComboboxChip key={taskID}>#{taskID}</ComboboxChip>
-          ))}
-        </ComboboxValue>
-        <ComboboxChipsInput
-          id="source-tasks"
-          placeholder={atLimit ? swt("interface.m0973", { p0: MAX_SOURCE_TASKS }) : swt("interface.m0974")}
-          disabled={atLimit}
-        />
-      </ComboboxChips>
-      <ComboboxContent portalContainer={portalContainer}>
-        <ComboboxEmpty>{swt("interface.m0975")}</ComboboxEmpty>
-        <ComboboxList>
-          {(taskID) => {
-            const task = tasksByID.get(taskID);
-            return (
-              <ComboboxItem key={taskID} value={taskID} disabled={atLimit && !value.includes(taskID)}>
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate font-medium text-sm">
-                      #{taskID} · {task?.description ?? swt("interface.m0976")}
-                    </p>
-                    {task?.goal && <p className="truncate text-muted-foreground text-xs">{task.goal}</p>}
-                  </div>
-                  {task && <StatusBadge domain="task" value={task.status} />}
-                </div>
-              </ComboboxItem>
-            );
-          }}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
-  );
-}
-
-// CategoryPicker searches existing categories and creates a new one on Enter or Create when absent,
-// then shows the selection as a removable tag. Categories are global resources;
-// creation here equals Category management creation. Only one category is allowed.
-function CategoryPicker({
-  categories,
-  value,
-  onValueChange,
-  onCategoryCreated,
-  portalContainer,
-}: {
-  categories: TaskCategory[];
-  value?: number;
-  onValueChange: (categoryID?: number) => void;
-  onCategoryCreated: () => void;
-  portalContainer?: React.RefObject<HTMLElement | null>;
-}) {
-  "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
-
-  const [inputValue, setInputValue] = React.useState("");
-  const [creating, setCreating] = React.useState(false);
-  // Keep a newly created category locally until the parent reloads categories, avoiding
-  // Unknown category labels in chips and dropdowns during that interval.
-  const [localExtra, setLocalExtra] = React.useState<TaskCategory[]>([]);
-
-  const allCategories = React.useMemo(() => {
-    const byID = new Map<number, TaskCategory>();
-    for (const category of categories) byID.set(category.id, category);
-    for (const category of localExtra) if (!byID.has(category.id)) byID.set(category.id, category);
-    return [...byID.values()];
-  }, [categories, localExtra]);
-
-  const byID = React.useMemo(() => new Map(allCategories.map((c) => [String(c.id), c])), [allCategories]);
-  const categoryIDs = React.useMemo(() => allCategories.map((c) => String(c.id)), [allCategories]);
-  const selectedIDs = value != null ? [String(value)] : [];
-
-  const trimmed = inputValue.trim();
-  const lower = trimmed.toLowerCase();
-  // Use base-ui's default substring matching to detect relevant categories.
-  const matchCount = trimmed
-    ? allCategories.filter((c) => c.name.toLowerCase().includes(lower)).length
-    : allCategories.length;
-
-  const createAndSelect = async () => {
-    if (!trimmed || creating) return;
-    // Select an exact existing name instead of creating a duplicate.
-    const existing = allCategories.find((c) => c.name.toLowerCase() === lower);
-    if (existing) {
-      onValueChange(existing.id);
-      setInputValue("");
-      return;
-    }
-    setCreating(true);
-    try {
-      const created = await api.createTaskCategory(trimmed);
-      setLocalExtra((prev) => [...prev, created]);
-      onValueChange(created.id);
-      setInputValue("");
-      onCategoryCreated();
-      toast.success(swt("interface.m0977", { p0: created.name }));
-    } catch (e) {
-      toast.error(swt("interface.m0978", { p0: (e as Error).message }));
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  return (
-    <Combobox
-      items={categoryIDs}
-      itemToStringValue={(id) => byID.get(id)?.name ?? id}
-      multiple
-      value={selectedIDs}
-      onValueChange={(next: string[]) => {
-        // Single selection keeps the latest item; removing the chip returns to Uncategorized.
-        const last = next[next.length - 1];
-        onValueChange(last ? Number(last) : undefined);
-        setInputValue("");
-      }}
-      inputValue={inputValue}
-      onInputValueChange={setInputValue}
-    >
-      <ComboboxChips>
-        <ComboboxValue>
-          {selectedIDs.map((id) => (
-            <ComboboxChip key={id}>{byID.get(id)?.name ?? swt("interface.m0979")}</ComboboxChip>
-          ))}
-        </ComboboxValue>
-        <ComboboxChipsInput
-          id="task-category"
-          placeholder={selectedIDs.length ? "" : swt("interface.m0980")}
-          onKeyDown={(e) => {
-            // Enter creates only when nothing matches; otherwise preserve base-ui's highlighted-item selection.
-            if (e.key === "Enter" && matchCount === 0 && trimmed) {
-              e.preventDefault();
-              void createAndSelect();
-            }
-          }}
-        />
-      </ComboboxChips>
-      <ComboboxContent portalContainer={portalContainer}>
-        <ComboboxList>
-          {(id: string) => (
-            <ComboboxItem key={id} value={id}>
-              {byID.get(id)?.name ?? id}
-            </ComboboxItem>
-          )}
-        </ComboboxList>
-        {matchCount === 0 &&
-          (trimmed ? (
-            <button
-              type="button"
-              disabled={creating}
-              onClick={() => void createAndSelect()}
-              className="flex w-full items-center gap-2 px-2 py-2 text-left text-sm hover:bg-accent hover:text-accent-foreground disabled:opacity-50"
-            >
-              {creating ? <Spinner className="size-4" /> : <PlusIcon className="size-4" />}
-              {swt("interface.m0981")}
-              {trimmed}」
-            </button>
-          ) : (
-            <div className="px-2 py-2 text-muted-foreground text-sm">{swt("interface.m0982")}</div>
-          ))}
-      </ComboboxContent>
-    </Combobox>
-  );
-}
-
-const COMPANY_SCOPE_LABELS: Record<string, string> = {
-  get domain() {
-    return swt("interface.m0232");
-  },
-  get host() {
-    return swt("interface.m2883");
-  },
-  ip: "IP",
-  cidr: "CIDR",
-  icp: "ICP",
-  get keyword() {
-    return swt("interface.m0599");
-  },
-};
-
-function companyScopeSummary(company: Company): string {
-  const rows = company.scope ?? [];
-  if (rows.length === 0) return swt("interface.m0983");
-  const preview = rows.slice(0, 3).map((row) => {
-    const value = row.raw || row.value || row.domain || row.net || "";
-    return `${COMPANY_SCOPE_LABELS[row.kind] ?? row.kind}：${value}`;
-  });
-  return `${preview.join(" · ")}${rows.length > preview.length ? swt("interface.m0984", { p0: rows.length - preview.length }) : ""}`;
-}
-
-function CompanyPicker({
-  companies,
-  value,
-  onValueChange,
-  portalContainer,
-}: {
-  companies: Company[];
-  value: number[];
-  onValueChange: (value: number[]) => void;
-  portalContainer?: React.RefObject<HTMLElement | null>;
-}) {
-  "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
-
-  const companiesByID = React.useMemo(
-    () => new Map(companies.map((company) => [String(company.id), company])),
-    [companies],
-  );
-  const companyIDs = React.useMemo(() => companies.map((company) => String(company.id)), [companies]);
-  const selectedIDs = React.useMemo(() => value.map(String), [value]);
-
-  return (
-    <Combobox
-      items={companyIDs}
-      itemToStringValue={(companyID) => {
-        const company = companiesByID.get(companyID);
-        return company ? `${company.name} ${companyScopeSummary(company)}` : companyID;
-      }}
-      multiple
-      value={selectedIDs}
-      onValueChange={(next) => onValueChange(next.map(Number).filter(Number.isFinite))}
-    >
-      <ComboboxChips>
-        <ComboboxValue>
-          {selectedIDs.map((companyID) => (
-            <ComboboxChip key={companyID}>
-              {companiesByID.get(companyID)?.name ?? swt("interface.m0597", { p0: companyID })}
-            </ComboboxChip>
-          ))}
-        </ComboboxValue>
-        <ComboboxChipsInput id="task-companies" placeholder={swt("interface.m0985")} />
-      </ComboboxChips>
-      <ComboboxContent portalContainer={portalContainer}>
-        <ComboboxEmpty>{swt("interface.m0986")}</ComboboxEmpty>
-        <ComboboxList>
-          {(companyID) => {
-            const company = companiesByID.get(companyID);
-            return (
-              <ComboboxItem key={companyID} value={companyID}>
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate font-medium">
-                      {company?.name ?? swt("interface.m0597", { p0: companyID })}
-                    </span>
-                    <span className="shrink-0 text-muted-foreground text-xs tabular-nums">
-                      {company?.asset_count ?? 0} {swt("interface.m0987")}
-                    </span>
-                  </div>
-                  {company && (
-                    <span className="truncate text-muted-foreground text-xs" title={companyScopeSummary(company)}>
-                      {companyScopeSummary(company)}
-                    </span>
-                  )}
-                </div>
-              </ComboboxItem>
-            );
-          }}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
   );
 }
 
@@ -2882,7 +2890,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
 
   return (
     <Item ref={setNodeRef} variant="outline" size="sm" className={cn(isDragging && "opacity-40")}>
-      <ItemMedia className="group-has-data-[slot=item-description]/item:translate-y-0 group-has-data-[slot=item-description]/item:self-center">
+      <ItemMedia className="group-has-data-[slot=item-description]/item:self-center group-has-data-[slot=item-description]/item:translate-y-0">
         {moving ? (
           <Spinner />
         ) : (
@@ -2890,7 +2898,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
             type="button"
             size="icon-xs"
             variant="ghost"
-            className="cursor-grab touch-none active:cursor-grabbing"
+            className="touch-none cursor-grab active:cursor-grabbing"
             disabled={disabled}
             {...listeners}
             {...attributes}
@@ -2924,7 +2932,7 @@ function CategoryTaskDragPreview({ task }: { task: Task }) {
 
   return (
     <Item variant="outline" size="sm" className="w-80 bg-background shadow-lg">
-      <ItemMedia className="group-has-data-[slot=item-description]/item:translate-y-0 group-has-data-[slot=item-description]/item:self-center">
+      <ItemMedia className="group-has-data-[slot=item-description]/item:self-center group-has-data-[slot=item-description]/item:translate-y-0">
         <GripVerticalIcon className="size-4 text-muted-foreground" />
       </ItemMedia>
       <ItemContent className="min-w-0">
@@ -2949,7 +2957,7 @@ function CategoryManagementSheet({
   onTaskMoved: (taskID: string, category: TaskCategory | null) => void;
 }) {
   "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
+  const { t: swt } = useI18n();
 
   const [open, setOpen] = React.useState(false);
   const [selectedView, setSelectedView] = React.useState<CategoryManagementView>("new");
@@ -3251,7 +3259,7 @@ function CategoryManagementSheet({
           <AlertDialogHeader>
             <AlertDialogTitle>
               {swt("interface.m1020")}
-              {selectedCategory?.name || swt("interface.m1021")}」？
+              {selectedCategory?.name || swt("interface.m1021")}”?
             </AlertDialogTitle>
             <AlertDialogDescription>
               {swt("interface.m1022")} {selectedCategory?.task_count ?? 0} {swt("interface.m1023")}
@@ -3274,344 +3282,5 @@ function CategoryManagementSheet({
         </AlertDialogContent>
       </AlertDialog>
     </>
-  );
-}
-
-function CreateTaskSheet({
-  tasks,
-  categories,
-  onCreated,
-  onCategoriesChanged,
-}: {
-  tasks: Task[];
-  categories: TaskCategory[];
-  onCreated: () => void;
-  onCategoriesChanged: () => void;
-}) {
-  "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
-
-  const [open, setOpen] = React.useState(false);
-  const [name, setName] = React.useState("");
-  const [categoryID, setCategoryID] = React.useState<number | undefined>(undefined);
-  const [description, setDescription] = React.useState("");
-  const [goal, setGoal] = React.useState("");
-  const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
-  const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
-  const [companies, setCompanies] = React.useState<Company[]>([]);
-  const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
-  const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
-  const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
-  const [creating, setCreating] = React.useState(false);
-  const [timeoutMin, setTimeoutMin] = React.useState(""); // Task timeout in minutes; blank/0 means unlimited.
-  const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // Planner heartbeat in minutes; default/minimum 10, matching the backend.
-  const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // Seed intent lets Workers start before initial planning; off by default for standard plan-then-execute flow.
-  const [coverageEnabled, setCoverageEnabled] = React.useState(true); // Coverage defaults on. Off disables calculation/display, scope accumulation, and scope tools; company links remain.
-  const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // Task-specific asset interception rules, never written to the global table.
-  // Before task creation, stage uploads in drafts/<draftId>/uploads/ and append returned absolute paths to description.
-  const [uploading, setUploading] = React.useState(false);
-  const [uploadCount, setUploadCount] = React.useState(0);
-  const draftIdRef = React.useRef<string>("");
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
-  const sheetContentRef = React.useRef<HTMLDivElement>(null);
-
-  // load LLM profiles once for the create-task profile picker.
-  React.useEffect(() => {
-    api
-      .llmProfiles()
-      .then(setProfiles)
-      .catch(() => setProfiles([]));
-    api
-      .companies()
-      .then(setCompanies)
-      .catch(() => setCompanies([]));
-  }, []);
-
-  // pickFiles uploads the chosen files into this draft's staging dir and appends their
-  // absolute paths to the description; the task's agents open them by path via Read/Bash.
-  async function pickFiles(files: FileList | null) {
-    if (!files || files.length === 0) return;
-    // crypto.randomUUID needs HTTPS/localhost; use a fallback for IP-based HTTP access.
-    if (!draftIdRef.current) {
-      draftIdRef.current =
-        globalThis.crypto?.randomUUID?.() ?? `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
-    }
-    setUploading(true);
-    try {
-      const r = await api.chatUpload("staging", draftIdRef.current, Array.from(files));
-      setDescription((prev) => appendUploads(prev, r.attachments));
-      setUploadCount((n) => n + r.attachments.length);
-    } catch (e) {
-      toast.error(swt("interface.m0079") + (e as Error).message);
-    } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = ""; // allow re-picking the same file
-    }
-  }
-
-  async function createTask() {
-    if (!description.trim() || !goal.trim()) {
-      toast.error(swt("interface.m1024"));
-      return;
-    }
-    if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
-      toast.error(swt("interface.m1025", { p0: MAX_SOURCE_TASKS }));
-      return;
-    }
-    setCreating(true);
-    try {
-      const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
-      const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // Minimum 10 minutes, matching backend normalization.
-      await api.createTask({
-        name: name.trim(),
-        categoryId: categoryID,
-        description: description.trim(),
-        goal: goal.trim(),
-        llmProfileIds: llmProfileIDs.map(Number),
-        sourceTaskIds: sourceTaskIDs,
-        companyIds: companyIDs,
-        timeoutSeconds: timeoutSec,
-        seedFirstIntent,
-        planHeartbeatSeconds: heartbeatSec,
-        coverageEnabled,
-        interceptRules: interceptRules
-          .map((r) => ({ ...r, pattern: r.pattern.trim() }))
-          .filter((r) => r.pattern !== ""),
-      });
-      toast.success(swt("interface.m1026"));
-      setName("");
-      setCategoryID(undefined);
-      setDescription("");
-      setGoal("");
-      setSelectedTemplateID(null);
-      setSourceTaskIDs([]);
-      setCompanyIDs([]);
-      setLLMProfileIDs([]);
-      setTimeoutMin("");
-      setHeartbeatMin("10");
-      setSeedFirstIntent(false);
-      setCoverageEnabled(true);
-      setInterceptRules([]);
-      setUploadCount(0);
-      draftIdRef.current = "";
-      setOpen(false);
-      onCreated();
-    } catch (e) {
-      toast.error(swt("interface.m1027") + (e as Error).message);
-    } finally {
-      setCreating(false);
-    }
-  }
-
-  return (
-    <Sheet open={open} onOpenChange={setOpen}>
-      <SheetTrigger asChild>
-        <Button size="sm">
-          <PlusIcon /> {swt("interface.m1028")}
-        </Button>
-      </SheetTrigger>
-      {/* The 45vw right drawer uses full viewport height and becomes full width on narrow screens. Fixed header/footer surround an independently scrolling flex-1 form. */}
-      <SheetContent
-        ref={sheetContentRef}
-        side="right"
-        className="w-full! max-w-none! gap-0 p-0 sm:w-[45vw]! sm:max-w-[45vw]!"
-      >
-        <SheetHeader className="border-b p-6">
-          <SheetTitle>{swt("interface.m1028")}</SheetTitle>
-          <SheetDescription>{swt("interface.m1029")}</SheetDescription>
-        </SheetHeader>
-
-        <div className="flex-1 overflow-y-auto p-6">
-          <div className="grid gap-5">
-            <TaskTemplateControls
-              description={description}
-              goal={goal}
-              categoryID={categoryID}
-              interceptRules={interceptRules}
-              selectedTemplateID={selectedTemplateID}
-              onSelectedTemplateIDChange={setSelectedTemplateID}
-              onApply={(template) => {
-                setDescription(template.description);
-                setGoal(template.goal);
-                setCategoryID(template.category_id ?? undefined);
-                setInterceptRules(template.intercept_rules ?? []);
-                setUploadCount(0);
-              }}
-              portalContainer={sheetContentRef}
-            />
-            <div className="grid gap-2">
-              <Label htmlFor="name">{swt("interface.m1030")}</Label>
-              <Input
-                id="name"
-                placeholder={swt("interface.m1031")}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </div>
-            <Field>
-              <FieldLabel htmlFor="task-category">{swt("interface.m0860")}</FieldLabel>
-              <CategoryPicker
-                categories={categories}
-                value={categoryID}
-                onValueChange={setCategoryID}
-                onCategoryCreated={onCategoriesChanged}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>{swt("interface.m1032")}</FieldDescription>
-            </Field>
-            <div className="grid gap-2">
-              <Label htmlFor="description">{swt("interface.m0605")}</Label>
-              <Textarea
-                id="description"
-                className="min-h-32"
-                placeholder={swt("interface.m1033")}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-              />
-              {/* Stage multiple uploads in drafts/, appending absolute paths to the description for Worker Read/Bash access. */}
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => void pickFiles(e.target.files)}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={uploading}
-                >
-                  {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
-                  {swt("interface.m0070")}
-                </Button>
-                <span className="text-muted-foreground text-xs">
-                  {uploadCount > 0 ? swt("interface.m1034", { p0: uploadCount }) : swt("interface.m1035")}
-                </span>
-              </div>
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="goal">{swt("interface.m0523")}</Label>
-              <Textarea
-                id="goal"
-                className="min-h-32"
-                placeholder={swt("interface.m1036")}
-                value={goal}
-                onChange={(e) => setGoal(e.target.value)}
-              />
-            </div>
-            <Field>
-              <FieldLabel htmlFor="source-tasks">{swt("interface.m1037")}</FieldLabel>
-              <SourceTaskPicker
-                tasks={tasks}
-                value={sourceTaskIDs}
-                onValueChange={setSourceTaskIDs}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                {swt("interface.m1038")} {MAX_SOURCE_TASKS} {swt("interface.m1039")}
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-companies">{swt("interface.m1040")}</FieldLabel>
-              <CompanyPicker
-                companies={companies}
-                value={companyIDs}
-                onValueChange={setCompanyIDs}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>{swt("interface.m1041")}</FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-intercept-rules">{swt("interface.m1042")}</FieldLabel>
-              <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />
-              <FieldDescription>{swt("interface.m1043")}</FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="llm-profiles">{swt("interface.m1044")}</FieldLabel>
-              <TaskLLMProfileChain
-                profiles={profiles}
-                value={llmProfileIDs}
-                onValueChange={setLLMProfileIDs}
-                inputId="llm-profiles"
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>{swt("interface.m1045")}</FieldDescription>
-            </Field>
-
-            {/* Advanced timeout/heartbeat/first-intent settings start collapsed to keep the common flow compact. */}
-            <Collapsible>
-              <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 font-medium text-sm">
-                <ChevronRightIcon className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-90" />
-                {swt("interface.m1046")}
-                <span className="ml-auto font-normal text-muted-foreground text-xs">{swt("interface.m1047")}</span>
-              </CollapsibleTrigger>
-              <CollapsibleContent className="grid gap-5 pt-5">
-                <div className="grid gap-2">
-                  <Label htmlFor="timeout-min">{swt("interface.m1048")}</Label>
-                  <Input
-                    id="timeout-min"
-                    type="number"
-                    min={0}
-                    className="w-40"
-                    placeholder={swt("interface.m1049")}
-                    value={timeoutMin}
-                    onChange={(e) => setTimeoutMin(e.target.value)}
-                  />
-                  <p className="text-muted-foreground text-xs">{swt("interface.m1050")}</p>
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="heartbeat-min">{swt("interface.m1051")}</Label>
-                  <Input
-                    id="heartbeat-min"
-                    type="number"
-                    min={10}
-                    className="w-40"
-                    placeholder={swt("interface.m1052")}
-                    value={heartbeatMin}
-                    onChange={(e) => setHeartbeatMin(e.target.value)}
-                  />
-                  <p className="text-muted-foreground text-xs">{swt("interface.m1053")}</p>
-                </div>
-                <div className="grid gap-2">
-                  <label htmlFor="seed-first-intent" className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      id="seed-first-intent"
-                      checked={seedFirstIntent}
-                      onCheckedChange={(v) => setSeedFirstIntent(!!v)}
-                    />
-                    {swt("interface.m1054")}
-                  </label>
-                  <p className="text-muted-foreground text-xs">{swt("interface.m1055")}</p>
-                </div>
-                <div className="grid gap-2">
-                  <label htmlFor="coverage-enabled" className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      id="coverage-enabled"
-                      checked={coverageEnabled}
-                      onCheckedChange={(v) => setCoverageEnabled(!!v)}
-                    />
-                    {swt("interface.m1056")}
-                  </label>
-                  <p className="text-muted-foreground text-xs">{swt("interface.m1057")}</p>
-                </div>
-              </CollapsibleContent>
-            </Collapsible>
-          </div>
-        </div>
-
-        <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
-          <SheetClose asChild>
-            <Button variant="outline">{swt("interface.m0063")}</Button>
-          </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading}>
-            {creating && <Spinner data-icon="inline-start" />}
-            {creating ? swt("interface.m1058") : swt("interface.m0995")}
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
   );
 }

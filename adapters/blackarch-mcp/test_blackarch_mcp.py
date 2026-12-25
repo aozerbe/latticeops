@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -284,12 +283,6 @@ esac
         finally:
             client.close()
 
-    @unittest.skipUnless(
-        shutil.which("searchsploit")
-        and (os.path.isdir("/opt/exploit-intel/nuclei-templates") or os.path.isdir("/usr/share/nuclei-templates"))
-        and (os.path.isdir("/opt/exploit-intel/seclists") or os.path.isdir("/usr/share/seclists")),
-        "requires installed searchsploit, nuclei-templates, and seclists",
-    )
     def test_live_blackarch_host_smoke(self):
         client = MCPProc({})
         try:

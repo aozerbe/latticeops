@@ -6,10 +6,12 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/Autumn-27/norma/llm"
@@ -86,6 +88,7 @@ type conn struct {
 	pending map[int]chan rpcResponse
 	closeCh chan struct{}
 	once    sync.Once
+	stderr  func() string
 }
 
 func newConn(r io.Reader, w io.Writer) *conn {
@@ -134,6 +137,11 @@ func (c *conn) call(ctx context.Context, method string, params any) (json.RawMes
 	c.pending[id] = ch
 	err := c.writeLocked(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +149,11 @@ func (c *conn) call(ctx context.Context, method string, params any) (json.RawMes
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-c.closeCh:
+		if c.stderr != nil {
+			if tail := c.stderr(); tail != "" {
+				return nil, fmt.Errorf("mcp: connection closed (stderr: %s)", tail)
+			}
+		}
 		return nil, fmt.Errorf("mcp: connection closed")
 	case resp := <-ch:
 		if resp.Error != nil {
@@ -188,29 +201,101 @@ func (c *Client) initialize(ctx context.Context) error {
 	return c.conn.notify("notifications/initialized", map[string]any{})
 }
 
-// Tools lists the server's tools and adapts them to CoreTools.
+// Tools lists the server's tools (following nextCursor pagination) and adapts them to CoreTools.
 func (c *Client) Tools(ctx context.Context) ([]tool.CoreTool, error) {
-	raw, err := c.conn.call(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		return nil, err
+	var all []remoteTool
+	cursor := ""
+	seenCursors := map[string]bool{}
+	for page := 0; page < 100; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		raw, err := c.conn.call(ctx, "tools/list", params)
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Tools      []remoteTool `json:"tools"`
+			NextCursor string       `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return nil, err
+		}
+		all = append(all, res.Tools...)
+		if res.NextCursor == "" || seenCursors[res.NextCursor] {
+			break
+		}
+		seenCursors[res.NextCursor] = true
+		cursor = res.NextCursor
 	}
-	var res struct {
-		Tools []remoteTool `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, err
-	}
-	out := make([]tool.CoreTool, 0, len(res.Tools))
-	for _, rt := range res.Tools {
+	out := make([]tool.CoreTool, 0, len(all))
+	for _, rt := range all {
 		out = append(out, c.wrap(rt))
 	}
 	return out, nil
 }
 
+type contentBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data"`
+	Resource *struct {
+		URI      string `json:"uri"`
+		MimeType string `json:"mimeType"`
+		Text     string `json:"text"`
+		Blob     string `json:"blob"`
+	} `json:"resource"`
+}
+
+func formatContentBlocks(blocks []contentBlock) string {
+	parts := make([]string, 0, len(blocks))
+	for _, blk := range blocks {
+		switch blk.Type {
+		case "text", "":
+			if blk.Text != "" {
+				parts = append(parts, blk.Text)
+			}
+		case "image":
+			mime := blk.MimeType
+			if mime == "" {
+				mime = "image"
+			}
+			parts = append(parts, fmt.Sprintf("[image %s (%d bytes base64)]", mime, len(blk.Data)))
+		case "audio":
+			mime := blk.MimeType
+			if mime == "" {
+				mime = "audio"
+			}
+			parts = append(parts, fmt.Sprintf("[audio %s (%d bytes base64)]", mime, len(blk.Data)))
+		case "resource":
+			if blk.Resource != nil {
+				if blk.Resource.Text != "" {
+					if blk.Resource.URI != "" {
+						parts = append(parts, fmt.Sprintf("[resource %s]\n%s", blk.Resource.URI, blk.Resource.Text))
+					} else {
+						parts = append(parts, blk.Resource.Text)
+					}
+				} else {
+					parts = append(parts, fmt.Sprintf("[resource %s (%s, %d bytes base64)]", blk.Resource.URI, blk.Resource.MimeType, len(blk.Resource.Blob)))
+				}
+			}
+		default:
+			if blk.Text != "" {
+				parts = append(parts, blk.Text)
+			} else {
+				parts = append(parts, fmt.Sprintf("[%s content]", blk.Type))
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 	schema := rt.InputSchema
 	if schema == nil {
-		schema = map[string]any{"type": "object"}
+		schema = map[string]any{"type": "object", "properties": map[string]any{}}
 	}
 	full := ToolName(c.server, rt.Name)
 	return tool.Build(tool.Spec{
@@ -222,27 +307,24 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 		},
 		Run: func(ctx context.Context, in json.RawMessage, tc *tool.ToolContext) (tool.Result, error) {
 			var args any
-			if len(in) > 0 {
+			if len(bytes.TrimSpace(in)) > 0 {
 				_ = json.Unmarshal(in, &args)
+			}
+			if args == nil {
+				args = map[string]any{}
 			}
 			raw, err := c.conn.call(ctx, "tools/call", map[string]any{"name": rt.Name, "arguments": args})
 			if err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			var res struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				IsError bool `json:"isError"`
+				Content []contentBlock `json:"content"`
+				IsError bool           `json:"isError"`
 			}
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return tool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
-			for _, blk := range res.Content {
-				text += blk.Text
-			}
+			text := formatContentBlocks(res.Content)
 			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock(tool.Capture(tc, text))}, IsError: res.IsError}, nil
 		},
 	})

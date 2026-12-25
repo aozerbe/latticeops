@@ -76,9 +76,11 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AgentKey     string `json:"agent_key"`
-		Title        string `json:"title"`
-		LLMProfileID *int64 `json:"llm_profile_id"`
+		AgentKey      string `json:"agent_key"`
+		Title         string `json:"title"`
+		LLMProfileID  *int64 `json:"llm_profile_id"`
+		ContextTaskID *int64 `json:"context_task_id"`
+		WorkspacePath string `json:"workspace_path"`
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return
@@ -107,6 +109,25 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var ctxTaskID *int64
+	if req.ContextTaskID != nil && *req.ContextTaskID > 0 {
+		pt, err := pg.GetTask(*req.ContextTaskID)
+		if err != nil {
+			writeError(w, 500, err)
+			return
+		}
+		if pt == nil {
+			writeErr(w, 400, "context_task_id does not exist")
+			return
+		}
+		id := *req.ContextTaskID
+		ctxTaskID = &id
+	}
+	wsPath, err := s.resolveWorkspaceContextPath(req.WorkspacePath)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = locale.Text(responseLanguage(w), "New conversation")
@@ -115,7 +136,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf(locale.Text(responseLanguage(w), "Title must not exceed %d characters"), maxConversationTitleRunes))
 		return
 	}
-	c, err := pg.CreateConversation(req.AgentKey, title, req.LLMProfileID)
+	c, err := pg.CreateConversationWithContext(req.AgentKey, title, req.LLMProfileID, ctxTaskID, wsPath)
 	if err != nil {
 		writeError(w, 500, err)
 		return
@@ -163,7 +184,7 @@ func (s *Server) convByID(w http.ResponseWriter, r *http.Request) (*db.DB, *db.C
 		writeError(w, 500, err)
 		return nil, nil, false
 	}
-	if c == nil {
+	if c == nil || c.Kind == "master" {
 		writeErr(w, 404, locale.Text(responseLanguage(w), "conversation not found"))
 		return nil, nil, false
 	}
@@ -402,7 +423,30 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	if !decodeConversationRequest(w, r, &req) {
 		return
 	}
+	if err := s.checkVPNPreflightForTargets(extractTargetsFromText(req.Message)...); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
 	s.admitCompatibilityChat(w, r, chatstate.SessionRef{ConversationID: c.ID}, req.Message, req.Attachments)
+}
+
+func (s *Server) conversationAgentContext(c *db.Conversation) agent.TaskContext {
+	if c == nil {
+		return agent.TaskContext{}
+	}
+	tc := agent.TaskContext{WorkspacePath: c.WorkspacePath}
+	if c.ContextTaskID != nil && *c.ContextTaskID > 0 && s != nil && s.m != nil {
+		if t, ok := s.m.Task(strconv.FormatInt(*c.ContextTaskID, 10)); ok && t != nil {
+			tc.TaskKind = t.TaskKind
+			tc.SourceDir = t.SourceDir
+		} else if pg := s.m.PG(); pg != nil {
+			if pt, err := pg.GetTask(*c.ContextTaskID); err == nil && pt != nil {
+				tc.TaskKind = pt.TaskKind
+				tc.SourceDir = pt.SourceDir
+			}
+		}
+	}
+	return tc
 }
 
 // Generated inputs use the durable dispatcher too. The trigger scheduler waits

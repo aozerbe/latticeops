@@ -14,6 +14,14 @@ import (
 // Global asset blocklist: exact/fuzzy domain·ip·url + CIDR. This layer only
 // persists rules; the actual match/enforcement logic lives elsewhere.
 
+func normalizeAssetInterceptRule(r db.AssetInterceptRule) db.AssetInterceptRule {
+	if strings.TrimSpace(r.Action) == "" {
+		r.Action = "block"
+	}
+	r.EffectiveAction = r.Action
+	return r
+}
+
 func (s *Server) assetInterceptListRules(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -26,6 +34,9 @@ func (s *Server) assetInterceptListRules(w http.ResponseWriter, r *http.Request)
 	}
 	if rules == nil {
 		rules = []db.AssetInterceptRule{}
+	}
+	for i := range rules {
+		rules[i] = normalizeAssetInterceptRule(rules[i])
 	}
 	writeJSON(w, 200, map[string]any{"rules": rules})
 }
@@ -49,7 +60,7 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		writeError(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, rule)
+	writeJSON(w, 200, normalizeAssetInterceptRule(rule))
 }
 
 func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +87,7 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		writeError(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, rule)
+	writeJSON(w, 200, normalizeAssetInterceptRule(rule))
 }
 
 func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request) {

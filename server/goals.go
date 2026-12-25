@@ -40,7 +40,13 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	}
 }
 
+func (s *Server) isBootstrapping(taskID string) bool {
+	return s != nil && s.engine != nil && s.engine.IsBootstrapping(taskID)
+}
+
 func (s *Server) startTaskEngine(t *Task) {
+	s.engine.setBootstrapping(t.ID, true)
+	defer s.engine.setBootstrapping(t.ID, false)
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
@@ -142,6 +148,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		mode = s.resumeAdmissionMode(t)
 	}
+	if err := s.checkVPNPreflightForTask(t); err != nil {
+		return false, err
+	}
 	wasTerminal := isTerminalStatus(lifecycle.Status)
 	wasPaused := lifecycle.Paused || s.engine.IsPaused(t.ID)
 	wasQueued := lifecycle.Queued
@@ -155,9 +164,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// planner/workers are still live. Still compare-and-commit the persisted
 	// status: a concurrent terminal transition must win instead of being silently
 	// reported as a successful follow-up admission.
-	if !wasTerminal && !wasPaused && !wasQueued && s.engine.Started(t.ID) && (!enabled || ready) {
+	if !wasTerminal && !wasPaused && !wasQueued && (s.engine.Started(t.ID) || s.engine.IsBootstrapping(t.ID)) && (!enabled || ready) {
 		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
 			return false, err
+		}
+		if s.engine.IsBootstrapping(t.ID) {
+			return false, nil
 		}
 		s.startAdmittedTask(t, "resume")
 		return false, nil
@@ -231,7 +243,22 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 
 func (s *Server) startAdmittedTask(t *Task, mode string) {
 	if mode == "bootstrap" {
+		if s.engine.Started(t.ID) {
+			if s.engine.IsPaused(t.ID) {
+				s.engine.Resume(t)
+			} else {
+				t.Notify()
+			}
+			return
+		}
 		if !s.engine.beginTaskOperation(t.ID) {
+			return
+		}
+		if !s.engine.claimBootstrap(t.ID) {
+			s.engine.decInflight(t.ID)
+			if s.engine.IsPaused(t.ID) {
+				s.engine.Resume(t)
+			}
 			return
 		}
 		// A first-run task may have kept the Engine pause barrier while waiting
@@ -243,8 +270,15 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		}
 		go func() {
 			defer s.engine.decInflight(t.ID)
+			defer s.engine.setBootstrapping(t.ID, false)
 			s.startTaskEngine(t)
 		}()
+		return
+	}
+	if s.engine.IsBootstrapping(t.ID) {
+		if s.engine.IsPaused(t.ID) {
+			s.engine.Resume(t)
+		}
 		return
 	}
 	if !s.prepareTaskOllama(s.ctx, t) {
@@ -390,6 +424,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		as = s.m.Assets()
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	ctx = agent.WithTaskContext(ctx, taskAgentContext(t))
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
 	decomposed := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit, agent.RuntimePolicy{NativeOllama: goalRuntime.nativeOllama(), ContextWindow: goalRuntime.CompactionWindow()})

@@ -1,19 +1,13 @@
-// Assemble every shipped locale from English-authoritative namespaces.
-// Keys are "<namespace>.<key>". Every namespace module types its Korean table
-// as Record<keyof typeof en, string>, so a missing or extra Korean entry is a
-// compile error; i18n.test.mjs additionally checks placeholder/tag parity.
+// Assemble the English catalog from all message namespaces.
+// Keys are "<namespace>.<key>".
 
-import { LOCALES, type Locale } from "./config.ts";
+import { DEFAULT_LOCALE, type Locale } from "./config.ts";
 import * as app from "./messages/app.ts";
 import * as common from "./messages/common.ts";
 import * as english from "./messages/english.ts";
-import * as es from "./messages/es.ts";
 import * as interfaceMessages from "./messages/interface.ts";
-import * as ja from "./messages/ja.ts";
 import * as providers from "./messages/providers.ts";
 import * as settings from "./messages/settings.ts";
-import * as zhHans from "./messages/zh-hans.ts";
-import * as zhHant from "./messages/zh-hant.ts";
 
 const namespaces = {
   providers,
@@ -35,18 +29,12 @@ export type Catalog = Record<MessageKey, string>;
 
 type NamespaceCatalogs = { [N in NamespaceName]: Record<keyof Namespaces[N]["en"], string> };
 
-function namespaceTables(locale: "en" | "ko"): NamespaceCatalogs {
-  return Object.fromEntries(Object.entries(namespaces).map(([ns, mod]) => [ns, mod[locale]])) as NamespaceCatalogs;
+function namespaceTables(): NamespaceCatalogs {
+  return Object.fromEntries(Object.entries(namespaces).map(([ns, mod]) => [ns, mod.en])) as NamespaceCatalogs;
 }
 
-// Each new catalog is registered here; runtime support comes from definitions.
 const resources = {
-  en: namespaceTables("en"),
-  ko: namespaceTables("ko"),
-  "zh-Hans": zhHans,
-  "zh-Hant": zhHant,
-  ja,
-  es,
+  en: namespaceTables(),
 } satisfies Record<Locale, NamespaceCatalogs>;
 
 export const catalogLocales = Object.keys(resources);
@@ -59,9 +47,8 @@ function flatten(locale: Locale): Catalog {
   return out as Catalog;
 }
 
-export const catalogs = Object.fromEntries(LOCALES.map((locale) => [locale, flatten(locale)])) as Record<
-  Locale,
-  Catalog
->;
+export const catalogs: Record<Locale, Catalog> = {
+  [DEFAULT_LOCALE]: flatten(DEFAULT_LOCALE),
+};
 
 export const namespaceNames = Object.keys(namespaces);

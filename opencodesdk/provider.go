@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/aozerbe/latticeops/locale"
 	"io"
 	"iter"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -124,6 +126,10 @@ type Options struct {
 	LocalOnly       func() bool
 	ThinkingType    string
 	ReasoningEffort string
+	// SDKVersion optionally overrides the pinned runtime/version pairs
+	// (e.g. "2.4.0", "native:2.4.0", or "native:2.4.0,legacy:1.20.0").
+	// Falls back to LATTICEOPS_OPENCODE_SDK_VERSION when empty.
+	SDKVersion string
 }
 
 type Provider struct {
@@ -257,6 +263,35 @@ type Capabilities struct {
 	Streaming     bool   `json:"streaming"`
 }
 
+func isSupportedSDKPair(runtime, version, override string) bool {
+	if runtime != "native" && runtime != "legacy" {
+		return false
+	}
+	spec := strings.TrimSpace(override)
+	if spec == "" {
+		spec = strings.TrimSpace(os.Getenv("LATTICEOPS_OPENCODE_SDK_VERSION"))
+	}
+	if spec == "" {
+		return (runtime == "native" && version == "2.3.0") || (runtime == "legacy" && version == "1.19.4")
+	}
+	for _, entry := range strings.Split(spec, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if rt, ver, hasColon := strings.Cut(entry, ":"); hasColon {
+			if strings.TrimSpace(rt) == runtime && strings.TrimSpace(ver) == version {
+				return true
+			}
+			continue
+		}
+		if entry == version {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Provider) Capabilities(ctx context.Context) (Capabilities, error) {
 	var c Capabilities
 	if err := p.policy(); err != nil {
@@ -270,9 +305,11 @@ func (p *Provider) Capabilities(ctx context.Context) (Capabilities, error) {
 	if err = decode(resp.Body, &c); err != nil {
 		return c, p.safeError(err)
 	}
-	supported := (c.Runtime == "native" && c.SDKVersion == "2.3.0") || (c.Runtime == "legacy" && c.SDKVersion == "1.19.4")
+	supported := isSupportedSDKPair(c.Runtime, c.SDKVersion, p.opts.SDKVersion)
 	if c.Protocol != "latticeops-opencode-sdk" || c.Version != 1 || c.ToolExecution != "capture-only" || !c.Streaming || !supported {
-		return c, locale.NewError("unsupported OpenCode SDK bridge protocol, runtime version or capture-only capabilities")
+		return c, fmt.Errorf("%w (protocol=%q version=%d runtime=%q sdk_version=%q tool_execution=%q streaming=%t)",
+			locale.NewError("unsupported OpenCode SDK bridge protocol, runtime version or capture-only capabilities"),
+			c.Protocol, c.Version, c.Runtime, c.SDKVersion, c.ToolExecution, c.Streaming)
 	}
 	return c, nil
 }
@@ -347,13 +384,31 @@ func (p *Provider) input(ctx context.Context, req llm.CompletionRequest) (comple
 	if _, err := p.Capabilities(ctx); err != nil {
 		return completionInput{}, err
 	}
-	tools := req.Tools
-	if tools == nil {
-		tools = []llm.ToolSchema{}
+	tools := make([]llm.ToolSchema, len(req.Tools))
+	for i, t := range req.Tools {
+		tools[i] = llm.ToolSchema{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: normalizeSDKToolSchema(t.InputSchema),
+		}
 	}
-	messages := req.Messages
+	messages := llm.PairToolBlocks(req.Messages)
 	if messages == nil {
 		messages = []llm.Message{}
+	}
+	for i := range messages {
+		var copied []llm.ContentBlock
+		for j, b := range messages[i].Content {
+			if b.Type == llm.BlockToolUse && len(bytes.TrimSpace(b.Input)) == 0 {
+				if copied == nil {
+					copied = append([]llm.ContentBlock(nil), messages[i].Content...)
+				}
+				copied[j].Input = json.RawMessage("{}")
+			}
+		}
+		if copied != nil {
+			messages[i].Content = copied
+		}
 	}
 	system := req.System
 	if system == nil {
@@ -365,6 +420,33 @@ func (p *Provider) input(ctx context.Context, req llm.CompletionRequest) (comple
 	}
 	return completionInput{RequestID: uuid.NewString(), SessionID: transcript.SessionIDFrom(ctx), Model: p.model, System: system, Messages: messages, Tools: tools, MaxTokens: maxTokens, Temperature: req.Temperature, Stop: req.Stop, Thinking: req.Thinking, ThinkingType: p.opts.ThinkingType, ReasoningEffort: p.opts.ReasoningEffort}, nil
 }
+func normalizeSDKToolSchema(schema map[string]any) map[string]any {
+	if schema == nil {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	t, _ := schema["type"].(string)
+	props, hasProps := schema["properties"]
+	_, hasAnyOf := schema["anyOf"]
+	_, hasOneOf := schema["oneOf"]
+	_, hasAllOf := schema["allOf"]
+	needsType := t == "" && !hasAnyOf && !hasOneOf && !hasAllOf
+	needsProps := (t == "object" || needsType) && (!hasProps || props == nil)
+	if !needsType && !needsProps {
+		return schema
+	}
+	cp := make(map[string]any, len(schema)+2)
+	for k, v := range schema {
+		cp[k] = v
+	}
+	if needsType {
+		cp["type"] = "object"
+	}
+	if needsProps {
+		cp["properties"] = map[string]any{}
+	}
+	return cp
+}
+
 func (p *Provider) cleanup(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

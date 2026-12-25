@@ -324,7 +324,7 @@ export function parseKV(text: string): Record<string, string> {
 // parseIDs parses comma/whitespace-separated IDs.
 export function parseIDs(text: string): number[] {
   return text
-    .split(/[\s,，]+/)
+    .split(/[\s,]+/)
     .map((s) => s.trim())
     .filter(Boolean)
     .map((s) => Number(s))
@@ -333,7 +333,7 @@ export function parseIDs(text: string): number[] {
 // parseKeywords splits on lines/commas, preserving spaces inside vulnerability names.
 export function parseKeywords(text: string): string[] {
   return text
-    .split(/[\n,，]+/)
+    .split(/[\n,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 }

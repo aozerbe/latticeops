@@ -37,16 +37,15 @@ func TestAssetsCSVGolden(t *testing.T) {
 	}
 }
 
-func TestAssetsCSVLocalizedHeaders(t *testing.T) {
-	ko := string(AssetsCSV(mixedAssets(), locale.Ko))
-	for _, h := range []string{"유형", "값", "루트 도메인", "작업 ID", "마지막 관측", "출처", "세부 정보"} {
-		if !strings.Contains(ko, h) {
-			t.Fatalf("ko header missing %q in %q", h, ko)
+func TestAssetsCSVEnglishHeaders(t *testing.T) {
+	csv := string(AssetsCSV(mixedAssets(), locale.En))
+	for _, h := range []string{"Type", "Value", "Root domain", "Task ID", "Last seen", "Source", "Details"} {
+		if !strings.Contains(csv, h) {
+			t.Fatalf("en header missing %q in %q", h, csv)
 		}
 	}
-	// User data must survive translation untouched.
 	for _, v := range []string{"example.com", "203.0.113.10", "com.example.app", "API"} {
-		if !strings.Contains(ko, v) {
+		if !strings.Contains(csv, v) {
 			t.Fatalf("stored value changed: %q", v)
 		}
 	}

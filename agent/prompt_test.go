@@ -126,3 +126,66 @@ func TestProxyEnvSpecDocumentsExportedVars(t *testing.T) {
 		t.Fatalf("no proxy → no spec, got %q", s)
 	}
 }
+
+func TestAgentPromptTaskContextPropagation(t *testing.T) {
+	prev := PromptOverride
+	t.Cleanup(func() { PromptOverride = prev })
+	PromptOverride = func(key string) (string, bool) {
+		switch key {
+		case "planner":
+			return "P {{.TaskKind}} {{.SourceDir}} {{.Goal}}", true
+		case "worker":
+			return "W {{.TaskKind}} {{.SourceDir}}", true
+		case "mainagent":
+			return "M {{.TaskKind}} {{.SourceDir}} {{.Goal}}", true
+		case "goals":
+			return "G {{.TaskKind}} {{.SourceDir}}", true
+		case "master":
+			return "MS {{.TaskKind}} {{.SourceDir}} {{.WorkspacePath}}", true
+		case "auto":
+			return "C {{.TaskKind}} {{.SourceDir}} {{.WorkspacePath}}", true
+		default:
+			return "", false
+		}
+	}
+
+	tc := TaskContext{
+		TaskKind:      "reverse_engineering",
+		SourceDir:     "bins/fw",
+		WorkspacePath: "bins/fw/sub",
+	}
+
+	pOut := plannerSystemWithContext(tc, "analyze binary", "/data", "/data/tasks/1", locale.En)
+	if !strings.HasPrefix(pOut, "P reverse_engineering bins/fw analyze binary") {
+		t.Fatalf("planner template did not render TaskKind/SourceDir: %q", pOut)
+	}
+	if !strings.Contains(pOut, "/data/bins/fw") || !strings.Contains(pOut, "`reverse_engineering`") {
+		t.Fatalf("planner prompt missing code-owned task workspace block: %q", pOut)
+	}
+
+	wOut := workerSystemWithContext(tc, "", "", "/data", "/data/tasks/1/i2", nil, locale.En)
+	if !strings.HasPrefix(wOut, "W reverse_engineering bins/fw") || !strings.Contains(wOut, "/data/bins/fw") {
+		t.Fatalf("worker prompt missing TaskKind/SourceDir: %q", wOut)
+	}
+
+	mOut := mainAgentSystemWithContext(tc, "audit bin", "/data", "/data/tasks/1", locale.En)
+	if !strings.HasPrefix(mOut, "M reverse_engineering bins/fw audit bin") || !strings.Contains(mOut, "/data/bins/fw") {
+		t.Fatalf("mainagent prompt missing TaskKind/SourceDir: %q", mOut)
+	}
+
+	msOut := masterSystemWithContext(tc, "/data", "/data/master/9", nil, locale.En)
+	if !strings.HasPrefix(msOut, "MS reverse_engineering bins/fw bins/fw/sub") || !strings.Contains(msOut, "/data/bins/fw/sub") {
+		t.Fatalf("master prompt missing workspace context: %q", msOut)
+	}
+
+	cOut := chatSystemWithContext(tc, "auto", "/data", "/data/sessions/conv-1", nil, "", "", locale.En)
+	if !strings.HasPrefix(cOut, "C reverse_engineering bins/fw bins/fw/sub") || !strings.Contains(cOut, "/data/bins/fw") {
+		t.Fatalf("chat prompt missing TaskKind/SourceDir/WorkspacePath: %q", cOut)
+	}
+
+	ctx := WithTaskContext(t.Context(), tc)
+	got := TaskContextFrom(ctx)
+	if got != tc {
+		t.Fatalf("TaskContext roundtrip mismatch: got %+v want %+v", got, tc)
+	}
+}

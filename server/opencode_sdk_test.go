@@ -31,7 +31,7 @@ func TestSDKErrorAPILocalizesOwnedBridgeDiagnostics(t *testing.T) {
 	defer bridge.Close()
 	s := &Server{m: &Manager{}}
 	for _, h := range []http.HandlerFunc{s.testLLM, s.pgListModels} {
-		for lang, want := range map[locale.Lang]string{locale.En: "Bridge authentication required.", locale.Ko: "브리지 인증이 필요합니다.", locale.ZhHans: "需要桥接身份验证。", locale.ZhHant: "需要橋接驗證。", locale.Ja: "ブリッジの認証が必要です。", locale.Es: "Se requiere autenticación del puente."} {
+		for lang, want := range map[locale.Lang]string{locale.En: "Bridge authentication required."} {
 			raw, err := json.Marshal(map[string]any{"provider": opencodesdk.Format, "model": "opencode/test", "base_url": bridge.URL, "api_key": "bridge-secret", "streaming": false})
 			if err != nil {
 				t.Fatal(err)

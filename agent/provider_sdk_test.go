@@ -34,7 +34,7 @@ func TestSDKConnectionHonorsConfiguredTokenLimit(t *testing.T) {
 			{"SDK configured", opencodesdk.Format, 1024, 1024},
 			{"SDK unspecified", opencodesdk.Format, 0, 8192},
 			{"SDK nonpositive", opencodesdk.Format, -1, 8192},
-			{"OpenAI default unchanged", "openai", 1024, 8192},
+			{"OpenAI configured", "openai", 1024, 1024},
 		} {
 			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
 				var calls, maxTokens atomic.Int32

@@ -14,7 +14,7 @@ import (
 func NewMultiEdit() CoreTool {
 	return Build(Spec{
 		Name:        "MultiEdit",
-		Description: "Applies several exact string replacements to a single file in one atomic operation. Edits are applied in order; if any old_string fails to match (or isn't unique without replace_all), the whole operation aborts and the file is left unchanged.",
+		Description: "Applies several exact string replacements to a single file in one atomic operation. Edits are applied in order; if any old_string fails to match (or isn't unique without replace_all), the whole operation aborts and the file is left unchanged.\nUsage:\n1) Read the file first; apply multiple sequential edits atomically.\n2) Example: {\"file_path\":\"a.go\",\"edits\":[{\"old_string\":\"a\",\"new_string\":\"b\"}]}",
 		Prompt:      "Use this instead of multiple Edit calls on the same file. Each edit's old_string must match the file as modified by the preceding edits. Read the file first.",
 		Schema: map[string]any{
 			"type": "object",

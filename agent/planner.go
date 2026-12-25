@@ -189,13 +189,13 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			if len(ev.Goals) == 1 {
 				b.WriteString(fmt.Sprintf(locale.Text(locale.ServerDefault(), "\n- The operator (main agent) added an objective: %s. Add a direction for this unmet goal if not already covered."), ev.Goals[0]))
 			} else {
-				b.WriteString(fmt.Sprintf(locale.Text(locale.ServerDefault(), "\n- The operator (main agent) added %d objectives: %s. Add directions for each unmet goal not already covered."), len(ev.Goals), strings.Join(ev.Goals, "；")))
+				b.WriteString(fmt.Sprintf(locale.Text(locale.ServerDefault(), "\n- The operator (main agent) added %d objectives: %s. Add directions for each unmet goal not already covered."), len(ev.Goals), strings.Join(ev.Goals, "; ")))
 			}
 		case "hint":
 			if len(ev.Hints) == 1 {
 				b.WriteString(fmt.Sprintf(locale.Text(locale.ServerDefault(), "\n- The operator (main agent) added a strategic hint: %s. It is saved in the exploration graph; adjust/add directions if not already covered."), ev.Hints[0]))
 			} else {
-				b.WriteString(fmt.Sprintf(locale.Text(locale.ServerDefault(), "\n- The operator (main agent) added %d strategic hints: %s. They are saved in the exploration graph; adjust/add directions accordingly."), len(ev.Hints), strings.Join(ev.Hints, "；")))
+				b.WriteString(fmt.Sprintf(locale.Text(locale.ServerDefault(), "\n- The operator (main agent) added %d strategic hints: %s. They are saved in the exploration graph; adjust/add directions accordingly."), len(ev.Hints), strings.Join(ev.Hints, "; ")))
 			}
 		case "goal_deleted":
 			b.WriteString(fmt.Sprintf(locale.Text(locale.ServerDefault(), "\n- The operator deleted objective: %s. Reassess remaining goals/directions; no longer dispatch intents for this goal."), ev.Detail))
@@ -228,7 +228,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 	return b.String()
 }
 
-// factIDsYielded lists the fact ids an intent produced this run as "#12、#15", so the
+// factIDsYielded lists the fact ids an intent produced this run as "#12, #15", so the
 // planner can jump straight to the round's incremental facts. Empty (best-effort) when
 // the intent yielded no facts or the lookup fails.
 func factIDsYielded(ts *db.ExplorationStore, id int64) string {
@@ -240,7 +240,7 @@ func factIDsYielded(ts *db.ExplorationStore, id int64) string {
 	for i, fid := range ids {
 		parts[i] = fmt.Sprintf("#%d", fid)
 	}
-	return strings.Join(parts, "、")
+	return strings.Join(parts, ", ")
 }
 
 // intentSummary reads an intent node's one-line summary (best-effort, "?" on miss).
@@ -320,8 +320,12 @@ const plannerDefaultTmpl = "You are the planner in a penetration-testing system,
 const plannerRoundGoalTailEnglish = "\n\nAssess goals from the situation above. Use prove_goal individually only for truly achieved outcomes/confirmed target vulnerabilities. Mandatory minimum: if goals remain unmet and frontier_open=0 with running_intents empty, produce at least one advancing intent; no work is running or queued, so zero stalls the task. New intents may be omitted only while open/running work advances the goal or the goals are met. If a recorded finding/fact already covers every condition of an unmet goal, prove_goal it this round instead of adding an intent: the minimum never requires re-reporting an already recorded finding from borrowed earlier evidence (explicitly requested fresh validation/retests remain legitimate)."
 
 func plannerSystem(goal, dataDir, workDir string, langs ...locale.Lang) string {
-	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()}, langs...)
-	return body + artifactSpec(workDir, langs...)
+	return plannerSystemWithContext(TaskContext{}, goal, dataDir, workDir, langs...)
+}
+
+func plannerSystemWithContext(tc TaskContext, goal, dataDir, workDir string, langs ...locale.Lang) string {
+	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr(), TaskKind: tc.TaskKind, SourceDir: tc.SourceDir}, langs...)
+	return body + renderTaskWorkspaceContext(tc, dataDir, langs...) + artifactSpec(workDir, langs...)
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -353,7 +357,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// Domain tools plus Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash defaults.
 	// When coverage is disabled, omit add_task_scope/list_untested_assets from the prompt.
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	toolWrap := resolveToolWrap(ctx)
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), ToolWrap: toolWrap})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	tools = tsx.DropCoverageTools(tools)
@@ -373,7 +378,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	situational += renderPlannerEvidence(ctx, overview, triggers, tools, ts.ID(), taskDir)
-	sysBody := plannerSystem(goal, p.workDir, taskDir, locale.FromContext(ctx))
+	sysBody := plannerSystemWithContext(TaskContextFrom(ctx), goal, p.workDir, taskDir, locale.FromContext(ctx))
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts, locale.FromContext(ctx)) // Inject operating constraints to bound exploration.
 	}
@@ -390,6 +395,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		SystemPrompt:    append(system, outputLanguageInstruction(locale.FromContext(ctx))),
 		DynamicBoundary: boundary,
 		Tools:           tools,
+		ToolWrap:        toolWrap,
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
