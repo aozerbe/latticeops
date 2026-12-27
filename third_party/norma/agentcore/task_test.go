@@ -2,6 +2,7 @@ package agentcore
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"os"
 	"path/filepath"
@@ -65,8 +66,12 @@ func TestBackgroundTaskEndToEnd(t *testing.T) {
 		t.Fatalf("expected background launch result, got %q", launchText)
 	}
 
-	// The session's task temp dir exists while the task runs.
-	taskDir := filepath.Join(os.TempDir(), "norma", sess.SessionID())
+	// The session's task temp dir exists while the task runs, scoped by UID.
+	taskDir := filepath.Join(tool.BaseTaskDir(), sess.SessionID())
+	wantBase := fmt.Sprintf("norma-%d", os.Getuid())
+	if !strings.Contains(taskDir, wantBase) {
+		t.Fatalf("expected UID-scoped task dir %q to contain %q", taskDir, wantBase)
+	}
 	if _, err := os.Stat(taskDir); err != nil {
 		t.Fatalf("task dir should exist: %v", err)
 	}

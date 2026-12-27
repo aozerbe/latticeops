@@ -19,6 +19,7 @@ import type { useChatControls } from "@/hooks/use-chat-controls";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useI18n } from "@/i18n";
 import { canCompactChatContext, chatCompactDefaults, formatChatContext } from "@/lib/chat-context-view";
+import { formatActiveLLMDisplay } from "@/lib/openrouter";
 import type { ChatCompactOptions, ChatContextView } from "@/lib/types";
 
 type Controls = ReturnType<typeof useChatControls>;
@@ -176,7 +177,34 @@ export const ChatContextInspector = forwardRef<ChatContextHandle, { controls: Co
         <p className="text-xs text-muted-foreground">{t("interface.chatContextUsageHelp")}</p>
         <dl className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
           <dt>{t("interface.chatContextModel")}</dt>
-          <dd className="break-words">{view?.model || "—"}</dd>
+          <dd className="space-y-0.5 break-words">
+            {(() => {
+              const llmDisplay = formatActiveLLMDisplay({
+                model: view?.effective_llm?.effective_model || view?.model,
+                profileName: view?.effective_llm?.effective_profile_name,
+                overrideSource: view?.effective_llm?.override_source,
+                providerRouting: view?.effective_llm?.effective_provider_routing,
+              });
+              return (
+                <>
+                  <div className="font-mono text-[11px]">{llmDisplay.primaryLabel || "—"}</div>
+                  {(llmDisplay.customProfileName || llmDisplay.hasOverride) && (
+                    <div className="flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
+                      {llmDisplay.customProfileName && <span>{llmDisplay.customProfileName}</span>}
+                      {llmDisplay.hasOverride && llmDisplay.overrideBadge && (
+                        <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1 font-mono text-[9px] text-cyan-700 dark:text-cyan-300">
+                          {llmDisplay.overrideBadge}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {llmDisplay.routingSummary && (
+                    <div className="font-mono text-[10px] text-muted-foreground">{llmDisplay.routingSummary}</div>
+                  )}
+                </>
+              );
+            })()}
+          </dd>
           <dt>{t("interface.chatContextHeadroom")}</dt>
           <dd>{formatted.headroom}</dd>
           <dt>{t("interface.chatContextReserve")}</dt>

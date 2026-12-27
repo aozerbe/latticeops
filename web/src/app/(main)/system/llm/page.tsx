@@ -9,6 +9,8 @@ import {
   RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
+  SearchIcon,
+  SparklesIcon,
   StarIcon,
   Trash2Icon,
   ZapIcon,
@@ -50,7 +52,14 @@ import {
   selectInstalledOllamaModel,
 } from "@/lib/llm-profile-presets";
 import { pullCommand } from "@/lib/ollama-pull";
+import {
+  formatContextLength,
+  formatOpenRouterPricing,
+  isOpenRouterProfile,
+  summarizeProviderRouting,
+} from "@/lib/openrouter";
 import type {
+  Agent,
   LLMModelDetail,
   LLMPoolMember,
   LLMPoolStatus,
@@ -60,6 +69,7 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { OpenRouterWorkspace, type OpenRouterWorkspaceTargetRequest } from "./_components/openrouter-workspace";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 
 // thinking.type and reasoning_effort are independent fields and must be set separately;
@@ -478,6 +488,7 @@ function ProfileSheet({
   const [models, setModels] = React.useState<string[]>([]);
   const [loadingModels, setLoadingModels] = React.useState(false);
   const [modelsOpen, setModelsOpen] = React.useState(false);
+  const [modelFilter, setModelFilter] = React.useState("");
   const [modelsError, setModelsError] = React.useState("");
   const modelsRequest = React.useRef(0);
 
@@ -488,6 +499,7 @@ function ProfileSheet({
     setModels([]);
     setModelDetails([]);
     setModelsOpen(false);
+    setModelFilter("");
     setDiag(null);
   }, []);
 
@@ -560,6 +572,9 @@ function ProfileSheet({
       setKeepAlive(next.keep_alive);
       setMaxConcurrent(String(next.llm_max_concurrent));
       void loadModels({ format: "ollama", baseUrl: next.base_url, apiKey: "", proxy }, true);
+    }
+    if (id === "openrouter") {
+      void loadModels({ format: "openai", baseUrl: next.base_url, apiKey: next.api_key, proxy }, false);
     }
     setModels([]);
     setModelDetails([]);
@@ -739,6 +754,11 @@ function ProfileSheet({
         retry,
         keep_alive: format === "ollama" ? keepAlive.trim() : "",
         llm_max_concurrent: Math.max(0, Number(maxConcurrent) || 0),
+        provider_routing: profile?.provider_routing,
+        provider_models: profile?.provider_models,
+        transforms: profile?.transforms,
+        reasoning_max_tokens: profile?.reasoning_max_tokens ?? undefined,
+        reasoning_exclude: profile?.reasoning_exclude ?? undefined,
       });
       if (isNew) toast.success(swt("interface.m1380", { p0: name.trim() }));
       else toast.success(profile?.is_default ? swt("interface.m1381") : swt("interface.m0377"));
@@ -922,54 +942,100 @@ function ProfileSheet({
                   </Button>
                 </PopoverTrigger>
                 {models.length > 0 && (
-                  <PopoverContent className="max-h-72 w-80 gap-0 overflow-y-auto overscroll-contain p-1" align="end">
-                    {models.map((m) => {
-                      const d = detailOf(m);
-                      return (
-                        <button
-                          key={m}
-                          type="button"
-                          className="grid w-full shrink-0 gap-1 rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
-                          onClick={() => {
-                            modelsRequest.current += 1;
-                            setLoadingModels(false);
-                            setModelsError("");
-                            setModel(m);
-                            setModelsOpen(false);
-                          }}
-                        >
-                          <span className="font-mono">{m}</span>
-                          {d && (
-                            <span className="flex flex-wrap items-center gap-1 text-muted-foreground">
-                              {d.details?.parameter_size && <span>{d.details.parameter_size}</span>}
-                              {d.details?.quantization_level && (
-                                <span className="font-mono">{d.details.quantization_level}</span>
+                  <PopoverContent className="flex max-h-80 w-96 flex-col gap-1 p-1.5" align="end">
+                    {models.length > 8 && (
+                      <div className="relative px-0.5 pt-0.5 pb-1">
+                        <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                        <Input
+                          className="h-7 pl-7 font-mono text-xs"
+                          placeholder={swt("providers.modelFilterPlaceholder")}
+                          value={modelFilter}
+                          onChange={(e) => setModelFilter(e.target.value)}
+                        />
+                      </div>
+                    )}
+                    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+                      {models
+                        .filter((m) => {
+                          const q = modelFilter.trim().toLowerCase();
+                          if (!q) return true;
+                          const d = detailOf(m);
+                          return m.toLowerCase().includes(q) || (d?.display_name ?? "").toLowerCase().includes(q);
+                        })
+                        .slice(0, 100)
+                        .map((m) => {
+                          const d = detailOf(m);
+                          const ctxLabel = formatContextLength(d?.context_length);
+                          const priceLabel = formatOpenRouterPricing(d?.pricing, d?.is_free);
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              className="grid w-full shrink-0 gap-1 rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+                              onClick={() => {
+                                modelsRequest.current += 1;
+                                setLoadingModels(false);
+                                setModelsError("");
+                                setModel(m);
+                                if (d?.context_length && d.context_length >= 1000 && (!cw || cw === "0")) {
+                                  setCw(String(Math.min(2000, Math.round(d.context_length / 1000))));
+                                }
+                                setModelsOpen(false);
+                              }}
+                            >
+                              <span className="truncate font-mono">{m}</span>
+                              {d?.display_name && d.display_name !== m && (
+                                <span className="truncate text-[11px] text-muted-foreground">{d.display_name}</span>
                               )}
-                              {(["tools", "thinking", "vision"] as const)
-                                .filter((c) => d.capabilities?.includes(c))
-                                .map((c) => (
-                                  <Badge key={c} variant="outline" className="h-4 px-1 font-mono text-[10px]">
-                                    {c}
-                                  </Badge>
-                                ))}
-                              {lacksTools(d) && (
-                                <Badge
-                                  variant="outline"
-                                  className="h-4 border-amber-500/50 px-1 text-[10px] text-amber-600 dark:text-amber-400"
-                                >
-                                  {swt("providers.noToolsBadge")}
-                                </Badge>
-                              )}
-                              {d.error && (
-                                <span className="truncate" title={d.error}>
-                                  {swt("providers.capabilitiesUnknown", { error: d.error })}
+                              {d && (
+                                <span className="flex flex-wrap items-center gap-1 text-muted-foreground">
+                                  {ctxLabel && (
+                                    <Badge variant="outline" className="h-4 px-1 font-mono text-[10px]">
+                                      {ctxLabel}
+                                    </Badge>
+                                  )}
+                                  {priceLabel && (
+                                    <Badge
+                                      variant="outline"
+                                      className={cn(
+                                        "h-4 px-1 font-mono text-[10px]",
+                                        priceLabel === "FREE" &&
+                                          "border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                                      )}
+                                    >
+                                      {priceLabel}
+                                    </Badge>
+                                  )}
+                                  {d.details?.parameter_size && <span>{d.details.parameter_size}</span>}
+                                  {d.details?.quantization_level && (
+                                    <span className="font-mono">{d.details.quantization_level}</span>
+                                  )}
+                                  {(["tools", "thinking", "vision"] as const)
+                                    .filter((c) => d.capabilities?.includes(c))
+                                    .map((c) => (
+                                      <Badge key={c} variant="outline" className="h-4 px-1 font-mono text-[10px]">
+                                        {c}
+                                      </Badge>
+                                    ))}
+                                  {lacksTools(d) && (
+                                    <Badge
+                                      variant="outline"
+                                      className="h-4 border-amber-500/50 px-1 text-[10px] text-amber-600 dark:text-amber-400"
+                                    >
+                                      {swt("providers.noToolsBadge")}
+                                    </Badge>
+                                  )}
+                                  {d.error && (
+                                    <span className="truncate" title={d.error}>
+                                      {swt("providers.capabilitiesUnknown", { error: d.error })}
+                                    </span>
+                                  )}
                                 </span>
                               )}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
+                            </button>
+                          );
+                        })}
+                    </div>
                   </PopoverContent>
                 )}
               </Popover>
@@ -1338,15 +1404,25 @@ export default function LLMPage() {
   const { t: swt, locale: swLocale } = useI18n();
 
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [agents, setAgents] = React.useState<Agent[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
+  const [activeTab, setActiveTab] = React.useState<string>("openrouter");
   const [poolOpen, setPoolOpen] = React.useState(false);
   // Store drawer visibility separately from editing data to avoid the closing animation changing
   // the title from Edit X to New. editing=null means creation.
   const [editOpen, setEditOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<LLMProfile | null>(null);
+  const [openRouterRequest, setOpenRouterRequest] = React.useState<OpenRouterWorkspaceTargetRequest | null>(null);
   const openEditor = React.useCallback((p: LLMProfile | null) => {
     setEditing(p);
     setEditOpen(true);
+  }, []);
+  const openOpenRouter = React.useCallback((p: LLMProfile | null) => {
+    setOpenRouterRequest((prev) => ({
+      profileId: p ? p.id : null,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    setActiveTab("openrouter");
   }, []);
 
   const loadPool = React.useCallback(async () => {
@@ -1359,7 +1435,9 @@ export default function LLMPage() {
 
   const load = React.useCallback(async () => {
     try {
-      setProfiles(await api.llmProfiles());
+      const [profs, ags] = await Promise.all([api.llmProfiles(), api.agents()]);
+      setProfiles(profs);
+      setAgents(ags);
     } catch {
       /* ignore */
     }
@@ -1413,7 +1491,15 @@ export default function LLMPage() {
           <h1 className="font-semibold text-xl tracking-tight">LLM</h1>
           <p className="text-muted-foreground text-sm">{swt("interface.m1423")}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            className="border-cyan-500/45 text-cyan-700 hover:bg-cyan-500/10 dark:text-cyan-300"
+            onClick={() => openOpenRouter(null)}
+          >
+            <SparklesIcon className="size-3.5" /> {swt("providers.openrouterQuickBtn")}
+          </Button>
           <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
             <ZapIcon /> {swt("interface.m1424")}{" "}
             {poolOn && (
@@ -1428,11 +1514,19 @@ export default function LLMPage() {
         </div>
       </div>
 
-      <Tabs defaultValue="profiles" className="flex-1">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1">
         <TabsList>
-          <TabsTrigger value="profiles">{swt("interface.m1240")}</TabsTrigger>
-          <TabsTrigger value="retry">{swt("interface.m1426")}</TabsTrigger>
+          <TabsTrigger value="openrouter" className="gap-1.5">
+            <SparklesIcon className="size-3.5 text-cyan-500" />
+            {swt("providers.openrouterTabWorkspace")}
+          </TabsTrigger>
+          <TabsTrigger value="profiles">{swt("providers.openrouterTabProfiles")}</TabsTrigger>
+          <TabsTrigger value="retry">{swt("providers.openrouterTabRetryPool")}</TabsTrigger>
         </TabsList>
+
+        <TabsContent value="openrouter" className="mt-4">
+          <OpenRouterWorkspace profiles={profiles} agents={agents} onReload={load} targetRequest={openRouterRequest} />
+        </TabsContent>
 
         <TabsContent value="profiles" className="mt-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -1475,6 +1569,11 @@ export default function LLMPage() {
                           </Badge>
                         </div>
                         <code className="mt-1 block truncate font-mono text-muted-foreground text-xs">{p.model}</code>
+                        {summarizeProviderRouting(p.provider_routing) && (
+                          <span className="mt-1 inline-flex items-center rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-700 dark:text-cyan-300">
+                            {summarizeProviderRouting(p.provider_routing)}
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -1523,6 +1622,20 @@ export default function LLMPage() {
                       >
                         {p.is_default ? swt("interface.m1430") : swt("interface.m1431")}
                       </Button>
+                      {isOpenRouterProfile(p) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="border-cyan-500/40 text-cyan-700 hover:bg-cyan-500/10 dark:text-cyan-300"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openOpenRouter(p);
+                          }}
+                        >
+                          <SparklesIcon className="size-3.5" />
+                          {swt("providers.openrouterSwitchModelBtn")}
+                        </Button>
+                      )}
                       <Button
                         size="icon"
                         variant="outline"

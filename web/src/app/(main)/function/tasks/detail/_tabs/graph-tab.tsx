@@ -19,8 +19,11 @@ export function GraphTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
     sigRef.current = ""; // Task changes force the next refresh.
     const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .explorationGraph(taskId)
         .then((g) => {
@@ -38,13 +41,23 @@ export function GraphTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           /* keep last good data */
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
     load();
-    const timer = setInterval(load, 20000);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 20000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId]);
 

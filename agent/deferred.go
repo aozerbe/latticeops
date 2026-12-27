@@ -2,25 +2,31 @@ package agent
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
 // deferredSystem builds an agent's system-prompt segments and cache boundary from
-// its DeferredInfo. When globally-available MCP tools are present, their names + a
-// "prefer core tools" instruction render into a <available-deferred-tools> block
-// placed as the LAST system-prompt segment, with DynamicBoundary set so the whole
-// (session-fixed) system prompt — including the block — is cached (design doc
-// §2.1 / C1). Skill-gated MCP names are NOT in this block; they surface when their
-// skill loads. Without a global block, the single system segment is still cached.
+// its DeferredInfo. When MCP Code Mode servers or globally-available non-MCP
+// deferred tools are present, their blocks render into the LAST system-prompt
+// segment, with DynamicBoundary set so the whole (session-fixed) system prompt —
+// including the block — is cached. Skill-gated MCP servers stay locked until their
+// skill loads. Without any block, the single system segment is still cached.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance
-	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
-	if block == "" {
+	var blocks []string
+	if mb := strings.TrimSpace(def.MCPBlock); mb != "" {
+		blocks = append(blocks, mb)
+	}
+	if db := actool.RenderDeferredToolsBlock(def.GlobalNames); db != "" {
+		blocks = append(blocks, db)
+	}
+	if len(blocks) == 0 {
 		return []string{sysText}, 1
 	}
-	system = []string{sysText, block}
+	system = []string{sysText, strings.Join(blocks, "\n\n")}
 	boundary = len(system) // b >= len → whole system prompt cached (SDK guard)
 	return system, boundary
 }

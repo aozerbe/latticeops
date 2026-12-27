@@ -14,6 +14,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/aozerbe/latticeops/db"
+	"github.com/aozerbe/latticeops/guard"
 	"github.com/aozerbe/latticeops/intercept"
 )
 
@@ -36,6 +37,7 @@ type Planner struct {
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	guard             *guard.Guard                           // optional intercept/audit guard for tool hooks
 	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
 	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
@@ -128,6 +130,9 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetGuard attaches a guard (with user-configured intercept rules) to this planner.
+func (p *Planner) SetGuard(g *guard.Guard) { p.guard = g }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
@@ -359,6 +364,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
 	toolWrap := resolveToolWrap(ctx)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), ToolWrap: toolWrap})
+	if p.guard != nil {
+		if h := p.guard.Hooks(); h != nil {
+			ctx = WithToolHooks(ctx, h)
+		}
+	}
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	tools = tsx.DropCoverageTools(tools)
@@ -426,6 +436,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		Settlement:   settle,
 		NonStreaming: p.nonStreaming(), // Non-streaming profiles use Provider.Complete.
 		MaxTokens:    p.maxTokens(),    // 0 omits the limit and uses the server default.
+	}
+	if p.guard != nil {
+		if h := p.guard.Hooks(); h != nil {
+			opts.Hooks = h
+		}
 	}
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx

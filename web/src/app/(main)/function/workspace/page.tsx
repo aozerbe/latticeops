@@ -31,7 +31,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { TaskCreateSheet } from "@/components/task-create-sheet";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
@@ -97,18 +97,36 @@ function WorkspacePageInner() {
   const uploadRef = React.useRef<HTMLInputElement>(null);
   const tasksRef = React.useRef<Task[]>([]);
   tasksRef.current = tasks;
-  const pathRef = React.useRef(path);
-  pathRef.current = path;
-  const entriesRef = React.useRef(entries);
-  entriesRef.current = entries;
+  const loadSeqRef = React.useRef(0);
+  const loadAbortRef = React.useRef<AbortController | null>(null);
+  const contextSeqRef = React.useRef(0);
+  const contextAbortRef = React.useRef<AbortController | null>(null);
+  const fileSeqRef = React.useRef(0);
+  const fileAbortRef = React.useRef<AbortController | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      loadAbortRef.current?.abort();
+      contextAbortRef.current?.abort();
+      fileAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadContext = React.useCallback(
     (targetPath: string, currentEntries: WorkspaceEntry[], currentTasks: Task[]) => {
+      contextAbortRef.current?.abort();
+      const controller = new AbortController();
+      contextAbortRef.current = controller;
+      const seq = ++contextSeqRef.current;
       setContextLoading(true);
       api
         .workspaceContext(targetPath)
-        .then(setContextData)
+        .then((ctx) => {
+          if (controller.signal.aborted || seq !== contextSeqRef.current) return;
+          setContextData(ctx);
+        })
         .catch(() => {
+          if (controller.signal.aborted || seq !== contextSeqRef.current) return;
           const clean = targetPath.replace(/^\/+|\/+$/g, "");
           const matchingTasks = currentTasks.filter((t) => {
             const root = resolveTaskWorkspaceRoot(t);
@@ -125,7 +143,11 @@ function WorkspacePageInner() {
             },
           });
         })
-        .finally(() => setContextLoading(false));
+        .finally(() => {
+          if (!controller.signal.aborted && seq === contextSeqRef.current) {
+            setContextLoading(false);
+          }
+        });
     },
     [],
   );
@@ -135,17 +157,21 @@ function WorkspacePageInner() {
       .tasks()
       .then((r) => {
         setTasks(r.tasks);
-        loadContext(pathRef.current, entriesRef.current, r.tasks);
       })
       .catch(() => setTasks([]));
-  }, [loadContext]);
+  }, []);
 
   const load = React.useCallback(
     (p: string) => {
+      loadAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       api
         .workspaceList(p)
         .then((r) => {
+          if (controller.signal.aborted || seq !== loadSeqRef.current) return;
           setEntries(r.entries);
           setPath(r.path);
           if (typeof window !== "undefined") {
@@ -156,8 +182,15 @@ function WorkspacePageInner() {
           }
           loadContext(r.path, r.entries, tasksRef.current);
         })
-        .catch((e) => toast.error(swt("interface.m1112", { p0: (e as Error).message })))
-        .finally(() => setLoading(false));
+        .catch((e) => {
+          if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+          toast.error(swt("interface.m1112", { p0: (e as Error).message }));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted && seq === loadSeqRef.current) {
+            setLoading(false);
+          }
+        });
     },
     [loadContext, swt],
   );
@@ -194,17 +227,29 @@ function WorkspacePageInner() {
   }, [entries, filter]);
 
   const openFile = (e: WorkspaceEntry) => {
+    fileAbortRef.current?.abort();
+    const controller = new AbortController();
+    fileAbortRef.current = controller;
+    const seq = ++fileSeqRef.current;
     setFileLoading(true);
     api
       .workspaceRead(e.path)
       .then((f) => {
+        if (controller.signal.aborted || seq !== fileSeqRef.current) return;
         setSelectedFile(f);
         const text = f.content ?? "";
         setContent(text);
         setOriginalContent(text);
       })
-      .catch((err) => toast.error(swt("interface.m1114", { p0: (err as Error).message })))
-      .finally(() => setFileLoading(false));
+      .catch((err) => {
+        if (controller.signal.aborted || seq !== fileSeqRef.current) return;
+        toast.error(swt("interface.m1114", { p0: (err as Error).message }));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && seq === fileSeqRef.current) {
+          setFileLoading(false);
+        }
+      });
   };
 
   const saveFile = () => {

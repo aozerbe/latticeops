@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -46,6 +47,147 @@ const (
 	// distinct from FormatOpenAI's Chat Completions (/chat/completions).
 	FormatOpenAIResponses Format = "openai-responses"
 )
+
+// ProviderMaxPrice caps maximum per-unit prices accepted by OpenRouter routing.
+type ProviderMaxPrice struct {
+	Prompt     *float64 `json:"prompt,omitempty"`
+	Completion *float64 `json:"completion,omitempty"`
+	Request    *float64 `json:"request,omitempty"`
+	Image      *float64 `json:"image,omitempty"`
+}
+
+// Normalized returns a copy with negative/non-finite prices clamped to nil, or nil if all fields are unset.
+func (m *ProviderMaxPrice) Normalized() *ProviderMaxPrice {
+	if m == nil {
+		return nil
+	}
+	cleanPrice := func(p *float64) *float64 {
+		if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) || *p < 0 {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	prompt := cleanPrice(m.Prompt)
+	completion := cleanPrice(m.Completion)
+	request := cleanPrice(m.Request)
+	image := cleanPrice(m.Image)
+	if prompt == nil && completion == nil && request == nil && image == nil {
+		return nil
+	}
+	return &ProviderMaxPrice{
+		Prompt:     prompt,
+		Completion: completion,
+		Request:    request,
+		Image:      image,
+	}
+}
+
+// ProviderRouting configures upstream provider routing on aggregator gateways
+// such as OpenRouter (serialized as the request-level "provider" JSON object).
+type ProviderRouting struct {
+	Order             []string          `json:"order,omitempty"`
+	Only              []string          `json:"only,omitempty"`
+	Ignore            []string          `json:"ignore,omitempty"`
+	Sort              string            `json:"sort,omitempty"`              // "", "price", "throughput", "latency"
+	Partition         string            `json:"partition,omitempty"`         // "", "model", "none"
+	AllowFallbacks    *bool             `json:"allow_fallbacks,omitempty"`
+	RequireParameters *bool             `json:"require_parameters,omitempty"`
+	DataCollection    string            `json:"data_collection,omitempty"`   // "", "allow", "deny"
+	ZDR               *bool             `json:"zdr,omitempty"`
+	Quantizations     []string          `json:"quantizations,omitempty"`     // e.g. ["fp8","bf16","fp16","int8","int4","unknown"]
+	MaxPrice          *ProviderMaxPrice `json:"max_price,omitempty"`
+}
+
+func cleanRoutingList(in []string, lowercase bool) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, item := range in {
+		v := strings.TrimSpace(item)
+		if v == "" {
+			continue
+		}
+		if lowercase {
+			v = strings.ToLower(v)
+		}
+		k := strings.ToLower(v)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func cloneBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
+}
+
+// Normalize is an alias for Normalized.
+func (r *ProviderRouting) Normalize() *ProviderRouting {
+	return r.Normalized()
+}
+
+// Normalized returns a trimmed copy of r, or nil if no routing constraints are set.
+func (r *ProviderRouting) Normalized() *ProviderRouting {
+	if r == nil {
+		return nil
+	}
+	order := cleanRoutingList(r.Order, false)
+	only := cleanRoutingList(r.Only, false)
+	ignore := cleanRoutingList(r.Ignore, false)
+	quantizations := cleanRoutingList(r.Quantizations, true)
+
+	sortBy := strings.ToLower(strings.TrimSpace(r.Sort))
+	switch sortBy {
+	case "price", "throughput", "latency":
+	default:
+		sortBy = ""
+	}
+	partition := strings.ToLower(strings.TrimSpace(r.Partition))
+	switch partition {
+	case "model", "none":
+	default:
+		partition = ""
+	}
+	dataCollection := strings.ToLower(strings.TrimSpace(r.DataCollection))
+	switch dataCollection {
+	case "allow", "deny":
+	default:
+		dataCollection = ""
+	}
+
+	allowFB := cloneBoolPtr(r.AllowFallbacks)
+	reqParams := cloneBoolPtr(r.RequireParameters)
+	zdr := cloneBoolPtr(r.ZDR)
+	maxPrice := r.MaxPrice.Normalized()
+
+	if len(order) == 0 && len(only) == 0 && len(ignore) == 0 &&
+		sortBy == "" && partition == "" &&
+		allowFB == nil && reqParams == nil &&
+		dataCollection == "" && zdr == nil &&
+		len(quantizations) == 0 && maxPrice == nil {
+		return nil
+	}
+	return &ProviderRouting{
+		Order:             order,
+		Only:              only,
+		Ignore:            ignore,
+		Sort:              sortBy,
+		Partition:         partition,
+		AllowFallbacks:    allowFB,
+		RequireParameters: reqParams,
+		DataCollection:    dataCollection,
+		ZDR:               zdr,
+		Quantizations:     quantizations,
+		MaxPrice:          maxPrice,
+	}
+}
 
 // MaxTokensFieldCompletion is the Config.MaxTokensField value that moves the
 // OpenAI Chat Completions output cap onto "max_completion_tokens". Any other
@@ -106,6 +248,17 @@ type Config struct {
 	// Ignored by the Anthropic and Responses formats, which name the field
 	// themselves ("max_tokens" / "max_output_tokens").
 	MaxTokensField string
+	// ProviderRouting, when non-nil, sends the gateway-level "provider" routing
+	// object on FormatOpenAI requests (e.g. OpenRouter order/only/ignore/sort/etc).
+	ProviderRouting *ProviderRouting
+	// ProviderModels sends OpenRouter top-level "models" fallback slugs when non-empty.
+	ProviderModels []string
+	// Transforms sends OpenRouter top-level "transforms" (e.g. ["middle-out"]) when non-empty.
+	Transforms []string
+	// ReasoningMaxTokens and ReasoningExclude configure OpenRouter's native
+	// "reasoning": {"effort", "max_tokens", "exclude"} object.
+	ReasoningMaxTokens *int
+	ReasoningExclude   *bool
 
 	limiter *rateLimiter // built from RateLimit by NewProvider; shared via the provider
 }

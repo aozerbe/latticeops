@@ -31,12 +31,7 @@ function loadTranspiledModule(relPath, mocks = {}) {
 const layoutMod = loadTranspiledModule("./preferences/layout.ts", {
   "@/i18n/runtime": { translate },
 });
-const themeMod = loadTranspiledModule("./preferences/theme.ts", {
-  "@/i18n/runtime": { translate },
-});
-
 const { CONTENT_LAYOUT_VALUES, NAVBAR_STYLE_VALUES, SIDEBAR_COLLAPSIBLE_VALUES, SIDEBAR_VARIANT_VALUES } = layoutMod;
-const { THEME_MODE_VALUES, THEME_PRESET_VALUES } = themeMod;
 
 function loadThemeBootBuilder() {
   return loadTranspiledModule("../scripts/theme-boot.tsx", {
@@ -52,21 +47,20 @@ function loadThemeBootBuilder() {
       SIDEBAR_COLLAPSIBLE_VALUES,
       SIDEBAR_VARIANT_VALUES,
     },
-    "@/lib/preferences/theme": {
-      THEME_MODE_VALUES,
-      THEME_PRESET_VALUES,
-    },
   }).buildThemeBootCode;
 }
 
-function runBootScript(cookie, prefersDark = false) {
+function runBootScript(cookie) {
   const buildThemeBootCode = loadThemeBootBuilder();
   const code = buildThemeBootCode();
   const attrs = new Map();
-  const classes = new Set(["dark"]);
+  const classes = new Set();
   const root = {
     style: {},
     classList: {
+      add(name) {
+        classes.add(name);
+      },
       toggle(name, force) {
         if (force) classes.add(name);
         else classes.delete(name);
@@ -85,33 +79,29 @@ function runBootScript(cookie, prefersDark = false) {
   const context = {
     console,
     document: { cookie, documentElement: root },
-    window: {
-      matchMedia: () => ({ matches: prefersDark }),
-    },
+    window: {},
   };
   vm.runInNewContext(code, context);
   return { attrs, classes, style: root.style };
 }
 
-test("ThemeBootScript survives malformed URIError cookie and applies remaining valid cookies", () => {
+test("ThemeBootScript survives malformed URIError cookie, enforces dark mode, and applies valid cookies", () => {
   const { attrs, classes, style } = runBootScript(
     "broken=%E0%A4%A; content_layout=%E0%A4%A; theme_mode=light; font=jetBrainsMono; navbar_style=scroll",
   );
-  assert.equal(attrs.get("data-theme-mode"), "light");
-  assert.equal(classes.has("dark"), false);
-  assert.equal(style.colorScheme, "light");
+  assert.equal(classes.has("dark"), true);
+  assert.equal(style.colorScheme, "dark");
   assert.equal(attrs.get("data-font"), "jetBrainsMono");
   assert.equal(attrs.get("data-content-layout"), PREFERENCE_DEFAULTS.content_layout);
   assert.equal(attrs.get("data-navbar-style"), "scroll");
 });
 
-test("ThemeBootScript validates layout, sidebar, preset, and font cookies against allowed values", () => {
-  const { attrs, classes } = runBootScript(
-    "theme_mode=bogus; theme_preset=evil; font=notoSans; content_layout=full; navbar_style=floating; sidebar_variant=wide; sidebar_collapsible=drawer",
+test("ThemeBootScript validates layout, sidebar, and font cookies against allowed values", () => {
+  const { attrs, classes, style } = runBootScript(
+    "font=notoSans; content_layout=full; navbar_style=floating; sidebar_variant=wide; sidebar_collapsible=drawer",
   );
-  assert.equal(attrs.get("data-theme-mode"), PREFERENCE_DEFAULTS.theme_mode);
   assert.equal(classes.has("dark"), true);
-  assert.equal(attrs.get("data-theme-preset"), PREFERENCE_DEFAULTS.theme_preset);
+  assert.equal(style.colorScheme, "dark");
   assert.equal(attrs.get("data-font"), PREFERENCE_DEFAULTS.font);
   assert.equal(attrs.get("data-content-layout"), PREFERENCE_DEFAULTS.content_layout);
   assert.equal(attrs.get("data-navbar-style"), PREFERENCE_DEFAULTS.navbar_style);
@@ -130,9 +120,6 @@ test("PreferencesStoreProvider readDomState omits undefined attributes so invali
     },
   });
   let state = {
-    themeMode: "dark",
-    resolvedThemeMode: "dark",
-    themePreset: "default",
     font: "inter",
     contentLayout: "full-width",
     navbarStyle: "sticky",
@@ -150,17 +137,21 @@ test("PreferencesStoreProvider readDomState omits undefined attributes so invali
     },
   };
   const rootAttrs = new Map([
-    ["data-theme-mode", "dark"],
-    ["data-theme-preset", "invalid-preset"],
     ["data-font", "legacyFont"],
     ["data-content-layout", "invalid-layout"],
     ["data-navbar-style", "scroll"],
   ]);
+  const rootClasses = new Set();
+  const rootStyle = {};
   const context = {
     exports: {},
     document: {
       documentElement: {
-        classList: { contains: (c) => c === "dark" },
+        style: rootStyle,
+        classList: {
+          add: (c) => rootClasses.add(c),
+          contains: (c) => rootClasses.has(c),
+        },
         getAttribute: (k) => rootAttrs.get(k) ?? null,
       },
     },
@@ -183,15 +174,6 @@ test("PreferencesStoreProvider readDomState omits undefined attributes so invali
       if (id === "@/lib/preferences/layout") {
         return { CONTENT_LAYOUT_VALUES, NAVBAR_STYLE_VALUES, SIDEBAR_COLLAPSIBLE_VALUES, SIDEBAR_VARIANT_VALUES };
       }
-      if (id === "@/lib/preferences/theme") return { THEME_MODE_VALUES, THEME_PRESET_VALUES };
-      if (id === "@/lib/preferences/theme-utils") {
-        return {
-          applyThemeMode: () => "dark",
-          subscribeToSystemTheme: () => () => {
-            /* noop */
-          },
-        };
-      }
       if (id === "./preferences-store") return { createPreferencesStore: () => fakeStore };
       throw new Error(`Unexpected import: ${id}`);
     },
@@ -199,13 +181,12 @@ test("PreferencesStoreProvider readDomState omits undefined attributes so invali
   vm.runInNewContext(outputText, context);
   context.exports.PreferencesStoreProvider({
     children: null,
-    themeMode: "dark",
-    themePreset: "default",
     font: "inter",
     contentLayout: "full-width",
     navbarStyle: "sticky",
   });
-  assert.equal(state.themePreset, "default");
+  assert.equal(rootClasses.has("dark"), true);
+  assert.equal(rootStyle.colorScheme, "dark");
   assert.equal(state.font, "inter");
   assert.equal(state.contentLayout, "full-width");
   assert.equal(state.navbarStyle, "scroll");

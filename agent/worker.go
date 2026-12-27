@@ -270,7 +270,7 @@ func artifactSpec(dir string, langs ...locale.Lang) string {
 // security tooling. It stays outside the editable body so the worker cannot lose
 // the distinction between executable host tools, inventory hints, and skills.
 func hostToolingSpec(langs ...locale.Lang) string {
-	return locale.Text(locale.First(langs), "\n\n**Host security tooling discipline**: When local security tooling may help, load the relevant visible Skill first (for example lan-recon or api-recon) and follow it; a **Host toolkit guidance** section, when present below, is preloaded and mandatory for every host security command. Before running any command that names a security binary, wordlist, template, or path, confirm the exact name/path with search_host_tools — do not guess. Use visible blackarch-intel MCP tools (via SearchExtraTools/ExecuteExtraTool) for exploit/template/wordlist/interface intelligence and browser MCP tools for DOM/session flows. Tool-registry entries named after binaries are inventory hints, not separately callable tools: run the binary through Bash or shell tools as the skill instructs. Prefer purpose-built host tools over ad hoc curl/Python alone (for example httpx-pd, whatweb, wpscan, ffuf, feroxbuster, kiterunner, arjun, nuclei, semgrep, gitleaks, trivy, sqlmap, dalfox); use Python for parsing/correlation or protocol-valid probes when no suitable tool exists.") +
+	return locale.Text(locale.First(langs), "\n\n**Host security tooling discipline**: When local security tooling may help, load the relevant visible Skill first (for example lan-recon or api-recon) and follow it; a **Host toolkit guidance** section, when present below, is preloaded and mandatory for every host security command. Before running any command that names a security binary, wordlist, template, or path, confirm the exact name/path with search_host_tools — do not guess. Use visible blackarch-intel MCP tools (via mcp_search/mcp_exec) for exploit/template/wordlist/interface intelligence and browser MCP tools for DOM/session flows. Tool-registry entries named after binaries are inventory hints, not separately callable tools: run the binary through Bash or shell tools as the skill instructs. Prefer purpose-built host tools over ad hoc curl/Python alone (for example httpx-pd, whatweb, wpscan, ffuf, feroxbuster, kiterunner, arjun, nuclei, semgrep, gitleaks, trivy, sqlmap, dalfox); use Python for parsing/correlation or protocol-valid probes when no suitable tool exists.") +
 		locale.Text(locale.First(langs), " If search_host_tools returns no match, broaden the query, inspect the matching category/capability kind, or use the relevant blackarch-intel MCP before hard-coding a path.")
 }
 
@@ -428,6 +428,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
 	toolWrap := resolveToolWrap(ctx)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, ToolWrap: toolWrap})
+	if hooks != nil {
+		ctx = WithToolHooks(ctx, hooks)
+	}
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 

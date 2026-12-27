@@ -69,14 +69,17 @@ import { newChatID } from "@/lib/chat-attachment-state";
 import { parseChatCommand } from "@/lib/chat-commands";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { formatActiveLLMDisplay, resolveChatEffectiveDisplay } from "@/lib/openrouter";
 import { isBtwCommand } from "@/lib/side-questions";
 import type {
   Activity,
   Agent,
   ChatAttachment,
+  ChatContextView,
   ChatHistoryResult,
   ChatSessionRef,
   Conversation,
+  EffectiveLLM,
   LLMProfile,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -319,37 +322,78 @@ function Composer({
   );
 }
 
-// LLMProfileRow shows the active LLM config below the composer and lets the user
-// switch it via a Popover. `selected` is the profile id or null for default.
+// LLMProfileRow shows the active effective LLM config below the composer and lets the user
+// switch the conversation's profile override via a Popover. `selected` is the profile id or null for default/inherited.
 function LLMProfileRow({
   profiles,
+  agent,
+  contextEffectiveLLM,
   selected,
   onChange,
   disabled,
   rightSlot,
 }: {
   profiles: LLMProfile[];
+  agent?: Agent;
+  contextEffectiveLLM?: EffectiveLLM | null;
   selected: number | null;
   onChange: (id: number | null) => void;
   disabled?: boolean;
   rightSlot?: React.ReactNode;
 }) {
   "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
+  const { t: swt } = useI18n();
 
   const [open, setOpen] = React.useState(false);
   const activeDefault = profiles.find((p) => p.is_default);
-  const current = selected != null ? profiles.find((p) => Number(p.id) === selected) : null;
-  const label = current
-    ? current.name
-    : swt("interface.m0074", { p0: activeDefault ? ` (${activeDefault.name})` : "" });
+  const resolved = resolveChatEffectiveDisplay({
+    profiles,
+    agent,
+    convProfileId: selected,
+    contextEffectiveLLM,
+  });
+  const formatted = formatActiveLLMDisplay({
+    model: resolved.model,
+    profileName: resolved.profileName,
+    overrideSource: resolved.overrideSource,
+    providerRouting: contextEffectiveLLM?.effective_provider_routing,
+  });
+  const routingSummary = formatted.routingSummary || resolved.routingSummary;
+  const label = formatted.customProfileName
+    ? `${formatted.primaryLabel} (${formatted.customProfileName})`
+    : formatted.primaryLabel || swt("interface.m0077");
+  const tooltip = [
+    formatted.customProfileName,
+    formatted.primaryLabel,
+    formatted.hasOverride && resolved.overrideSource !== "none" ? resolved.overrideSource : "",
+    routingSummary,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <div className="flex min-w-0 shrink-0 items-center gap-1.5 border-t border-border/50 bg-muted/15 px-3 py-1.5 dark:bg-slate-950/30">
       <ZapIcon className="size-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
-      <span className="truncate font-mono text-[11px] text-muted-foreground" title={label}>
+      <span className="truncate font-mono text-[11px] text-muted-foreground" title={tooltip || label}>
         {label}
       </span>
+      {resolved.differsFromGlobal && resolved.badgeLabel && (
+        <Badge
+          variant="outline"
+          className="h-4 shrink-0 border-cyan-500/40 bg-cyan-500/10 px-1 font-mono text-[9px] text-cyan-700 dark:text-cyan-300"
+          title={tooltip || label}
+        >
+          {resolved.badgeLabel}
+        </Badge>
+      )}
+      {routingSummary && (
+        <span
+          className="hidden max-w-44 truncate rounded border border-border/60 px-1 font-mono text-[9px] text-muted-foreground lg:inline"
+          title={routingSummary}
+        >
+          {routingSummary}
+        </span>
+      )}
       <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
         <PopoverTrigger asChild>
           <button
@@ -361,9 +405,9 @@ function LLMProfileRow({
             <ChevronDownIcon className="size-3" />
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-64 p-1">
+        <PopoverContent align="start" className="w-72 p-1">
           <p className="px-2 py-1 font-medium text-[11px] text-muted-foreground">{swt("interface.m0076")}</p>
-          {/* default option */}
+          {/* default / agent-inherited option */}
           <button
             type="button"
             onClick={() => {
@@ -376,11 +420,16 @@ function LLMProfileRow({
             )}
           >
             <span className="text-sm">
-              {swt("interface.m0077")} {activeDefault ? `(${activeDefault.name})` : ""}
+              {swt("interface.m0077")}{" "}
+              {agent?.llm_profile_id != null && agent.effective_llm?.effective_profile_name
+                ? `(${agent.effective_llm.effective_profile_name})`
+                : activeDefault
+                  ? `(${activeDefault.name})`
+                  : ""}
             </span>
-            {activeDefault && (
+            {(agent?.effective_llm?.effective_model || activeDefault) && (
               <span className="text-[11px] text-muted-foreground">
-                {activeDefault.format} · {activeDefault.model}
+                {agent?.effective_llm?.effective_model || `${activeDefault?.format} · ${activeDefault?.model}`}
               </span>
             )}
           </button>
@@ -460,6 +509,10 @@ function DraftChat({
   }, [agentKey, agents, setAgentKey]);
 
   const agent = agents.find((a) => a.key === agentKey);
+  const draftEffective = React.useMemo(
+    () => resolveChatEffectiveDisplay({ profiles, agent, convProfileId: llmProfileId }),
+    [profiles, agent, llmProfileId],
+  );
 
   async function send() {
     let msg = input.trim();
@@ -555,6 +608,25 @@ function DraftChat({
             {agent.description}
           </p>
         )}
+        {draftEffective.model && (
+          <div className="flex flex-wrap items-center justify-center gap-1.5 font-mono text-[11px]">
+            <Badge
+              variant="outline"
+              className="border-cyan-500/35 bg-card/85 font-mono text-[11px] text-foreground backdrop-blur-xs"
+            >
+              <ZapIcon className="mr-1 size-3 text-cyan-500" />
+              {draftEffective.model}
+            </Badge>
+            {draftEffective.differsFromGlobal && draftEffective.badgeLabel && (
+              <Badge
+                variant="outline"
+                className="border-cyan-500/40 bg-cyan-500/10 font-mono text-[10px] text-cyan-700 dark:text-cyan-300"
+              >
+                {draftEffective.badgeLabel}
+              </Badge>
+            )}
+          </div>
+        )}
         {(Boolean(initialWorkspace) || Boolean(initialContextTaskId)) && (
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1 font-mono text-[11px]">
             {initialWorkspace && (
@@ -615,6 +687,7 @@ function DraftChat({
       />
       <LLMProfileRow
         profiles={profiles}
+        agent={agent}
         selected={llmProfileId}
         onChange={(id) => {
           attachmentState.clear();
@@ -687,11 +760,40 @@ function ChatView({
   const agent = agents.find((a) => a.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
   const side = useSideQuestions(`/api/conversations/${conv.id}`);
+  const [convContext, setConvContext] = React.useState<ChatContextView | null>(null);
+
+  const reloadConvContext = React.useCallback(() => {
+    api
+      .conversationContext(conv.id)
+      .then(setConvContext)
+      .catch(() => {
+        /* best effort; header falls back to agent/profile metadata */
+      });
+  }, [conv.id]);
+
+  const contextSyncKey = `${conv.id}:${conv.llm_profile_id ?? ""}:${conv.context_task_id ?? ""}:${controls.state?.history_revision ?? ""}`;
+  React.useEffect(() => {
+    if (!contextSyncKey) return;
+    reloadConvContext();
+  }, [contextSyncKey, reloadConvContext]);
+
+  const effectiveDisplay = React.useMemo(
+    () =>
+      resolveChatEffectiveDisplay({
+        profiles,
+        agent,
+        convProfileId: currentProfileId,
+        contextEffectiveLLM: convContext?.effective_llm,
+      }),
+    [profiles, agent, currentProfileId, convContext?.effective_llm],
+  );
 
   async function changeProfile(id: number | null) {
     try {
       await api.updateConversationProfile(conv.id, id);
       onConvUpdated();
+      reloadConvContext();
+      void controls.reload();
     } catch (e) {
       toast.error(swt("interface.m0085") + (e as Error).message);
     }
@@ -1061,6 +1163,28 @@ function ChatView({
             Task #{conv.context_task_id}
           </Link>
         ) : null}
+        {effectiveDisplay.model &&
+          (() => {
+            const headerDisplay = formatActiveLLMDisplay({
+              model: effectiveDisplay.model,
+              profileName: effectiveDisplay.profileName,
+              overrideSource: effectiveDisplay.overrideSource,
+              providerRouting: convContext?.effective_llm?.effective_provider_routing,
+            });
+            return (
+              <Badge
+                variant="outline"
+                className={cn(
+                  "hidden max-w-52 shrink-0 truncate font-mono text-[10px] sm:inline-flex",
+                  effectiveDisplay.differsFromGlobal &&
+                    "border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300",
+                )}
+                title={headerDisplay.tooltip || effectiveDisplay.model}
+              >
+                <span className="truncate">{headerDisplay.primaryLabel}</span>
+              </Badge>
+            );
+          })()}
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
         <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 font-mono text-[11px] text-muted-foreground max-sm:w-full max-sm:flex-wrap">
@@ -1142,6 +1266,8 @@ function ChatView({
       />
       <LLMProfileRow
         profiles={profiles}
+        agent={agent}
+        contextEffectiveLLM={convContext?.effective_llm}
         selected={currentProfileId}
         onChange={changeProfile}
         disabled={running || sending}

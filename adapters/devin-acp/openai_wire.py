@@ -1,12 +1,27 @@
 import hashlib
 import json
+import os
 import re
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
 SSE_DONE = b"data: [DONE]\n\n"
+
+
+def default_state_dir(prefix: str = "devin-acp-bridge") -> str:
+    override = (
+        os.environ.get("DEVIN_ACP_STATE_DIR")
+        or os.environ.get("DEVIN_BRIDGE_STATE_DIR")
+        or ""
+    ).strip()
+    if override:
+        return override
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    name = f"{prefix}-{uid}" if uid is not None else prefix
+    return os.path.join(tempfile.gettempdir(), name)
 
 
 class WireError(Exception):
@@ -238,7 +253,7 @@ def _normalize_arguments(value: Any) -> str:
     raise ValueError("arguments must be an object or JSON object string")
 
 
-_TOOL_OPEN_RE = re.compile(r"<\s*(sw_tool|tool_call)\s*>", re.IGNORECASE)
+_TOOL_OPEN_RE = re.compile(r"<\s*(sw_tool|tool_call)(?:[\s\"'][^>\n]{0,160})?\s*>", re.IGNORECASE)
 
 _CONTROL_TOKENS = (
     "close",
@@ -920,8 +935,12 @@ def _could_be_tool_open_prefix(text: str) -> bool:
     for tag in ("sw_tool", "tool_call"):
         if tag.startswith(fragment):
             return True
-        if fragment.startswith(tag) and not fragment[len(tag):].strip():
-            return True
+        if fragment.startswith(tag):
+            rest = fragment[len(tag):]
+            if not rest.strip():
+                return True
+            if rest[0] in (" ", "\t", "\"", "'") and ">" not in rest and "\n" not in rest and len(rest) <= 160:
+                return True
     return False
 
 

@@ -84,8 +84,70 @@ func (a *Accumulator) flushThinking() {
 	}
 }
 
-// Message finalizes and returns the assembled assistant message. Partial tool
-// inputs are validated; malformed JSON falls back to "{}".
+// ToolInputError records a tool call whose non-empty streamed arguments failed JSON parsing.
+type ToolInputError struct {
+	Index    int
+	ToolID   string
+	ToolName string
+	Raw      string
+	Err      error
+}
+
+// ValidateToolInput trims raw streamed tool arguments and checks JSON validity.
+// Empty inputs normalize to "{}" with nil error. Non-empty invalid JSON returns
+// "{}" as a safe API-replay fallback alongside the underlying parse error.
+func ValidateToolInput(raw string) (normalized string, parseErr error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "{}", nil
+	}
+	var v any
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		return "{}", err
+	}
+	return s, nil
+}
+
+// ToolInputErrors returns diagnostics for every tool_use block in the stream
+// whose non-empty arguments were not valid JSON.
+func (a *Accumulator) ToolInputErrors() []ToolInputError {
+	var errs []ToolInputError
+	ti := 0
+	for _, b := range a.blocks {
+		if b.Type != BlockToolUse {
+			continue
+		}
+		raw := strings.TrimSpace(a.toolInputs[ti].String())
+		if _, err := ValidateToolInput(raw); err != nil {
+			errs = append(errs, ToolInputError{
+				Index:    ti,
+				ToolID:   b.ID,
+				ToolName: b.Name,
+				Raw:      raw,
+				Err:      err,
+			})
+		}
+		ti++
+	}
+	return errs
+}
+
+// ToolInputError returns the JSON argument parse error for the given tool_use ID, if any.
+func (a *Accumulator) ToolInputError(toolID string) (ToolInputError, bool) {
+	if toolID == "" {
+		return ToolInputError{}, false
+	}
+	for _, e := range a.ToolInputErrors() {
+		if e.ToolID == toolID {
+			return e, true
+		}
+	}
+	return ToolInputError{}, false
+}
+
+// Message finalizes and returns the assembled assistant message. Empty or
+// malformed tool inputs fall back to "{}" for API replay safety while parse
+// failures remain queryable via ToolInputErrors.
 func (a *Accumulator) Message() Message {
 	a.flushText()
 	a.flushThinking()
@@ -93,11 +155,8 @@ func (a *Accumulator) Message() Message {
 	out := make([]ContentBlock, len(a.blocks))
 	for i, b := range a.blocks {
 		if b.Type == BlockToolUse {
-			raw := strings.TrimSpace(a.toolInputs[ti].String())
+			raw, _ := ValidateToolInput(a.toolInputs[ti].String())
 			ti++
-			if raw == "" || !json.Valid([]byte(raw)) {
-				raw = "{}"
-			}
 			b.Input = json.RawMessage(raw)
 		}
 		out[i] = b

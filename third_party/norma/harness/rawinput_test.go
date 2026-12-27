@@ -4,6 +4,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"iter"
 	"strings"
 	"testing"
 
@@ -128,5 +129,72 @@ func TestToolsWithoutTheOptionalInterfaceAreValidated(t *testing.T) {
 	if !res.IsError {
 		t.Fatal("a CoreTool that does not implement AcceptsRawInput skipped validation; " +
 			"the assertion is matching something it should not")
+	}
+}
+
+func TestStreamedInvalidToolJSONDoesNotExecuteWithEmptyObject(t *testing.T) {
+	var called int
+	noRequired := tool.Build(tool.Spec{
+		Name:   "NoRequired",
+		Schema: nil, // Even with nil schema, invalid JSON from model must be rejected.
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Decision{Behavior: permission.Allow}
+		},
+		Run: func(_ context.Context, _ json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			called++
+			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock("should-not-run")}}, nil
+		},
+	})
+
+	turn := 0
+	callModel := func(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		turn++
+		cur := turn
+		return func(yield func(llm.StreamEvent, error) bool) {
+			if cur == 1 {
+				for _, ev := range []llm.StreamEvent{
+					{Type: llm.SEToolUseStart, ToolID: "c1", ToolName: "NoRequired"},
+					{Type: llm.SEToolInputJSON, Text: `{"filter":`},
+					{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+					{Type: llm.SEMessageStop},
+				} {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+				return
+			}
+			for _, ev := range []llm.StreamEvent{
+				{Type: llm.SETextDelta, Text: "corrected"},
+				{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+				{Type: llm.SEMessageStop},
+			} {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+	}
+
+	var toolResultErr string
+	var toolResultIsErr bool
+	for ev, err := range Query(context.Background(), QueryInput{
+		Messages:       []llm.Message{llm.UserText("go")},
+		Tools:          tool.NewRegistry(noRequired),
+		PermissionMode: permission.ModeBypass,
+	}, QueryDeps{CallModel: callModel}) {
+		if err != nil {
+			t.Fatalf("Query err: %v", err)
+		}
+		if ev.Kind == KindToolResult && ev.ToolResult != nil {
+			toolResultIsErr = ev.ToolResult.IsError
+			toolResultErr = ev.ToolResult.Content[0].Text
+		}
+	}
+	if called != 0 {
+		t.Fatalf("tool with invalid JSON arguments was executed %d times with {}", called)
+	}
+	if !toolResultIsErr || !strings.Contains(toolResultErr, "invalid JSON arguments from model") {
+		t.Fatalf("expected invalid JSON arguments diagnostic, got isErr=%v text=%q", toolResultIsErr, toolResultErr)
 	}
 }

@@ -35,9 +35,10 @@ type Task struct {
 	LLMProfileID  *int64     `json:"llm_profile_id,omitempty"`
 	// Task-level ordered LLM chain. LLMProfileID remains the compatibility alias
 	// for ActiveLLMProfileID while older API clients still send one profile id.
-	LLMProfileIDs      []int64    `json:"llm_profile_ids,omitempty"`
-	ActiveLLMProfileID *int64     `json:"active_llm_profile_id,omitempty"`
-	LLMChainRevision   int64      `json:"-"`
+	LLMProfileIDs      []int64             `json:"llm_profile_ids,omitempty"`
+	ActiveLLMProfileID *int64              `json:"active_llm_profile_id,omitempty"`
+	OpenRouterOverride *OpenRouterOverride `json:"openrouter_override,omitempty"`
+	LLMChainRevision   int64               `json:"-"`
 	LLMFailoverState   string     `json:"llm_failover_state,omitempty"`
 	LLMFailoverReason  string     `json:"llm_failover_reason,omitempty"`
 	SourceTaskIDs      []int64    `json:"source_task_ids,omitempty"`
@@ -284,6 +285,7 @@ type TaskCreateOptions struct {
 	SourceTaskIDs        []int64
 	CompanyIDs           []int64
 	LLMProfileIDs        []int64
+	OpenRouterOverride   *OpenRouterOverride
 	TimeoutSeconds       int
 	PlanHeartbeatSeconds int
 	// CoverageEnabled controls asset coverage; nil defaults to true so callers unaware of the switch
@@ -357,7 +359,10 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		opts.TimeoutSeconds = 0
 	}
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
-	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
+	coverageEnabled := taskKind == TaskKindPentest
+	if opts.CoverageEnabled != nil {
+		coverageEnabled = *opts.CoverageEnabled
+	}
 	var categoryName string
 	if opts.CategoryID != nil {
 		if *opts.CategoryID <= 0 {
@@ -375,22 +380,28 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		id := opts.LLMProfileIDs[0]
 		active = &id
 	}
+	normOv := opts.OpenRouterOverride.Normalized()
+	var ovArg any
+	if rawOv := EncodeOpenRouterOverride(normOv); len(rawOv) > 0 {
+		ovArg = string(rawOv)
+	}
 	t := &Task{
 		Name: opts.Name, CategoryID: opts.CategoryID, CategoryName: categoryName,
 		Description: description, Goal: goal, ExplorationID: expID,
 		LLMProfileID: active, ActiveLLMProfileID: active,
-		LLMProfileIDs:  append([]int64(nil), opts.LLMProfileIDs...),
-		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
-		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
-		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
+		LLMProfileIDs:      append([]int64(nil), opts.LLMProfileIDs...),
+		OpenRouterOverride: normOv,
+		SourceTaskIDs:      append([]int64(nil), opts.SourceTaskIDs...),
+		CompanyIDs:         append([]int64(nil), opts.CompanyIDs...),
+		TimeoutSeconds:     opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		CoverageEnabled: coverageEnabled,
 		TaskKind:        taskKind,
 		SourceDir:       sourceDir,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, task_kind, source_dir)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, taskKind, sourceDir).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, openrouter_override, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, task_kind, source_dir)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7::jsonb,$8,$9,$10,$11,$12)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, ovArg, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, taskKind, sourceDir).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if opts.Language != "" {
@@ -686,15 +697,55 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(NULLIF(task_kind,''),'pentest'), COALESCE(source_dir,''), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(openrouter_override,'null'::jsonb), COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(NULLIF(task_kind,''),'pentest'), COALESCE(source_dir,''), first_run_at, deadline_at`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.TaskKind, &t.SourceDir, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	var rawOverride []byte
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &rawOverride, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.TaskKind, &t.SourceDir, &t.FirstRunAt, &t.DeadlineAt); err != nil {
 		return nil, err
 	}
+	t.OpenRouterOverride = DecodeOpenRouterOverride(rawOverride)
 	t.Pinned = t.PinnedAt != nil
 	return &t, nil
+}
+
+// SetTaskOpenRouterOverride saves (or clears when nil/empty) a task's OpenRouter override.
+func (d *DB) SetTaskOpenRouterOverride(taskID int64, ov *OpenRouterOverride) error {
+	raw := EncodeOpenRouterOverride(ov)
+	var arg any
+	if len(raw) > 0 {
+		arg = string(raw)
+	}
+	res, err := d.Exec(`UPDATE tasks SET openrouter_override=$2::jsonb, llm_chain_revision=llm_chain_revision+1 WHERE id=$1 AND deleted_at IS NULL`, taskID, arg)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return locale.Errorf("task %d not found", taskID)
+	}
+	return nil
+}
+
+// TaskOpenRouterOverrides returns all non-null task-level OpenRouter overrides keyed by task ID.
+func (d *DB) TaskOpenRouterOverrides() (map[int64]*OpenRouterOverride, error) {
+	rows, err := d.Query(`SELECT id, openrouter_override FROM tasks WHERE deleted_at IS NULL AND openrouter_override IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]*OpenRouterOverride{}
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		if ov := DecodeOpenRouterOverride(raw); ov != nil {
+			out[id] = ov
+		}
+	}
+	return out, rows.Err()
 }
 
 // SetParentRef records a task's parent task ID from orchestration agent spawn_task.

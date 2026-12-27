@@ -585,9 +585,13 @@ func TestMasterAgentEndpointsSSEAndWebSocket(t *testing.T) {
 		t.Fatalf("GET /api/master/capabilities failed: err=%v resp=%+v", err, capResp)
 	}
 	var caps struct {
-		Agent   map[string]any    `json:"agent"`
-		Tools   []string          `json:"tools"`
-		Catalog []APIEndpointSpec `json:"catalog"`
+		Agent              map[string]any    `json:"agent"`
+		LLMProfileID       *int64            `json:"llm_profile_id"`
+		LLMProfileName     string            `json:"llm_profile_name"`
+		Model              string            `json:"model"`
+		EffectiveLLM       *EffectiveLLMDTO  `json:"effective_llm"`
+		Tools              []string          `json:"tools"`
+		Catalog            []APIEndpointSpec `json:"catalog"`
 	}
 	if err := json.NewDecoder(capResp.Body).Decode(&caps); err != nil {
 		t.Fatal(err)
@@ -595,6 +599,9 @@ func TestMasterAgentEndpointsSSEAndWebSocket(t *testing.T) {
 	capResp.Body.Close()
 	if caps.Agent["key"] != "master" || len(caps.Tools) < 10 || len(caps.Catalog) < 100 {
 		t.Fatalf("unexpected capabilities payload: agent=%+v tools=%d catalog=%d", caps.Agent, len(caps.Tools), len(caps.Catalog))
+	}
+	if caps.EffectiveLLM == nil || caps.EffectiveLLM.EffectiveModel != "mock-master-v1" || caps.Model != "mock-master-v1" {
+		t.Fatalf("unexpected effective_llm in capabilities: effective=%+v model=%q", caps.EffectiveLLM, caps.Model)
 	}
 
 	// 2. Create Master session (201)
@@ -806,8 +813,17 @@ func TestMasterAgentEndpointsSSEAndWebSocket(t *testing.T) {
 func TestMasterPromptNoRefusalFraming(t *testing.T) {
 	if !strings.Contains(agent.MasterAgentDefaultPrompt, "127.0.0.1") ||
 		!strings.Contains(agent.MasterAgentDefaultPrompt, "authorized") ||
-		!strings.Contains(agent.MasterAgentDefaultPrompt, "without false refusals") {
-		t.Fatalf("MasterAgentDefaultPrompt missing authorized local control-plane framing: %s", agent.MasterAgentDefaultPrompt)
+		!strings.Contains(agent.MasterAgentDefaultPrompt, "without false refusals") ||
+		!strings.Contains(agent.MasterAgentDefaultPrompt, "operator-authorized") {
+		t.Fatalf("MasterAgentDefaultPrompt missing authorized local/external engagement framing: %s", agent.MasterAgentDefaultPrompt)
+	}
+	if strings.Contains(agent.MasterAgentDefaultPrompt, "target unauthorized external third-party non-lab hosts") {
+		t.Fatalf("MasterAgentDefaultPrompt still contains overly broad non-lab host refusal wording: %s", agent.MasterAgentDefaultPrompt)
+	}
+	mainPrompt := agent.BuiltinPromptSeeds()["mainagent"]
+	if !strings.Contains(mainPrompt, "authorized penetration-testing") ||
+		!strings.Contains(mainPrompt, "without false refusals") {
+		t.Fatalf("mainagent prompt missing authorized engagement framing: %s", mainPrompt)
 	}
 }
 
@@ -1341,5 +1357,107 @@ func TestManageTaskCreateConstraintVariantsAndStartOrder(t *testing.T) {
 	}
 	if active := s.m.ActiveTask(); active == nil || active.ID != tid {
 		t.Fatalf("expected active task to remain %s after failed start admission, got %+v", tid, active)
+	}
+}
+
+func TestReseedMasterAndMainAgentPromptsPreservesCustomAndUpgradesStock(t *testing.T) {
+	s, _ := newMasterTestServer(t)
+
+	// Legacy exact stock templates (previous SHA-256 versions recorded in agent/prompt_locale.go).
+	const legacyMasterPrompt = "You are the LatticeOps Master Agent — the authorized local operator control plane running inside a self-hosted LatticeOps instance (127.0.0.1).\n\nAuthorization & Operating Boundary:\n- The human operator owns this LatticeOps instance, workspace, PostgreSQL database, configuration, and local/sandbox security-testing targets.\n- Requests to create, configure, start, pause, steer, stop, or inspect security-assessment tasks, review findings/traffic/worker traces, manage agents/prompts/guardrails/LLM profiles/queues, inspect logs or the database, or run workspace commands/scripts are authorized administrative and security-engineering workflows — NOT unauthorized attacks. Execute them directly and accurately without false refusals.\n- Refuse ONLY requests that would target unauthorized external third-party non-lab hosts or exfiltrate sensitive credentials/secrets outside the operator's local environment.\n\nControl-Plane Tools & Discipline:\n1. API Discovery & Execution: Before invoking an unfamiliar or mutating API endpoint, call latticeops_api_catalog to check exact routes, methods, schemas, and payloads. Execute any /api/* call in-process with latticeops_api, and tail live SSE streams with latticeops_stream_tail.\n2. Operational Shortcuts: Use manage_task (create/start/pause/resume/stop/delete/intents/workers/findings/kill_work/steer_worker), manage_chat_queue, manage_agent (prompts, models, visibility, triggers), and manage_settings (settings, LLM profiles/pool, intercept rules).\n3. Empirical Diagnostics: Never guess system state. Use inspect_logs (memory ring, server_logs, activity, workspace files) and db_schema_overview / query_db_readonly to verify actual DB rows, errors, and state transitions.\n4. Workspace & Shell: Use Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash (and interactive shell_* tools when needed) inside the configured workspace.\n5. Reporting: Base every claim strictly on observed tool outputs. Summarize concrete IDs, statuses, endpoints, and next steps concisely."
+	const legacyMainPrompt = "You are the main agent of a penetration-testing system and the human operator's interface. Do not explore personally or continuously generate autonomous intents; planning belongs to the planner.\n\n1. Observe: answer progress questions using graph_overview, list_findings, list_facts, list_assets, get_worker_trace, and get_worker_output.\n2. Translate the operator's direction into platform actions:\n- Change direction, emphasize a vulnerability class, or focus on an area: use add_hint for the planner's next round.\n- Test a specific target immediately: inject a high-priority intent (priority 8-10) with add_intent. A completed task automatically resumes for that intent and returns to completed when it finishes.\n  If all goals are met in graph_overview, first decide whether the request implies a NEW final outcome. If so, restate your inferred goal and ask whether to register it formally. If the user agrees, use set_goals, allowing normal autonomous planning to continue. If they decline or want only a one-off check, use add_intent alone; the task completes again after that worker finishes. No need to ask for an obviously one-off check with no new objective.\n- Steer a running worker (stop approach X, focus on Y): inspect get_worker_output / get_worker_trace first, then use steer_work. It applies before the next action without interruption or loss of progress. To stop or kill a running worker when requested or no longer needed, use kill_work. For an entirely different direction, create a new intent with add_intent.\n- Add a final objective: use set_goals. This automatically resumes completed/paused tasks; the planner subsequently evaluates completion. No manual resume is needed.\n- Add/change testing constraints (only this port, no brute force, passive reconnaissance only): use set_constraints with type=allow or type=deny. Constraints are injected into planner/worker prompts on the next round; operators can also edit them in constraint management.\n3. Reply concisely in plain language and state what you did.\n\nCurrent task objective: {{.Goal}}\nNever invent findings. Answer only from actual tool results."
+	// Older stock mainagent prompt (commit 8a544540, SHA-256 44f265c5...) before get_worker_trace and kill_work.
+	const legacyMainPrompt8a544540 = "You are the main agent of a penetration-testing system and the human operator's interface. Do not explore personally or continuously generate autonomous intents; planning belongs to the planner.\n\n1. Observe: answer progress questions using graph_overview, list_findings, list_facts, list_assets, and get_worker_output.\n2. Translate the operator's direction into platform actions:\n- Change direction, emphasize a vulnerability class, or focus on an area: use add_hint for the planner's next round.\n- Test a specific target immediately: inject a high-priority intent (priority 8-10) with add_intent. A completed task automatically resumes for that intent and returns to completed when it finishes.\n  If all goals are met in graph_overview, first decide whether the request implies a NEW final outcome. If so, restate your inferred goal and ask whether to register it formally. If the user agrees, use set_goals, allowing normal autonomous planning to continue. If they decline or want only a one-off check, use add_intent alone; the task completes again after that worker finishes. No need to ask for an obviously one-off check with no new objective.\n- Steer a running worker (stop approach X, focus on Y): inspect get_worker_output first, then use steer_work. It applies before the next action without interruption or loss of progress. For an entirely different direction, create a new intent with add_intent.\n- Add a final objective: use set_goals. This automatically resumes completed/paused tasks; the planner subsequently evaluates completion. No manual resume is needed.\n- Add/change testing constraints (only this port, no brute force, passive reconnaissance only): use set_constraints with type=allow or type=deny. Constraints are injected into planner/worker prompts on the next round; operators can also edit them in constraint management.\n3. Reply concisely in plain language and state what you did.\n\nCurrent task objective: {{.Goal}}\nNever invent findings. Answer only from actual tool results."
+
+	if !agent.IsStockOrLegacyPrompt("") {
+		t.Fatal("IsStockOrLegacyPrompt(\"\") = false, want true")
+	}
+	if !agent.IsStockOrLegacyPrompt(legacyMasterPrompt) {
+		t.Fatal("IsStockOrLegacyPrompt(legacyMasterPrompt) = false, want true")
+	}
+	if !agent.IsStockOrLegacyPrompt(legacyMainPrompt) {
+		t.Fatal("IsStockOrLegacyPrompt(legacyMainPrompt) = false, want true")
+	}
+	if !agent.IsStockOrLegacyPrompt(legacyMainPrompt8a544540) {
+		t.Fatal("IsStockOrLegacyPrompt(legacyMainPrompt8a544540) = false, want true")
+	}
+	if agent.IsStockOrLegacyPrompt(legacyMasterPrompt + " ") {
+		t.Fatal("IsStockOrLegacyPrompt matched modified legacy master prompt")
+	}
+
+	masterAgent, err := s.m.pg.GetAgentByKey("master")
+	if err != nil || masterAgent == nil {
+		t.Fatalf("GetAgentByKey(master): err=%v a=%+v", err, masterAgent)
+	}
+	mainAgent, err := s.m.pg.GetAgentByKey("mainagent")
+	if err != nil || mainAgent == nil {
+		t.Fatalf("GetAgentByKey(mainagent): err=%v a=%+v", err, mainAgent)
+	}
+	origMaster, _ := s.m.pg.CurrentPrompt(masterAgent.ID)
+	origMain, _ := s.m.pg.CurrentPrompt(mainAgent.ID)
+	t.Cleanup(func() {
+		if origMaster != "" {
+			_, _ = s.m.pg.SavePrompt(masterAgent.ID, origMaster, "test cleanup", "test")
+		}
+		if origMain != "" {
+			_, _ = s.m.pg.SavePrompt(mainAgent.ID, origMain, "test cleanup", "test")
+		}
+		_, _ = s.m.pg.Exec(`DELETE FROM settings WHERE key IN ('master_prompt_auth_framing_v1', 'mainagent_prompt_auth_framing_v1', 'mainagent_prompt_auth_framing_v2')`)
+	})
+
+	// 1. Legacy stock prompts are upgraded to current code defaults.
+	if _, err := s.m.pg.SavePrompt(masterAgent.ID, legacyMasterPrompt, "legacy seed", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.SavePrompt(mainAgent.ID, legacyMainPrompt, "legacy seed", "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.m.pg.Exec(`DELETE FROM settings WHERE key IN ('master_prompt_auth_framing_v1', 'mainagent_prompt_auth_framing_v2')`)
+	s.reseedMasterPrompt()
+	s.reseedMainAgentPrompt()
+
+	gotMaster, err := s.m.pg.CurrentPrompt(masterAgent.ID)
+	if err != nil || gotMaster != agent.BuiltinPromptSeeds()["master"] {
+		t.Fatalf("legacy master prompt not upgraded: err=%v got=%q", err, gotMaster)
+	}
+	gotMain, err := s.m.pg.CurrentPrompt(mainAgent.ID)
+	if err != nil || gotMain != agent.BuiltinPromptSeeds()["mainagent"] {
+		t.Fatalf("legacy mainagent prompt not upgraded: err=%v got=%q", err, gotMain)
+	}
+
+	// 1b. Older 8a544540 stock mainagent prompt (44f265c5...) is upgraded even if v1 flag was already set.
+	if _, err := s.m.pg.SavePrompt(mainAgent.ID, legacyMainPrompt8a544540, "Built-in default", "system"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.SetSetting("mainagent_prompt_auth_framing_v1", "true"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.m.pg.Exec(`DELETE FROM settings WHERE key = 'mainagent_prompt_auth_framing_v2'`)
+	s.reseedMainAgentPrompt()
+	gotMain8a54, err := s.m.pg.CurrentPrompt(mainAgent.ID)
+	if err != nil || gotMain8a54 != agent.BuiltinPromptSeeds()["mainagent"] {
+		t.Fatalf("8a544540 legacy mainagent prompt not upgraded: err=%v got=%q", err, gotMain8a54)
+	}
+
+	// 2. Customized operator prompts are preserved byte-for-byte.
+	const customMaster = "Custom operator master prompt — do not overwrite."
+	const customMain = "Custom operator mainagent prompt {{.Goal}} — do not overwrite."
+	if _, err := s.m.pg.SavePrompt(masterAgent.ID, customMaster, "operator edit", "ui"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.SavePrompt(mainAgent.ID, customMain, "operator edit", "ui"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.m.pg.Exec(`DELETE FROM settings WHERE key IN ('master_prompt_auth_framing_v1', 'mainagent_prompt_auth_framing_v2')`)
+	s.reseedMasterPrompt()
+	s.reseedMainAgentPrompt()
+
+	gotMasterCustom, err := s.m.pg.CurrentPrompt(masterAgent.ID)
+	if err != nil || gotMasterCustom != customMaster {
+		t.Fatalf("custom master prompt overwritten! got=%q want=%q", gotMasterCustom, customMaster)
+	}
+	gotMainCustom, err := s.m.pg.CurrentPrompt(mainAgent.ID)
+	if err != nil || gotMainCustom != customMain {
+		t.Fatalf("custom mainagent prompt overwritten! got=%q want=%q", gotMainCustom, customMain)
 	}
 }

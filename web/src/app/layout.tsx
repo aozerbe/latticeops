@@ -20,14 +20,11 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
-  const { theme_mode, theme_preset, content_layout, navbar_style, sidebar_variant, sidebar_collapsible, font } =
-    PREFERENCE_DEFAULTS;
+  const { content_layout, navbar_style, sidebar_variant, sidebar_collapsible, font } = PREFERENCE_DEFAULTS;
   return (
     <html
       lang="en"
-      className={cn(theme_mode === "dark" && "dark", fontVars)}
-      data-theme-mode={theme_mode}
-      data-theme-preset={theme_preset}
+      className={cn("dark", fontVars)}
       data-content-layout={content_layout}
       data-navbar-style={navbar_style}
       data-sidebar-variant={sidebar_variant}
@@ -36,19 +33,13 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
       suppressHydrationWarning
     >
       <head>
-        {/* Applies theme and layout preferences on load to avoid flicker and unnecessary server rerenders. */}
+        {/* Applies layout and font preferences on load to avoid flicker and unnecessary server rerenders. */}
         <ThemeBootScript />
       </head>
       <body className="min-h-screen antialiased">
         <LocaleProvider>
           <TooltipProvider>
-            <PreferencesStoreProvider
-              themeMode={theme_mode}
-              themePreset={theme_preset}
-              contentLayout={content_layout}
-              navbarStyle={navbar_style}
-              font={font}
-            >
+            <PreferencesStoreProvider contentLayout={content_layout} navbarStyle={navbar_style} font={font}>
               {children}
               <Toaster />
             </PreferencesStoreProvider>

@@ -99,7 +99,6 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   Sheet,
-  SheetClose,
   SheetContent,
   SheetDescription,
   SheetFooter,
@@ -468,8 +467,11 @@ export default function TasksPage() {
   // POLL_MS but usually comes back unchanged, and setTasks on an identical payload would
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
+  const loadInFlightRef = React.useRef(false);
 
   const load = React.useCallback(() => {
+    if (loadInFlightRef.current) return;
+    loadInFlightRef.current = true;
     api
       .tasks()
       .then((r) => {
@@ -486,6 +488,9 @@ export default function TasksPage() {
         // fetch rejects with a TypeError whose text is the browser's own, not a server message.
         // Keep the message key and translate it on render, so a language switch neither refetches nor leaves old text.
         setLoadError(error instanceof TypeError || !error.message ? SERVER_UNREACHABLE : error.message);
+      })
+      .finally(() => {
+        loadInFlightRef.current = false;
       });
   }, []);
 
@@ -523,8 +528,17 @@ export default function TasksPage() {
   React.useEffect(() => {
     load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
+    const i = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, POLL_MS);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(i);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [load, loadCategories]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
@@ -557,12 +571,23 @@ export default function TasksPage() {
   // rerender the whole table.
   const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
 
-  // Tick each second so running-task duration updates live.
+  // Tick each second so running-task duration updates live while visible.
   React.useEffect(() => {
     if (!hasRunning) return;
     setNowSec(Math.floor(Date.now() / 1000));
-    const i = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(i);
+    const i = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        setNowSec(Math.floor(Date.now() / 1000));
+      }
+    }, 1000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") setNowSec(Math.floor(Date.now() / 1000));
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(i);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [hasRunning]);
 
   const deleteTask = React.useCallback(

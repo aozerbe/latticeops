@@ -126,7 +126,8 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
-	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	effOv := mergeOpenRouterOverrides(r.s.agentOpenRouterOverride(r.agentKey), pt.OpenRouterOverride)
+	if prov, cfg, ok := r.s.agentBindingProviderWithOverride(r.agentKey, pt.OpenRouterOverride); ok {
 		sel.provider, sel.retry, sel.cfg, sel.hasCfg = prov, cfg.Retry, cfg, true
 		return sel, nil
 	}
@@ -135,7 +136,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: locale.NewError("all selected profiles are quota exhausted")}
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
-		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
+		prov, cfg, ok := r.s.providerForProfileWithOverride(sel.profileID, effOv)
 		if !ok {
 			return sel, locale.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
 		}
@@ -143,7 +144,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 		sel.provider, sel.retry, sel.cfg, sel.hasCfg = prov, cfg.Retry, cfg, true
 		return sel, nil
 	}
-	prov, cfg, ok := r.s.globalProvider()
+	prov, cfg, ok := r.s.globalProviderWithOverride(effOv)
 	if !ok {
 		return sel, locale.Errorf("task %s has no available fallback LLM provider", r.taskID)
 	}
@@ -165,21 +166,22 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
+	effOv := mergeOpenRouterOverrides(r.s.agentOpenRouterOverride(r.agentKey), pt.OpenRouterOverride)
 	if id := r.s.effectiveProfileForAgent(r.agentKey, nil); id != nil {
-		if _, cfg, ok := r.s.providerForProfile(*id); ok {
-			return r.healthyProfileConfig(*id, cfg, nil, r.s.m.LLMPoolBindFallback()), true
+		if _, cfg, ok := r.s.providerForProfileWithOverride(*id, effOv); ok {
+			return r.healthyProfileConfig(*id, cfg, nil, r.s.m.LLMPoolBindFallback(), effOv), true
 		}
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
-		if _, cfg, ok := r.s.providerForProfile(*pt.ActiveLLMProfileID); ok {
+		if _, cfg, ok := r.s.providerForProfileWithOverride(*pt.ActiveLLMProfileID, effOv); ok {
 			allowGlobal := len(pt.LLMProfileIDs) <= 1 && r.s.m.LLMPoolBindFallback()
-			return r.healthyProfileConfig(*pt.ActiveLLMProfileID, cfg, pt.LLMProfileIDs, allowGlobal), true
+			return r.healthyProfileConfig(*pt.ActiveLLMProfileID, cfg, pt.LLMProfileIDs, allowGlobal, effOv), true
 		}
 	}
-	if _, cfg, ok := r.s.globalProvider(); ok {
+	if _, cfg, ok := r.s.globalProviderWithOverride(effOv); ok {
 		if r.s.m.LLMPoolEnabled() && r.s.m.pg != nil {
 			if p, err := r.s.m.pg.ActiveProfile(); err == nil && p != nil {
-				return r.healthyProfileConfig(p.ID, cfg, nil, true), true
+				return r.healthyProfileConfig(p.ID, cfg, nil, true, effOv), true
 			}
 		}
 		return cfg, true
@@ -200,7 +202,7 @@ func (r *taskLLMRuntime) isProfileTripped(id int64, baseURL string) bool {
 	return false
 }
 
-func (r *taskLLMRuntime) healthyProfileConfig(primaryID int64, primaryCfg agent.Config, chainIDs []int64, allowGlobal bool) agent.Config {
+func (r *taskLLMRuntime) healthyProfileConfig(primaryID int64, primaryCfg agent.Config, chainIDs []int64, allowGlobal bool, ov *db.OpenRouterOverride) agent.Config {
 	if r.s == nil || r.s.m == nil || !r.s.m.LLMPoolEnabled() || !r.isProfileTripped(primaryID, primaryCfg.BaseURL) {
 		return primaryCfg
 	}
@@ -209,7 +211,7 @@ func (r *taskLLMRuntime) healthyProfileConfig(primaryID int64, primaryCfg agent.
 			if pid == primaryID {
 				continue
 			}
-			if _, cfg, ok := r.s.providerForProfile(pid); ok && !r.isProfileTripped(pid, cfg.BaseURL) {
+			if _, cfg, ok := r.s.providerForProfileWithOverride(pid, ov); ok && !r.isProfileTripped(pid, cfg.BaseURL) {
 				return cfg
 			}
 		}
@@ -228,7 +230,7 @@ func (r *taskLLMRuntime) healthyProfileConfig(primaryID int64, primaryCfg agent.
 			}
 			if head != nil {
 				for _, fb := range rankFallbacks(head, profs) {
-					if _, cfg, ok := r.s.providerForProfile(fb.p.ID); ok && !r.isProfileTripped(fb.p.ID, cfg.BaseURL) {
+					if _, cfg, ok := r.s.providerForProfileWithOverride(fb.p.ID, ov); ok && !r.isProfileTripped(fb.p.ID, cfg.BaseURL) {
 						return cfg
 					}
 				}
@@ -578,26 +580,28 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		return cfg.CompactionWindow()
-	}
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return (agent.Config{}).CompactionWindow()
+	}
+	taskOv := r.s.taskOpenRouterOverride(taskNum)
+	effOv := mergeOpenRouterOverrides(r.s.agentOpenRouterOverride(r.agentKey), taskOv)
+	if _, cfg, ok := r.s.agentBindingProviderWithOverride(r.agentKey, taskOv); ok {
+		return cfg.CompactionWindow()
 	}
 	chain, err := r.s.m.pg.TaskLLMProfiles(taskNum)
 	if err != nil {
 		return (agent.Config{}).CompactionWindow()
 	}
 	if len(chain) == 0 {
-		if _, cfg, ok := r.s.globalProvider(); ok {
+		if _, cfg, ok := r.s.globalProviderWithOverride(effOv); ok {
 			return cfg.CompactionWindow()
 		}
 		return (agent.Config{}).CompactionWindow()
 	}
 	minimum := 0
 	for _, entry := range chain {
-		if cfg, ok := r.s.loadProfileConfig(entry.ProfileID); ok {
+		if cfg, ok := r.s.loadProfileConfigWithOverride(entry.ProfileID, effOv); ok {
 			window := cfg.CompactionWindow()
 			if minimum == 0 || window < minimum {
 				minimum = window
@@ -616,11 +620,16 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 // fall through to the task chain. A bound profile stays exclusive unless
 // llm_pool_bind_fallback is on, which is what poolForBinding encodes.
 func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Config, bool) {
+	return s.agentBindingProviderWithOverride(agentKey, nil)
+}
+
+func (s *Server) agentBindingProviderWithOverride(agentKey string, taskOv *db.OpenRouterOverride) (llm.Provider, agent.Config, bool) {
 	id := s.effectiveProfileForAgent(agentKey, nil)
 	if id == nil {
 		return nil, agent.Config{}, false
 	}
-	prov, cfg, ok := s.providerForProfile(*id)
+	effOv := mergeOpenRouterOverrides(s.agentOpenRouterOverride(agentKey), taskOv)
+	prov, cfg, ok := s.providerForProfileWithOverride(*id, effOv)
 	if !ok {
 		return nil, agent.Config{}, false
 	}
@@ -697,6 +706,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // Inject operation constraints into workers; configurable and enabled by default.
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
+	pl.SetGuard(t.Guard)
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNativeOllamaResolver(plannerRuntime.nativeOllama)
@@ -717,6 +727,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	compactor.SetBackgroundRunner(s.ctx, s.startBackgroundWork)
 	pl.SetCompactor(compactor)
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
+	main.SetGuard(t.Guard)
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNativeOllamaResolver(mainRuntime.nativeOllama)

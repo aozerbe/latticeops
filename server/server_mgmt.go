@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -242,13 +243,15 @@ func (s *Server) pgListAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dtos := agentDTOs(ags, locale.FromRequest(r))
-	// overlay per-agent binding counts (mcp/skill by id, tools by key) — best-effort.
-	if mcp, skill, tools, err := pg.AgentBindingCounts(); err == nil {
-		for i := range dtos {
+	// overlay per-agent binding counts and effective resolved LLM metadata.
+	mcp, skill, tools, countErr := pg.AgentBindingCounts()
+	for i := range dtos {
+		if countErr == nil {
 			dtos[i].McpCount = mcp[ags[i].ID]
 			dtos[i].SkillCount = skill[ags[i].ID]
 			dtos[i].ToolCount = tools[ags[i].Key]
 		}
+		dtos[i].EffectiveLLM = s.resolveEffectiveLLMForAgent(ags[i], nil)
 	}
 	writeJSON(w, 200, map[string]any{"agents": dtos})
 }
@@ -375,6 +378,8 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		InteractiveShell *bool `json:"interactive_shell"`
 		// llm_profile_id has three states: omitted=unchanged, null=unbind/inherit, number=bind that profile.
 		LLMProfileID json.RawMessage `json:"llm_profile_id"`
+		// openrouter_override has three states: omitted=unchanged, null=clear, object=set override.
+		OpenRouterOverride json.RawMessage `json:"openrouter_override"`
 		// P3 post-trigger policy: supplying any of the three optional fields writes the group; omission preserves it.
 		TriggerRunMode     *string `json:"trigger_run_mode"`
 		TriggerMergeMode   *string `json:"trigger_merge_mode"`
@@ -401,6 +406,27 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 500, err)
 			return
 		}
+		profileChanged = true
+	}
+	var updatedOverride *db.OpenRouterOverride
+	overrideUpdated := false
+	if req.OpenRouterOverride != nil {
+		rawOv := bytes.TrimSpace(req.OpenRouterOverride)
+		var nextOv *db.OpenRouterOverride
+		if !bytes.Equal(rawOv, []byte("null")) {
+			var parsed db.OpenRouterOverride
+			if err := json.Unmarshal(rawOv, &parsed); err != nil {
+				writeErr(w, 400, locale.Text(responseLanguage(w), "Invalid openrouter_override format"))
+				return
+			}
+			nextOv = parsed.Normalized()
+		}
+		if err := pg.SetAgentOpenRouterOverride(a.Key, nextOv); err != nil {
+			writeError(w, 500, err)
+			return
+		}
+		updatedOverride = nextOv
+		overrideUpdated = true
 		profileChanged = true
 	}
 	if req.MaxTurns != nil {
@@ -475,6 +501,9 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	if req.RunSeconds != nil {
 		resp["run_seconds"] = *req.RunSeconds
 	}
+	if overrideUpdated {
+		resp["openrouter_override"] = updatedOverride
+	}
 	writeJSON(w, 200, resp)
 }
 
@@ -505,8 +534,10 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 			"id": p.ID, "name": p.Name, "model": p.Model, "is_default": p.IsDefault,
 		})
 	}
+	dto := agentDTO(a, locale.FromRequest(r))
+	dto.EffectiveLLM = s.resolveEffectiveLLMForAgent(a, nil)
 	writeJSON(w, 200, map[string]any{
-		"agent": agentDTO(a, locale.FromRequest(r)), "prompt": cur, "variables": vars, "versions": vers,
+		"agent": dto, "prompt": cur, "variables": vars, "versions": vers,
 		"visibility":   map[string]any{"mcp": mcp, "skill": sk},
 		"llm_profiles": llmProfiles, // Candidate LLM profiles available for binding.
 
@@ -1916,6 +1947,21 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
+	p.ProviderRouting = p.ProviderRouting.Normalized()
+	p.ProviderModels = cleanRoutingStrings(p.ProviderModels)
+	p.Transforms = cleanRoutingStrings(p.Transforms)
+	if p.ReasoningMaxTokens != nil && *p.ReasoningMaxTokens <= 0 {
+		p.ReasoningMaxTokens = nil
+	}
+	if p.Format == "openai" && isOpenRouterURL(p.BaseURL) && strings.TrimSpace(p.Model) != "" {
+		if p.ID > 0 {
+			if existing, gerr := pg.ProfileByID(p.ID); gerr == nil && existing != nil {
+				p.Name = reconcileUpdatedOpenRouterProfileName(existing, p.Name, p.Model)
+			}
+		} else if strings.TrimSpace(p.Name) == "" {
+			p.Name = formatAutoOpenRouterProfileName(p.Model)
+		}
+	}
 	id, err := pg.SaveProfile(&p)
 	if errors.Is(err, db.ErrActiveLLMProfileKeyRequired) {
 		writeError(w, http.StatusBadRequest, err)
@@ -2025,7 +2071,9 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID int64 `json:"id"`
+		ID              int64    `json:"id"`
+		UnbindAgents    bool     `json:"unbind_agents"`
+		UnbindAgentKeys []string `json:"unbind_agent_keys"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeError(w, 400, err)
@@ -2042,13 +2090,18 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := pg.SetActiveProfile(body.ID); err != nil {
+	unbound, err := pg.SetActiveProfileWithOptions(body.ID, body.UnbindAgents, body.UnbindAgentKeys)
+	if err != nil {
+		if errors.Is(err, db.ErrLLMProfileNotFound) {
+			writeError(w, 404, err)
+			return
+		}
 		writeError(w, 500, err)
 		return
 	}
 	s.invalidateProfileAgents() // active change may affect pinned-task fallbacks
 	s.reapplyActiveProfile()    // switch the running engine to the newly activated profile
-	writeJSON(w, 200, map[string]any{"ok": true})
+	writeJSON(w, 200, map[string]any{"ok": true, "unbound_agents": unbound})
 }
 
 // pgLLMPoolStatus reports failover switches, the resolved chain order
@@ -2089,13 +2142,165 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
+func isOpenRouterURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+}
+
+func openRouterAutoNameSuffix(name string) (string, bool) {
+	left, right, ok := strings.Cut(strings.TrimSpace(name), "·")
+	if !ok {
+		return "", false
+	}
+	if !strings.EqualFold(strings.TrimSpace(left), "openrouter") {
+		return "", false
+	}
+	return strings.TrimSpace(right), true
+}
+
+func looksLikeOpenRouterModelSlug(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	parts := strings.Split(s, "/")
+	return len(parts) == 2 && parts[0] != "" && parts[1] != ""
+}
+
+func formatAutoOpenRouterProfileName(model string) string {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return "OpenRouter"
+	}
+	out := "OpenRouter · " + m
+	if runes := []rune(out); len(runes) > 80 {
+		return string(runes[:80])
+	}
+	return out
+}
+
+func isAutoOpenRouterProfileName(name, priorModel string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || strings.EqualFold(trimmed, "openrouter") {
+		return true
+	}
+	prev := strings.TrimSpace(priorModel)
+	if prev != "" && strings.EqualFold(trimmed, prev) {
+		return true
+	}
+	if suffix, ok := openRouterAutoNameSuffix(trimmed); ok {
+		if prev != "" && (strings.EqualFold(trimmed, formatAutoOpenRouterProfileName(prev)) || strings.EqualFold(suffix, prev)) {
+			return true
+		}
+		if looksLikeOpenRouterModelSlug(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStaleAutoOpenRouterProfileName(name, activeModel string) bool {
+	trimmed := strings.TrimSpace(name)
+	active := strings.TrimSpace(activeModel)
+	if active == "" {
+		return false
+	}
+	if trimmed == "" || strings.EqualFold(trimmed, "openrouter") {
+		return true
+	}
+	want := formatAutoOpenRouterProfileName(active)
+	if strings.EqualFold(trimmed, want) {
+		return false
+	}
+	if suffix, ok := openRouterAutoNameSuffix(trimmed); ok {
+		return looksLikeOpenRouterModelSlug(suffix)
+	}
+	return false
+}
+
+func reconcileUpdatedOpenRouterProfileName(existing *db.LLMProfile, incomingName, nextModel string) string {
+	newModel := strings.TrimSpace(nextModel)
+	inName := strings.TrimSpace(incomingName)
+	if existing == nil || newModel == "" {
+		return incomingName
+	}
+	oldModel := strings.TrimSpace(existing.Model)
+	oldName := strings.TrimSpace(existing.Name)
+	want := formatAutoOpenRouterProfileName(newModel)
+	if inName == "" && isAutoOpenRouterProfileName(oldName, oldModel) {
+		return want
+	}
+	if inName != oldName && !isAutoOpenRouterProfileName(inName, oldModel) {
+		return incomingName
+	}
+	if !strings.EqualFold(oldModel, newModel) && isAutoOpenRouterProfileName(inName, oldModel) && isAutoOpenRouterProfileName(oldName, oldModel) {
+		return want
+	}
+	if inName == oldName && isStaleAutoOpenRouterProfileName(oldName, newModel) {
+		return want
+	}
+	return incomingName
+}
+
+func reconcileStaleOpenRouterProfileNamesDB(pg *db.DB) {
+	if pg == nil {
+		return
+	}
+	profiles, err := pg.ListProfiles()
+	if err != nil {
+		log.Printf("[llm-profiles] reconcile stale OpenRouter names list failed: %v", err)
+		return
+	}
+	for _, p := range profiles {
+		if p == nil || p.Format != "openai" || !isOpenRouterURL(p.BaseURL) {
+			continue
+		}
+		if !isStaleAutoOpenRouterProfileName(p.Name, p.Model) {
+			continue
+		}
+		want := formatAutoOpenRouterProfileName(p.Model)
+		if strings.TrimSpace(p.Name) == want {
+			continue
+		}
+		res, err := pg.Exec(`UPDATE llm_profiles SET name=$1 WHERE id=$2 AND name=$3`, want, p.ID, p.Name)
+		if err != nil {
+			log.Printf("[llm-profiles] reconcile profile #%d name failed: %v", p.ID, err)
+			continue
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			log.Printf("[llm-profiles] reconciled stale OpenRouter profile #%d name %q -> %q (model=%s)", p.ID, p.Name, want, p.Model)
+		}
+	}
+}
+
+func (s *Server) reconcileStaleOpenRouterProfileNames() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	reconcileStaleOpenRouterProfileNamesDB(s.m.pg)
+}
+
+func isZeroDecimalPrice(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return err == nil && v == 0
+}
+
 // pgListModels fetches available models from the provider's API endpoint.
-// Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
-// Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
-// the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
+// Supports OpenAI-format (GET /models), OpenRouter (GET /api/v1/models with rich
+// metadata), and Anthropic-format (GET /v1/models); for Anthropic-compatible
+// third parties (e.g. DeepSeek) whose model list lives only on the OpenAI path,
+// it falls back to the OpenAI endpoint at the stripped root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic"
+		Provider  string `json:"provider"` // "openai" | "openai-responses" | "anthropic" | "ollama" | "opencode-sdk" | "openrouter"
 		BaseURL   string `json:"base_url"`
 		APIKey    string `json:"api_key"`
 		Proxy     string `json:"proxy"`
@@ -2105,31 +2310,40 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, err)
 		return
 	}
+	provider := strings.TrimSpace(req.Provider)
+	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	isOpenRouter := strings.EqualFold(provider, "openrouter") || isOpenRouterURL(baseURL)
+	if strings.EqualFold(provider, "openrouter") {
+		provider = "openai"
+		if baseURL == "" {
+			baseURL = "https://openrouter.ai/api/v1"
+		}
+	}
+
 	// Resolve API key: form input > profile stored key.
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" && req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if (req.Provider != "ollama" || p.Format == "ollama") && profileCredentialCompatible(agent.ConfigFrom(req.Provider, "", req.BaseURL, "", req.Proxy), p.Format, p.BaseURL) {
+			if (provider != "ollama" || p.Format == "ollama") && profileCredentialCompatible(agent.ConfigFrom(provider, "", baseURL, "", req.Proxy), p.Format, p.BaseURL) {
 				apiKey = p.APIKey
 			}
 		}
 	}
-	cfg := s.applyLLMPolicy(agent.ConfigFrom(req.Provider, "", req.BaseURL, apiKey, req.Proxy))
+	cfg := s.applyLLMPolicy(agent.ConfigFrom(provider, "", baseURL, apiKey, req.Proxy))
 	if cfg.Provider() == opencodesdk.Format {
 		s.listOpenCodeSDKModels(w, r, cfg)
 		return
 	}
-	if req.Provider == "ollama" {
+	if provider == "ollama" {
 		s.listOllamaModels(w, r, cfg)
 		return
 	}
-	if !cfg.Ready() {
+	// OpenRouter's /api/v1/models catalog is publicly readable so users can browse
+	// and pick a model while entering their API key; all other cloud providers require a key.
+	if !cfg.Ready() && !isOpenRouter {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": locale.Text(responseLanguage(w), "API key was not provided")})
 		return
 	}
-
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	provider := strings.TrimSpace(req.Provider)
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
@@ -2141,7 +2355,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	bearerHdr := func() http.Header {
 		h := http.Header{}
-		h.Set("Authorization", "Bearer "+apiKey)
+		if apiKey != "" {
+			h.Set("Authorization", "Bearer "+apiKey)
+		}
+		if isOpenRouter {
+			h.Set("HTTP-Referer", "https://latticeops.local")
+			h.Set("X-Title", "LatticeOps")
+		}
 		return h
 	}
 	anthropicHdr := func() http.Header {
@@ -2204,16 +2424,38 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			lastErr = locale.Text(responseLanguage(w), "Request failed: ") + err.Error()
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Sprintf(locale.Text(responseLanguage(w), "API returned %d: %s"), resp.StatusCode, string(body[:min(len(body), 512)]))
 			continue
 		}
-		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
+		// OpenAI, Anthropic, and OpenRouter all return {"data": [{"id": "..."},...]}.
+		// OpenRouter additionally supplies name, context_length, pricing,
+		// supported_parameters, and architecture metadata.
 		var parsed struct {
 			Data []struct {
-				ID string `json:"id"`
+				ID            string `json:"id"`
+				Name          string `json:"name"`
+				ContextLength int    `json:"context_length"`
+				Pricing       *struct {
+					Prompt     string `json:"prompt"`
+					Completion string `json:"completion"`
+					Request    string `json:"request"`
+					Image      string `json:"image"`
+				} `json:"pricing"`
+				SupportedParameters []string `json:"supported_parameters"`
+				Architecture        *struct {
+					Modality         string   `json:"modality"`
+					InputModalities  []string `json:"input_modalities"`
+					OutputModalities []string `json:"output_modalities"`
+				} `json:"architecture"`
+				TopProvider *struct {
+					ContextLength       int   `json:"context_length"`
+					MaxCompletionTokens int   `json:"max_completion_tokens"`
+					IsModerated         *bool `json:"is_moderated"`
+				} `json:"top_provider"`
+				PerRequestLimits json.RawMessage `json:"per_request_limits"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
@@ -2221,13 +2463,95 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		models := make([]string, 0, len(parsed.Data))
+		details := make([]map[string]any, 0, len(parsed.Data))
+		hasRichMeta := false
 		for _, m := range parsed.Data {
-			if m.ID != "" {
-				models = append(models, m.ID)
+			if m.ID == "" {
+				continue
 			}
+			models = append(models, m.ID)
+			var caps []string
+			hasCap := map[string]bool{}
+			addCap := func(c string) {
+				if !hasCap[c] {
+					hasCap[c] = true
+					caps = append(caps, c)
+				}
+			}
+			for _, p := range m.SupportedParameters {
+				switch strings.ToLower(strings.TrimSpace(p)) {
+				case "tools", "tool_choice":
+					addCap("tools")
+				case "reasoning", "include_reasoning", "reasoning_effort":
+					addCap("thinking")
+				}
+			}
+			if m.Architecture != nil {
+				for _, mod := range m.Architecture.InputModalities {
+					if strings.EqualFold(strings.TrimSpace(mod), "image") {
+						addCap("vision")
+					}
+				}
+			}
+			isFree := strings.HasSuffix(strings.ToLower(m.ID), ":free") ||
+				(m.Pricing != nil && isZeroDecimalPrice(m.Pricing.Prompt) && isZeroDecimalPrice(m.Pricing.Completion))
+			trimmedLimits := bytes.TrimSpace(m.PerRequestLimits)
+			hasLimits := len(trimmedLimits) > 0 && !bytes.Equal(trimmedLimits, []byte("null"))
+			if m.Name != "" || m.ContextLength > 0 || m.Pricing != nil || len(caps) > 0 || len(m.SupportedParameters) > 0 || m.Architecture != nil || m.TopProvider != nil || hasLimits || isFree {
+				hasRichMeta = true
+			}
+			item := map[string]any{
+				"model": m.ID,
+				"name":  m.ID,
+			}
+			if m.Name != "" {
+				item["display_name"] = m.Name
+			}
+			if m.ContextLength > 0 {
+				item["context_length"] = m.ContextLength
+			}
+			if m.Pricing != nil && (m.Pricing.Prompt != "" || m.Pricing.Completion != "" || m.Pricing.Request != "" || m.Pricing.Image != "") {
+				pr := map[string]string{}
+				if m.Pricing.Prompt != "" {
+					pr["prompt"] = m.Pricing.Prompt
+				}
+				if m.Pricing.Completion != "" {
+					pr["completion"] = m.Pricing.Completion
+				}
+				if m.Pricing.Request != "" {
+					pr["request"] = m.Pricing.Request
+				}
+				if m.Pricing.Image != "" {
+					pr["image"] = m.Pricing.Image
+				}
+				item["pricing"] = pr
+			}
+			if isFree {
+				item["is_free"] = true
+			}
+			if len(caps) > 0 {
+				item["capabilities"] = caps
+			}
+			if len(m.SupportedParameters) > 0 {
+				item["supported_parameters"] = m.SupportedParameters
+			}
+			if m.Architecture != nil {
+				item["architecture"] = m.Architecture
+			}
+			if m.TopProvider != nil {
+				item["top_provider"] = m.TopProvider
+			}
+			if hasLimits {
+				item["per_request_limits"] = json.RawMessage(trimmedLimits)
+			}
+			details = append(details, item)
 		}
 		if len(models) > 0 {
-			writeJSON(w, 200, map[string]any{"ok": true, "models": models})
+			out := map[string]any{"ok": true, "models": models}
+			if hasRichMeta {
+				out["model_details"] = details
+			}
+			writeJSON(w, 200, out)
 			return
 		}
 		emptyOK = true // 200 but no model ids — keep trying other candidates
@@ -2240,6 +2564,354 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		lastErr = locale.Text(responseLanguage(w), "No model list was returned")
 	}
 	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
+}
+
+// pgOpenRouterKeyInfo validates an OpenRouter API key via GET /api/v1/key and
+// best-effort GET /api/v1/credits, returning label, usage, credits, rate_limit, and tier.
+func (s *Server) pgOpenRouterKeyInfo(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BaseURL   string `json:"base_url"`
+		APIKey    string `json:"api_key"`
+		Proxy     string `json:"proxy"`
+		ProfileID *int64 `json:"profile_id"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeError(w, 400, err)
+		return
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://openrouter.ai/api/v1"
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if (apiKey == "" || strings.HasPrefix(apiKey, "…")) && req.ProfileID != nil && s.m != nil && s.m.pg != nil {
+		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil && isOpenRouterURL(p.BaseURL) {
+			apiKey = p.APIKey
+		}
+	}
+	if apiKey == "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": locale.Text(responseLanguage(w), "API key was not provided")})
+		return
+	}
+	cfg := s.applyLLMPolicy(agent.ConfigFrom("openai", "", baseURL, apiKey, req.Proxy))
+	client, err := cfg.HTTPClient()
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	client.Timeout = 15 * time.Second
+	rootBase := strings.TrimRight(strings.TrimSuffix(baseURL, "/chat/completions"), "/")
+	endpoint := rootBase + "/key"
+	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint, nil)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	httpReq.Header.Set("HTTP-Referer", "https://latticeops.local")
+	httpReq.Header.Set("X-Title", "LatticeOps")
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		writeJSON(w, 200, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 300)])),
+		})
+		return
+	}
+	var parsed struct {
+		Data struct {
+			Label             string   `json:"label"`
+			Usage             float64  `json:"usage"`
+			UsageDaily        *float64 `json:"usage_daily"`
+			UsageWeekly       *float64 `json:"usage_weekly"`
+			UsageMonthly      *float64 `json:"usage_monthly"`
+			ByokUsage         *float64 `json:"byok_usage"`
+			Limit             *float64 `json:"limit"`
+			LimitRemaining    *float64 `json:"limit_remaining"`
+			LimitReset        string   `json:"limit_reset"`
+			IsFreeTier        bool     `json:"is_free_tier"`
+			IsProvisioningKey bool     `json:"is_provisioning_key"`
+			RateLimit         *struct {
+				Requests int    `json:"requests"`
+				Interval string `json:"interval"`
+			} `json:"rate_limit"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "Could not parse key info: " + err.Error()})
+		return
+	}
+
+	out := map[string]any{
+		"ok":                  true,
+		"label":               parsed.Data.Label,
+		"usage":               parsed.Data.Usage,
+		"limit":               parsed.Data.Limit,
+		"limit_remaining":     parsed.Data.LimitRemaining,
+		"is_free_tier":        parsed.Data.IsFreeTier,
+		"is_provisioning_key": parsed.Data.IsProvisioningKey,
+	}
+	if parsed.Data.UsageDaily != nil {
+		out["usage_daily"] = *parsed.Data.UsageDaily
+	}
+	if parsed.Data.UsageWeekly != nil {
+		out["usage_weekly"] = *parsed.Data.UsageWeekly
+	}
+	if parsed.Data.UsageMonthly != nil {
+		out["usage_monthly"] = *parsed.Data.UsageMonthly
+	}
+	if parsed.Data.ByokUsage != nil {
+		out["byok_usage"] = *parsed.Data.ByokUsage
+	}
+	if strings.TrimSpace(parsed.Data.LimitReset) != "" {
+		out["limit_reset"] = strings.TrimSpace(parsed.Data.LimitReset)
+	}
+	if parsed.Data.RateLimit != nil {
+		out["rate_limit"] = map[string]any{
+			"requests": parsed.Data.RateLimit.Requests,
+			"interval": parsed.Data.RateLimit.Interval,
+		}
+	}
+
+	// Best-effort /api/v1/credits lookup.
+	if creditsReq, cerr := http.NewRequestWithContext(r.Context(), http.MethodGet, rootBase+"/credits", nil); cerr == nil {
+		creditsReq.Header.Set("Authorization", "Bearer "+apiKey)
+		creditsReq.Header.Set("HTTP-Referer", "https://latticeops.local")
+		creditsReq.Header.Set("X-Title", "LatticeOps")
+		if creditsResp, cdoErr := client.Do(creditsReq); cdoErr == nil {
+			cBody, _ := io.ReadAll(io.LimitReader(creditsResp.Body, 1<<20))
+			creditsResp.Body.Close()
+			if creditsResp.StatusCode == http.StatusOK {
+				var cp struct {
+					Data struct {
+						TotalCredits float64 `json:"total_credits"`
+						TotalUsage   float64 `json:"total_usage"`
+					} `json:"data"`
+				}
+				if json.Unmarshal(cBody, &cp) == nil {
+					rem := cp.Data.TotalCredits - cp.Data.TotalUsage
+					if rem < 0 {
+						rem = 0
+					}
+					out["credits"] = map[string]any{
+						"total_credits":     cp.Data.TotalCredits,
+						"total_usage":       cp.Data.TotalUsage,
+						"remaining_credits": rem,
+					}
+				}
+			}
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+// pgOpenRouterEndpoints fetches the live upstream providers hosting a specific OpenRouter
+// model via GET /api/v1/models/{author}/{slug}/endpoints, sorted cheapest first.
+func (s *Server) pgOpenRouterEndpoints(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Model     string `json:"model"`
+		BaseURL   string `json:"base_url"`
+		APIKey    string `json:"api_key"`
+		Proxy     string `json:"proxy"`
+		ProfileID *int64 `json:"profile_id"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeError(w, 400, err)
+		return
+	}
+	modelID := strings.TrimSpace(req.Model)
+	// Strip OpenRouter routing suffixes like ":free", ":nitro", ":floor", ":online"
+	// when querying /models/{author}/{slug}/endpoints.
+	if colon := strings.IndexByte(modelID, ':'); colon > 0 {
+		modelID = modelID[:colon]
+	}
+	parts := strings.Split(modelID, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.Contains(modelID, "..") {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "Model ID must be in author/slug format (e.g. anthropic/claude-sonnet-4.5)"})
+		return
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://openrouter.ai/api/v1"
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if (apiKey == "" || strings.HasPrefix(apiKey, "…")) && req.ProfileID != nil && s.m != nil && s.m.pg != nil {
+		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil && isOpenRouterURL(p.BaseURL) {
+			apiKey = p.APIKey
+		}
+	}
+	cfg := s.applyLLMPolicy(agent.ConfigFrom("openai", "", baseURL, apiKey, req.Proxy))
+	client, err := cfg.HTTPClient()
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	client.Timeout = 15 * time.Second
+	endpoint := strings.TrimRight(strings.TrimSuffix(baseURL, "/chat/completions"), "/") +
+		"/models/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1]) + "/endpoints"
+	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint, nil)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	httpReq.Header.Set("HTTP-Referer", "https://latticeops.local")
+	httpReq.Header.Set("X-Title", "LatticeOps")
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != http.StatusOK {
+		writeJSON(w, 200, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 300)])),
+		})
+		return
+	}
+	var parsed struct {
+		Data struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			Endpoints []struct {
+				Name                string `json:"name"`
+				ProviderName        string `json:"provider_name"`
+				Tag                 string `json:"tag"`
+				ContextLength       int    `json:"context_length"`
+				MaxCompletionTokens *int   `json:"max_completion_tokens"`
+				Quantization        string `json:"quantization"`
+				Pricing             *struct {
+					Prompt     string `json:"prompt"`
+					Completion string `json:"completion"`
+					Request    string `json:"request"`
+					Image      string `json:"image"`
+				} `json:"pricing"`
+				SupportedParameters []string        `json:"supported_parameters"`
+				Status              any             `json:"status"`
+				UptimeLast30m       *float64        `json:"uptime_last_30m"`
+				LatencyLast30m      json.RawMessage `json:"latency_last_30m"`
+				ThroughputLast30m   json.RawMessage `json:"throughput_last_30m"`
+				CanAbort            *bool           `json:"can_abort"`
+				ZDR                 *bool           `json:"zdr"`
+				DataRetention       string          `json:"data_retention"`
+			} `json:"endpoints"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "Could not parse endpoints: " + err.Error()})
+		return
+	}
+	nonNullRaw := func(raw json.RawMessage) json.RawMessage {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil
+		}
+		return json.RawMessage(trimmed)
+	}
+	type endpointItem struct {
+		ProviderName        string            `json:"provider_name"`
+		Tag                 string            `json:"tag,omitempty"`
+		Name                string            `json:"name,omitempty"`
+		Status              any               `json:"status,omitempty"`
+		ContextLength       int               `json:"context_length,omitempty"`
+		MaxCompletionTokens *int              `json:"max_completion_tokens,omitempty"`
+		Quantization        string            `json:"quantization,omitempty"`
+		Pricing             map[string]string `json:"pricing,omitempty"`
+		IsFree              bool              `json:"is_free,omitempty"`
+		SupportsTools       bool              `json:"supports_tools"`
+		SupportedParameters []string          `json:"supported_parameters,omitempty"`
+		UptimeLast30m       *float64          `json:"uptime_last_30m,omitempty"`
+		LatencyLast30m      json.RawMessage   `json:"latency_last_30m,omitempty"`
+		ThroughputLast30m   json.RawMessage   `json:"throughput_last_30m,omitempty"`
+		CanAbort            *bool             `json:"can_abort,omitempty"`
+		ZDR                 *bool             `json:"zdr,omitempty"`
+		DataRetention       string            `json:"data_retention,omitempty"`
+		sortPrice           float64
+	}
+	items := make([]endpointItem, 0, len(parsed.Data.Endpoints))
+	for _, ep := range parsed.Data.Endpoints {
+		provName := strings.TrimSpace(ep.ProviderName)
+		if provName == "" {
+			provName = strings.TrimSpace(ep.Name)
+		}
+		if provName == "" {
+			continue
+		}
+		tools := false
+		for _, p := range ep.SupportedParameters {
+			if strings.EqualFold(strings.TrimSpace(p), "tools") || strings.EqualFold(strings.TrimSpace(p), "tool_choice") {
+				tools = true
+				break
+			}
+		}
+		var pricing map[string]string
+		var sortP float64 = 1e9
+		isFree := false
+		if ep.Pricing != nil && (ep.Pricing.Prompt != "" || ep.Pricing.Completion != "" || ep.Pricing.Request != "" || ep.Pricing.Image != "") {
+			pricing = map[string]string{}
+			if ep.Pricing.Prompt != "" {
+				pricing["prompt"] = ep.Pricing.Prompt
+			}
+			if ep.Pricing.Completion != "" {
+				pricing["completion"] = ep.Pricing.Completion
+			}
+			if ep.Pricing.Request != "" {
+				pricing["request"] = ep.Pricing.Request
+			}
+			if ep.Pricing.Image != "" {
+				pricing["image"] = ep.Pricing.Image
+			}
+			pf, errP := strconv.ParseFloat(strings.TrimSpace(ep.Pricing.Prompt), 64)
+			cf, errC := strconv.ParseFloat(strings.TrimSpace(ep.Pricing.Completion), 64)
+			if errP == nil && errC == nil {
+				sortP = pf + cf
+				if pf == 0 && cf == 0 {
+					isFree = true
+				}
+			}
+		}
+		items = append(items, endpointItem{
+			ProviderName:        provName,
+			Tag:                 strings.TrimSpace(ep.Tag),
+			Name:                strings.TrimSpace(ep.Name),
+			Status:              ep.Status,
+			ContextLength:       ep.ContextLength,
+			MaxCompletionTokens: ep.MaxCompletionTokens,
+			Quantization:        strings.TrimSpace(ep.Quantization),
+			Pricing:             pricing,
+			IsFree:              isFree,
+			SupportsTools:       tools,
+			SupportedParameters: ep.SupportedParameters,
+			UptimeLast30m:       ep.UptimeLast30m,
+			LatencyLast30m:      nonNullRaw(ep.LatencyLast30m),
+			ThroughputLast30m:   nonNullRaw(ep.ThroughputLast30m),
+			CanAbort:            ep.CanAbort,
+			ZDR:                 ep.ZDR,
+			DataRetention:       strings.TrimSpace(ep.DataRetention),
+			sortPrice:           sortP,
+		})
+	}
+	// Sort cheapest first so operators immediately see the lowest-cost provider at the top.
+	for i := 1; i < len(items); i++ {
+		for j := i; j > 0 && items[j].sortPrice < items[j-1].sortPrice; j-- {
+			items[j], items[j-1] = items[j-1], items[j]
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":        true,
+		"model":     parsed.Data.ID,
+		"endpoints": items,
+	})
 }
 
 // --- prompt template helpers (Go text/template + catalog allowlist) ---

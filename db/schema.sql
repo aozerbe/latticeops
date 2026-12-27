@@ -398,6 +398,11 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     -- Custom session header: when nonempty, send this HTTP header with the current run's session ID
     -- (chat conversation/worker intent), for gateway prompt caching or sticky routing. Empty omits it.
     session_header_key TEXT NOT NULL DEFAULT '',
+    provider_routing TEXT NOT NULL DEFAULT '',
+    provider_models JSONB NOT NULL DEFAULT '[]'::jsonb,
+    transforms JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reasoning_max_tokens INTEGER,
+    reasoning_exclude BOOLEAN,
     -- Retry overrides: attempts 0=global default/-1=disabled/>0=explicit; interval 0=default backoff/>0=fixed milliseconds.
     -- The groups cover connection, empty-response, and same-provider safety-window retries; see ALTER comments below.
     retry_connect_attempts    INTEGER NOT NULL DEFAULT 0,
@@ -443,6 +448,11 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
     CHECK (max_tokens >= 0);
 -- Add custom session header name to older databases; default '' omits it and preserves behavior.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS provider_routing TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS provider_models JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS transforms JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS reasoning_max_tokens INTEGER;
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS reasoning_exclude BOOLEAN;
 
 -- Per-profile retry overrides (see LLM retry design): three attempt/fixed-interval pairs.
 -- Attempts: 0=global default, -1=disable this layer, >0=explicit count. Interval: 0=the layer's
@@ -528,6 +538,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
     active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
     llm_chain_revision BIGINT NOT NULL DEFAULT 0,
+    openrouter_override JSONB,
     company_id     BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     parent_ref     TEXT,
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
@@ -569,6 +580,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS category_id BIGINT REFERENCES task_ca
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_chain_revision BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS openrouter_override JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_kind TEXT NOT NULL DEFAULT 'pentest';
 ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_task_kind_check;
@@ -792,6 +804,7 @@ CREATE TABLE IF NOT EXISTS agents (
     builtin           BOOLEAN NOT NULL DEFAULT true,
     enabled           BOOLEAN NOT NULL DEFAULT true,
     llm_profile_id    BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL,
+    openrouter_override JSONB,
     current_prompt_id BIGINT,
     max_turns         INTEGER NOT NULL DEFAULT 0,
     run_seconds       INTEGER NOT NULL DEFAULT 1200,
@@ -814,6 +827,7 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_merge_mode   TEXT    NOT NUL
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_max_parallel INTEGER NOT NULL DEFAULT 5;
 -- Per-agent default LLM binding: present in CREATE from the first version; ALTER supports very old databases idempotently.
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS openrouter_override JSONB;
 -- Change the run_seconds default from 600 to 1200 only for future inserts; preserve existing rows.
 ALTER TABLE agents ALTER COLUMN run_seconds SET DEFAULT 1200;
 CREATE INDEX IF NOT EXISTS idx_agents_llm_profile ON agents(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
@@ -890,6 +904,7 @@ CREATE TABLE IF NOT EXISTS mcp_tools_cache (
     discovered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (server_id, tool_name)
 );
+ALTER TABLE mcp_tools_cache ADD COLUMN IF NOT EXISTS schema JSONB;
 
 -- =====================================================================
 -- G. Visibility: agent x MCP / skill.

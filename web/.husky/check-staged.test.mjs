@@ -6,8 +6,6 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 
 const web = resolve(import.meta.dirname, "..");
-const theme = "web/src/lib/preferences/theme.ts";
-const preset = "web/src/styles/presets/brutalist.css";
 const environments = execFileSync("git", ["rev-parse", "--local-env-vars"], { encoding: "utf8" }).trim().split(/\r?\n/);
 
 function fixture(t, files = {}) {
@@ -39,7 +37,6 @@ function fixture(t, files = {}) {
     ".husky/pre-commit",
     "biome.json",
     "package.json",
-    "src/scripts/generate-theme-presets.ts",
     "tsconfig.json",
     "tsconfig.scripts.json",
   ]) {
@@ -143,41 +140,4 @@ test("a staged lint error aborts the commit and leaves all staged and unstaged c
   assert.equal(git("ls-files", "--stage"), index);
   assert.equal(read(fixable), "export const fixable=1\n");
   assert.equal(read(invalid), worktree);
-});
-
-test("theme generation reads staged CSS and protects unstaged theme changes", (t) => {
-  const originalTheme = `
-const swt = (key: string) => key;
-// --- generated:themePresets:start ---
-// --- generated:themePresets:end ---
-`;
-  const colors = (color) =>
-    `/*\nlabel: Brutalist\nvalue: brutalist\n*/\n:root[data-theme-preset="brutalist"] { --primary: ${color}; }\n.dark:root[data-theme-preset="brutalist"] { --primary: black; }\n`;
-  const { git, write, read, commit } = fixture(t, {
-    [theme]: originalTheme,
-    [preset]: colors("red"),
-    "web/src/app/globals.css": ":root { --primary: white; }\n.dark { --primary: gray; }\n",
-  });
-  write(preset, colors("green"));
-  git("add", "--", preset);
-  write(preset, colors("purple"));
-  const generator = "web/src/scripts/generate-theme-presets.ts";
-  const config = "web/tsconfig.scripts.json";
-  write(generator, "throw new Error('unstaged generator');\n");
-  write(config, "invalid unstaged TypeScript options");
-  const unstagedTheme = `${originalTheme}export const worktree = true;\n`;
-  write(theme, unstagedTheme);
-
-  const result = commit();
-  assert.equal(result.status, 0, result.stderr);
-  const generated = git("show", `HEAD:${theme}`);
-  assert.match(generated, /light: "green"/);
-  assert.match(generated, /swt\("english\.e188"\)/);
-  assert.match(generated, /swt\("english\.e189"\)/);
-  assert.doesNotMatch(generated, /purple|worktree/);
-  assert.equal(read(theme), unstagedTheme);
-  assert.equal(read(preset), colors("purple"));
-  assert.equal(read(generator), "throw new Error('unstaged generator');\n");
-  assert.equal(read(config), "invalid unstaged TypeScript options");
-  assert.equal(git("show", "--name-only", "--format=", "HEAD"), `${theme}\n${preset}\n`);
 });

@@ -52,6 +52,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/i18n";
 import { getIntlLocale } from "@/i18n/runtime";
 import { api } from "@/lib/api";
+import { formatActiveLLMDisplay } from "@/lib/openrouter";
 import { taskTitle } from "@/lib/task-title";
 import type {
   Activity,
@@ -426,6 +427,15 @@ function MasterWorkspace() {
   const selectedIdRef = React.useRef<number | null>(null);
   selectedIdRef.current = selectedId;
 
+  const refreshCapabilities = React.useCallback(async () => {
+    try {
+      const caps = await api.masterCapabilities();
+      setCapabilities(caps);
+    } catch {
+      // Transient refresh failure leaves existing capabilities intact.
+    }
+  }, []);
+
   const loadMetadata = React.useCallback(async () => {
     try {
       const [caps, sessList, taskResp] = await Promise.all([
@@ -496,6 +506,24 @@ function MasterWorkspace() {
   }, [loadMetadata]);
 
   React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocus = () => {
+      void refreshCapabilities();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshCapabilities();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [refreshCapabilities]);
+
+  React.useEffect(() => {
     const sParam = searchParams.get("session");
     const tParam = searchParams.get("context_task_id") ?? searchParams.get("task");
     const wParam = searchParams.get("workspace");
@@ -542,7 +570,8 @@ function MasterWorkspace() {
     setLiveTools([]);
     setStreamError("");
     void loadSessionDetail(selectedId);
-  }, [selectedId, loadSessionDetail]);
+    void refreshCapabilities();
+  }, [selectedId, loadSessionDetail, refreshCapabilities]);
 
   const handleStreamEvent = React.useCallback(
     (ev: MasterStreamEvent, sessionId: number) => {
@@ -810,6 +839,7 @@ function MasterWorkspace() {
       setLiveTools([]);
       setStreamError("");
       setMobileRailOpen(false);
+      void refreshCapabilities();
       return created;
     } catch (err) {
       toast.error(`${swt("app.masterSessionLoadFailed")}: ${(err as Error).message}`);
@@ -1125,11 +1155,37 @@ function MasterWorkspace() {
               {statusBadgeMeta.label}
             </span>
 
-            {(capabilities?.model || capabilities?.llm_profile_name) && (
-              <Badge variant="outline" className="hidden max-w-44 truncate font-mono text-[10px] sm:inline-flex">
-                {capabilities.llm_profile_name || capabilities.model}
-              </Badge>
-            )}
+            {(() => {
+              const eff = capabilities?.effective_llm;
+              const display = formatActiveLLMDisplay({
+                model: eff?.effective_model || capabilities?.model,
+                profileName: eff?.effective_profile_name || capabilities?.llm_profile_name,
+                overrideSource: eff?.override_source,
+                providerRouting: eff?.effective_provider_routing,
+              });
+              if (!display.primaryLabel) return null;
+              return (
+                <div className="hidden items-center gap-1 sm:inline-flex" title={display.tooltip}>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      "max-w-64 truncate font-mono text-[10px]",
+                      display.hasOverride && "border-cyan-500/40 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300",
+                    )}
+                  >
+                    <span className="truncate">{display.primaryLabel}</span>
+                  </Badge>
+                  {display.hasOverride && display.overrideBadge && (
+                    <Badge
+                      variant="outline"
+                      className="hidden border-cyan-500/35 px-1.5 font-mono text-[9px] text-cyan-700 md:inline-flex dark:text-cyan-300"
+                    >
+                      {display.overrideBadge}
+                    </Badge>
+                  )}
+                </div>
+              );
+            })()}
 
             <Badge variant="outline" className="hidden font-mono text-[10px] text-muted-foreground lg:inline-flex">
               {transport === "ws" ? swt("app.masterTransportWs") : swt("app.masterTransportSse")}
@@ -1263,7 +1319,7 @@ function MasterWorkspace() {
                     if (item.kind === "user") {
                       return (
                         <div key={item.key} className="chat-reveal flex min-w-0 justify-end gap-2">
-                          <div className="min-w-0 max-w-[85%] whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3.5 py-2 text-primary-foreground text-sm shadow-xs [overflow-wrap:anywhere]">
+                          <div className="min-w-0 max-w-[85%] whitespace-pre-wrap rounded-lg rounded-tr-sm border border-cyan-400/25 bg-cyan-950/55 px-3.5 py-2 text-slate-100 text-sm shadow-xs [overflow-wrap:anywhere] selection:bg-cyan-400/85 selection:text-slate-950">
                             {item.text}
                           </div>
                           <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border border-cyan-500/30 bg-cyan-500/10">

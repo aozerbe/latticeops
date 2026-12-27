@@ -1,11 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -15,8 +18,10 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/aozerbe/latticeops/agent"
 	"github.com/aozerbe/latticeops/db"
+	"github.com/aozerbe/latticeops/guard"
 	"github.com/aozerbe/latticeops/internal/dbtest"
 	"github.com/aozerbe/latticeops/llmpool"
+	"github.com/aozerbe/latticeops/locale"
 )
 
 type scriptedLLMProvider struct {
@@ -721,5 +726,377 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	state := task.llmStateSnapshot()
 	if len(state.ProfileIDs) != 0 || state.FailoverState != "default" {
 		t.Fatalf("task did not return to fallback state: %+v", state)
+	}
+}
+
+func TestOpenRouterOverrideURLGating(t *testing.T) {
+	t.Parallel()
+	ov := &db.OpenRouterOverride{
+		Model:           "anthropic/claude-sonnet-4.5",
+		ProviderRouting: &db.ProviderRouting{Only: []string{"Anthropic"}},
+		Transforms:      []string{"middle-out"},
+	}
+
+	nonOpenRouter := []agent.Config{
+		{Format: llm.FormatOpenAI, BaseURL: "https://api.openai.com/v1", Model: "gpt-4o", APIKey: "sk-test"},
+		{Format: llm.FormatOpenAI, BaseURL: "http://127.0.0.1:4098/v1", Model: "swe-2-flash-high", APIKey: "sk-devin"},
+		{Format: llm.FormatOpenAI, BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen3:32b", APIKey: "ollama"},
+		{Format: llm.FormatOpenAI, BaseURL: "", Model: "gpt-4o", APIKey: "sk-test"},
+		{Format: llm.FormatAnthropic, BaseURL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", APIKey: "sk-ant"},
+		{Format: llm.Format("ollama"), BaseURL: "http://127.0.0.1:11434", Model: "llama3.3"},
+	}
+	for _, base := range nonOpenRouter {
+		got, applied := applyOpenRouterOverride(base, ov)
+		if applied {
+			t.Fatalf("applyOpenRouterOverride must reject non-OpenRouter config (%s / %s)", base.Format, base.BaseURL)
+		}
+		if got.Model != base.Model || got.ProviderRouting != nil || len(got.Transforms) != 0 {
+			t.Fatalf("non-OpenRouter config was mutated: got=%+v want=%+v", got, base)
+		}
+	}
+
+	orBase := agent.Config{Format: llm.FormatOpenAI, BaseURL: "https://openrouter.ai/api/v1", Model: "deepseek/deepseek-chat", APIKey: "sk-or"}
+	got, applied := applyOpenRouterOverride(orBase, ov)
+	if !applied || got.Model != "anthropic/claude-sonnet-4.5" || got.ProviderRouting == nil || len(got.Transforms) != 1 {
+		t.Fatalf("expected OpenRouter override to apply on openrouter.ai, got applied=%v cfg=%+v", applied, got)
+	}
+
+	// Verify resolveEffectiveLLMForAgentWithTaskInheritance & resolutionFromProfileWithOverrides
+	// never mutate or report openrouter_override onto non-OpenRouter profiles.
+	s := &Server{
+		llmOn:   true,
+		llmProf: "Devin ACP",
+		llmCfg: agent.Config{
+			Format:          llm.FormatOpenAI,
+			BaseURL:         "http://127.0.0.1:4098/v1",
+			Model:           "swe-2-flash-high",
+			APIKey:          "sk-devin",
+			ProviderRouting: &llm.ProviderRouting{Only: []string{"venice"}},
+		},
+	}
+	ag := &db.Agent{Key: "master", OpenRouterOverride: ov}
+	tk := &db.Task{ID: 99, OpenRouterOverride: ov}
+	eff := s.resolveEffectiveLLMForAgentWithTaskInheritance(ag, nil, tk, true)
+	if eff == nil {
+		t.Fatal("expected EffectiveLLMDTO")
+	}
+	if eff.EffectiveModel != "swe-2-flash-high" || eff.OverrideSource != "environment" || eff.EffectiveProviderRouting != nil {
+		t.Fatalf("non-OpenRouter env leaked override/routing: %+v", eff)
+	}
+
+	nonORProf := &db.LLMProfile{
+		ID:              5,
+		Name:            "Devin Bridge",
+		Format:          "openai",
+		BaseURL:         "http://127.0.0.1:4098/v1",
+		Model:           "swe-2-flash-high",
+		APIKey:          "sk-devin",
+		ProviderRouting: &db.ProviderRouting{Only: []string{"venice"}},
+	}
+	res := s.resolutionFromProfileWithOverrides(nonORProf, "agent_binding", locale.ServerDefault(), ov, ov)
+	if res.EffectiveModel != "swe-2-flash-high" || res.OverrideSource != "agent_binding" || res.OpenRouterOverride != nil || res.EffectiveProviderRouting != nil {
+		t.Fatalf("task resolution leaked OpenRouter fields onto non-OpenRouter profile: %+v", res)
+	}
+
+	orProf := &db.LLMProfile{
+		ID:      6,
+		Name:    "OpenRouter · deepseek/deepseek-chat",
+		Format:  "openai",
+		BaseURL: "https://openrouter.ai/api/v1",
+		Model:   "deepseek/deepseek-chat",
+		APIKey:  "sk-or-test",
+	}
+	resOR := s.resolutionFromProfileWithOverrides(orProf, "global_profile", locale.ServerDefault(), ov, nil)
+	if resOR.EffectiveModel != "anthropic/claude-sonnet-4.5" || resOR.OverrideSource != "agent_override" || resOR.EffectiveProviderRouting == nil {
+		t.Fatalf("task resolution failed to apply override on OpenRouter profile: %+v", resOR)
+	}
+}
+
+func TestOpenRouterProfileAutoNameSyncAndStartupRepair(t *testing.T) {
+	t.Parallel()
+	// Pure reconciliation logic tests (run even without Postgres).
+	existingAuto := &db.LLMProfile{
+		ID:      17,
+		Name:    "OpenRouter · mistralai/mistral-5-flash",
+		Format:  "openai",
+		BaseURL: "https://openrouter.ai/api/v1",
+		Model:   "mistralai/mistral-5-flash",
+	}
+	if got := reconcileUpdatedOpenRouterProfileName(existingAuto, "OpenRouter · mistralai/mistral-5-flash", "deepseek/deepseek-v4.1-flash-1214"); got != "OpenRouter · deepseek/deepseek-v4.1-flash-1214" {
+		t.Fatalf("expected auto-name sync on model switch, got %q", got)
+	}
+	if got := reconcileUpdatedOpenRouterProfileName(existingAuto, "My Custom Router", "deepseek/deepseek-v4.1-flash-1214"); got != "My Custom Router" {
+		t.Fatalf("custom incoming name must be preserved, got %q", got)
+	}
+	existingCustom := &db.LLMProfile{
+		ID:      18,
+		Name:    "OpenRouter · Production",
+		Format:  "openai",
+		BaseURL: "https://openrouter.ai/api/v1",
+		Model:   "mistralai/mistral-5-flash",
+	}
+	if got := reconcileUpdatedOpenRouterProfileName(existingCustom, "OpenRouter · Production", "deepseek/deepseek-v4.1-flash-1214"); got != "OpenRouter · Production" {
+		t.Fatalf("custom operator name starting with OpenRouter prefix must not be overwritten, got %q", got)
+	}
+	if !isStaleAutoOpenRouterProfileName("OpenRouter · mistralai/mistral-5-flash", "deepseek/deepseek-v4.1-flash-1214") {
+		t.Fatal("expected stale OpenRouter model-slug name to be detected")
+	}
+	if isStaleAutoOpenRouterProfileName("OpenRouter · deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-1214") {
+		t.Fatal("synced OpenRouter name must not be flagged stale")
+	}
+	if isStaleAutoOpenRouterProfileName("OpenRouter · Production", "deepseek/deepseek-v4.1-flash-1214") {
+		t.Fatal("custom OpenRouter name must not be flagged stale")
+	}
+}
+
+func TestOpenRouterProfileSaveAndStartupRepairDB(t *testing.T) {
+	dbtest.DSN(t)
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+
+	s := newAdmissionTestServer(m, nil)
+	s.jwtKey = []byte("or-name-test-signing-key-32bytes")
+	defer s.Close()
+
+	// 1. Seed a stale OpenRouter profile matching live profile #17 + a custom-named OpenRouter profile.
+	staleID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name:    "OpenRouter · mistralai/mistral-5-flash",
+		Format:  "openai",
+		BaseURL: "https://openrouter.ai/api/v1",
+		Model:   "deepseek/deepseek-v4.1-flash-1214",
+		APIKey:  "sk-or-stale",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	customID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name:    "Operator Custom OR",
+		Format:  "openai",
+		BaseURL: "https://openrouter.ai/api/v1",
+		Model:   "deepseek/deepseek-v4.1-flash-1214",
+		APIKey:  "sk-or-custom",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = m.pg.Exec(`DELETE FROM llm_profiles WHERE id IN ($1,$2)`, staleID, customID)
+	})
+
+	// Startup repair updates stale auto-name and leaves custom name untouched; second run is idempotent.
+	s.reconcileStaleOpenRouterProfileNames()
+	s.reconcileStaleOpenRouterProfileNames()
+	pStale, _ := m.pg.ProfileByID(staleID)
+	pCustom, _ := m.pg.ProfileByID(customID)
+	if pStale == nil || pStale.Name != "OpenRouter · deepseek/deepseek-v4.1-flash-1214" {
+		t.Fatalf("expected repaired OpenRouter profile name, got %+v", pStale)
+	}
+	if pCustom == nil || pCustom.Name != "Operator Custom OR" {
+		t.Fatalf("custom profile name was altered: %+v", pCustom)
+	}
+
+	// 2. Updating via POST /api/llm/profiles with unchanged auto-name reconciles name to the new model.
+	payload, _ := json.Marshal(map[string]any{
+		"id":       staleID,
+		"name":     pStale.Name,
+		"format":   "openai",
+		"base_url": "https://openrouter.ai/api/v1",
+		"model":    "qwen/qwen3-coder",
+	})
+	rec := httptest.NewRecorder()
+	s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", bytes.NewReader(payload)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pgSaveProfile status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	pUpdated, _ := m.pg.ProfileByID(staleID)
+	if pUpdated == nil || pUpdated.Name != "OpenRouter · qwen/qwen3-coder" {
+		t.Fatalf("pgSaveProfile did not sync auto name on model change: %+v", pUpdated)
+	}
+}
+
+func TestNonRetryableLLMQuotaOrAuthClassification(t *testing.T) {
+	t.Parallel()
+	terminal := []error{
+		errors.New("openai: status 402: This request requires more credits"),
+		errors.New("openai: status 401: invalid api key"),
+		errors.New("anthropic: status 403: forbidden"),
+		errors.New("401 Unauthorized"),
+		fmt.Errorf("%w: all members open", llmpool.ErrExhausted),
+		&taskLLMError{taskID: "7", chainExhausted: true, cause: errors.New("status 402")},
+	}
+	for _, err := range terminal {
+		if !isNonRetryableLLMQuotaOrAuthError(err) {
+			t.Errorf("expected terminal quota/auth classification for %v", err)
+		}
+		if retryableWorkerModelError(harness.ReasonModelError, err) {
+			t.Errorf("terminal quota/auth error must not be retryable: %v", err)
+		}
+	}
+
+	nonTerminal := []error{
+		nil,
+		errors.New("HTTP status 429: rate limit exceeded"),
+		errors.New("HTTP status 500: internal server error"),
+		errors.New("dial tcp: connection reset by peer"),
+		&taskLLMError{taskID: "7", chainExhausted: false, cause: errors.New("status 402")},
+	}
+	for _, err := range nonTerminal {
+		if isNonRetryableLLMQuotaOrAuthError(err) {
+			t.Errorf("unexpected terminal quota/auth classification for %v", err)
+		}
+	}
+	if !retryableWorkerModelError(harness.ReasonModelError, errors.New("HTTP status 500: internal server error")) {
+		t.Fatal("transient 500 must remain retryable on worker")
+	}
+}
+
+func TestPauseTaskForNonRetryableLLMErrorInMemory(t *testing.T) {
+	t.Parallel()
+	e := NewEngine(nil)
+	task := &Task{ID: "88", Status: "created"}
+	ectx := e.execContextFor(context.Background(), task.ID)
+
+	e.pauseTaskForNonRetryableLLMError(context.Background(), task, "planner", errors.New("openai: status 402: insufficient credits"))
+	if !e.IsPaused(task.ID) {
+		t.Fatal("expected engine to mark task paused")
+	}
+	if ectx.Err() == nil || !taskExecutionPaused(context.Cause(ectx)) {
+		t.Fatalf("expected exec context to be cancelled with paused cause, err=%v cause=%v", ectx.Err(), context.Cause(ectx))
+	}
+
+	// Terminal or already-paused tasks must not trigger pause/cancellation.
+	doneTask := &Task{ID: "89", Status: "done"}
+	e.pauseTaskForNonRetryableLLMError(context.Background(), doneTask, "planner", errors.New("status 401"))
+	if e.IsPaused(doneTask.ID) {
+		t.Fatal("terminal task must not be marked paused")
+	}
+}
+
+func TestPlannerAndWorkerAutoPauseOnGlobal402And401WithoutRetries(t *testing.T) {
+	dbtest.DSN(t)
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+
+	// Disable modelErrorRetryBackoff wait in case a bug attempted to retry.
+	origRetries := modelErrorRetries
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"global_402_credits", errors.New("openai: status 402: This request requires more credits")},
+		{"global_401_auth", errors.New("openai: status 401: invalid api key")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = origRetries
+			prov := &scriptedLLMProvider{err: tc.err}
+			task, err := m.CreateTaskWithOptions("auto pause "+tc.name, "verify no retry loop", db.TaskCreateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{DeleteFiles: true}) })
+			if _, gerr := task.Store.AddNode(db.KindGoal, map[string]any{"text": "test auto pause"}, 0, "open", "system", nil); gerr != nil {
+				t.Fatal(gerr)
+			}
+
+			e := NewEngine(m)
+			e.debounce = 5 * time.Millisecond
+			dir := t.TempDir()
+			tx := task.Store
+			_ = tx
+
+			// 1. Planner loop hits selection.profileID == 0 raw error -> 1 call, 0 retries, task auto-paused + 1 system activity.
+			pl := agent.NewPlanner(prov, "global-model", dir, nil, 64000, 1)
+			wk := agent.NewWorker(prov, "global-model", dir, nil, 64000, 1)
+			e.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
+				return pl, wk
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			e.Run(ctx, task)
+
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				if e.IsPaused(task.ID) && task.lifecycleSnapshot().Paused {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			e.StopTask(task.ID)
+
+			if prov.calls != 1 {
+				t.Fatalf("expected planner to stop after 1 failed LLM call without retries, got calls=%d", prov.calls)
+			}
+			if !task.lifecycleSnapshot().Paused {
+				t.Fatalf("expected task to be persisted paused after %s", tc.name)
+			}
+			if task.lifecycleSnapshot().Status != "created" {
+				t.Fatalf("expected created status invariant preserved on pause, got %q", task.lifecycleSnapshot().Status)
+			}
+			acts, _, aerr := task.Store.ActivityList(nil, 0, 50)
+			if aerr != nil {
+				t.Fatal(aerr)
+			}
+			autoPauseCount := 0
+			for _, a := range acts {
+				if a.Worker == "system" && a.Kind == "system" && strings.Contains(a.Summary, "auto-paused") {
+					autoPauseCount++
+				}
+			}
+			if autoPauseCount != 1 {
+				t.Fatalf("expected exactly 1 system auto-pause activity, got %d (%+v)", autoPauseCount, acts)
+			}
+
+			// 2. Worker runIntent hits selection.profileID == 0 raw error -> 1 call, 0 retries, IntentBlockedLLMQuota, task auto-paused.
+			task2, err := m.CreateTaskWithOptions("worker auto pause "+tc.name, "verify worker intent block and pause", db.TaskCreateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = m.DeleteTask(task2.ID, DeleteTaskOptions{DeleteFiles: true}) })
+			task2.Guard = guard.New()
+			intentID, err := task2.Store.AddIntent(map[string]any{"action": "probe"}, 5, nil, "planner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ok, cerr := task2.Store.ClaimIntent(intentID, "work#1")
+			if cerr != nil || !ok {
+				t.Fatalf("failed to claim test intent: ok=%v err=%v", ok, cerr)
+			}
+			claimed, gerr := task2.Store.GetNode(intentID)
+			if gerr != nil || claimed == nil {
+				t.Fatalf("failed to load claimed test intent: %v", gerr)
+			}
+			wProv := &scriptedLLMProvider{err: tc.err}
+			wEngine := NewEngine(m)
+			wk2 := agent.NewWorker(wProv, "global-model", dir, nil, 64000, 1)
+			wEngine.runIntent(context.Background(), task2, "work#1", wk2, claimed, "", "")
+
+			if wProv.calls != 1 {
+				t.Fatalf("expected worker to stop after 1 failed LLM call without retries, got calls=%d", wProv.calls)
+			}
+			node, nerr := task2.Store.GetNode(intentID)
+			if nerr != nil || node == nil || node.State != "blocked" || node.BlockedReason != db.IntentBlockedLLMQuota {
+				t.Fatalf("expected blocked intent with %s, got %+v err=%v", db.IntentBlockedLLMQuota, node, nerr)
+			}
+			if !wEngine.IsPaused(task2.ID) || !task2.lifecycleSnapshot().Paused {
+				t.Fatalf("expected task2 to be auto-paused after worker %s", tc.name)
+			}
+			acts2, _, _ := task2.Store.ActivityList(nil, 0, 50)
+			autoPause2 := 0
+			for _, a := range acts2 {
+				if a.Worker == "system" && a.Kind == "system" && strings.Contains(a.Summary, "auto-paused") {
+					autoPause2++
+				}
+			}
+			if autoPause2 != 1 {
+				t.Fatalf("expected exactly 1 system auto-pause activity on worker task, got %d", autoPause2)
+			}
+		})
 	}
 }

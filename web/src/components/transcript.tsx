@@ -682,8 +682,8 @@ function UserRow({
             className={cn(
               "min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm px-3.5 py-2 text-sm shadow-xs [overflow-wrap:anywhere]",
               steer
-                ? "border border-amber-500/50 bg-amber-500/12 text-foreground dark:border-amber-400/50 dark:bg-amber-500/15 dark:text-slate-50"
-                : "bg-primary text-primary-foreground",
+                ? "border border-amber-400/50 bg-amber-500/15 text-slate-50 selection:bg-amber-400/85 selection:text-slate-950"
+                : "border border-cyan-400/25 bg-cyan-950/55 text-slate-100 selection:bg-cyan-400/85 selection:text-slate-950",
             )}
           >
             {steer && (

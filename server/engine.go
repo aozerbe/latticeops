@@ -2,9 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +20,7 @@ import (
 	"github.com/aozerbe/latticeops/agent"
 	"github.com/aozerbe/latticeops/db"
 	"github.com/aozerbe/latticeops/intercept"
+	"github.com/aozerbe/latticeops/llmpool"
 	"github.com/aozerbe/latticeops/locale"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -77,11 +82,119 @@ const (
 
 var errWorkControlConflict = locale.NewError("work control conflict")
 
-// retryableWorkerModelError excludes errors already handled by the task router.
+// retryableWorkerModelError excludes errors already handled by the task router
+// and terminal billing/quota/auth failures that cannot recover on retry.
 // In particular, a quota error after partial streaming advances the task cursor
 // for the next LLM call but must not replay this whole intent on the backup.
 func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
-	return reason == harness.ReasonModelError && !isTaskLLMRuntimeError(err)
+	return reason == harness.ReasonModelError && !isTaskLLMRuntimeError(err) && !isNonRetryableLLMQuotaOrAuthError(err)
+}
+
+var nonRetryableAuthStatusRe = regexp.MustCompile(`(?i)(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403)\b`)
+
+func isNonRetryableAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if nonRetryableAuthStatusRe.MatchString(err.Error()) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"401 unauthorized",
+		"403 forbidden",
+		"invalid_api_key",
+		"invalid api key",
+		"incorrect api key",
+		"authentication_error",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNonRetryableLLMQuotaOrAuthError reports whether err is a terminal billing,
+// quota, pool-exhaustion, or authentication failure that will not recover on
+// retries or the 10-minute planner heartbeat. Router-wrapped errors whose task
+// chain still has a healthy backup (chainExhausted == false) are excluded.
+func isNonRetryableLLMQuotaOrAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var taskErr *taskLLMError
+	if errors.As(err, &taskErr) {
+		return taskErr.chainExhausted
+	}
+	return isQuotaExhaustedError(err) ||
+		errors.Is(err, llmpool.ErrExhausted) ||
+		isNonRetryableAuthError(err)
+}
+
+func (e *Engine) pauseTaskForNonRetryableLLMError(ctx context.Context, t *Task, source string, llmErr error) {
+	if e == nil || t == nil || llmErr == nil || e.IsDeleting(t.ID) || e.isSettling(t.ID) {
+		return
+	}
+	lifecycle := t.lifecycleSnapshot()
+	if isTerminalStatus(lifecycle.Status) || lifecycle.Paused {
+		return
+	}
+	cause := agent.Causef("paused_llm_quota",
+		locale.Text(locale.FromContext(ctx), "Task paused due to LLM billing/quota/auth failure"),
+		locale.Text(locale.FromContext(ctx), "Task paused automatically after %s hit a non-retryable LLM error: %v"),
+		source, llmErr)
+	var shouldEmit bool
+	if e.m != nil && e.m.pg != nil {
+		e.Pause(t.ID, cause)
+		if err := e.m.ApplyTaskPause(t.ID); err != nil {
+			log.Printf("[engine] task %s auto-pause skipped/failed after %s LLM error: %v", t.ID, source, err)
+			return
+		}
+		shouldEmit = true
+	} else {
+		_, wasPaused := e.paused.Swap(t.ID, true)
+		e.cancelExec(t.ID, cause)
+		shouldEmit = !wasPaused
+	}
+	if !shouldEmit || t.Store == nil {
+		return
+	}
+	lang := locale.FromContext(ctx)
+	summary := locale.Text(lang, "Task auto-paused: LLM quota or billing exhausted with no fallback available")
+	if isNonRetryableAuthError(llmErr) {
+		summary = locale.Text(lang, "Task auto-paused: LLM authentication failed (401/403) with no fallback available")
+	} else if isTaskLLMChainExhausted(llmErr) || errors.Is(llmErr, llmpool.ErrExhausted) {
+		summary = locale.Text(lang, "Task auto-paused: all configured LLM profiles are exhausted")
+	}
+	detail := fmt.Sprintf("Task %s paused automatically after %s failed with a non-retryable LLM error (%v). Check credits, billing, or API credentials and resume the task.", t.ID, source, llmErr)
+	e.emitActivity(t, db.Activity{
+		Worker:  "system",
+		Kind:    "system",
+		IsError: true,
+		Summary: summary,
+		Detail:  detail,
+	})
+}
+
+// shouldPreserveSettlementCompletion reports whether a worker run that ended
+// around a budget/settlement boundary actually finished its work (completed
+// normally, or recorded facts/assets/findings and emitted a terminal summary)
+// and should be preserved as "done" instead of falsely marked "exhausted".
+func shouldPreserveSettlementCompletion(reason harness.TerminalReason, err error, wrote agent.WriteCounts, hasSummary bool) bool {
+	if err == nil && reason == harness.ReasonCompleted {
+		return true
+	}
+	if wrote.Total() == 0 || !hasSummary {
+		return false
+	}
+	if err == nil {
+		return reason == harness.ReasonTimeout || reason == harness.ReasonMaxTurns
+	}
+	return reason == harness.ReasonTimeout ||
+		reason == harness.ReasonMaxTurns ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
 }
 
 // Engine drives the event-driven exploration loop with real LLM agents
@@ -664,6 +777,9 @@ type steerHooks struct {
 	// emit records delivery confirmations and terminal diagnostics in the task transcript.
 	// It is nil in focused hook unit tests.
 	emit func(db.Activity)
+	// isDevinBridge reports whether the active worker transport uses Devin-ACP's
+	// <sw_tool> plain-text bridge instead of native structured tool_calls.
+	isDevinBridge func() bool
 }
 
 // Default continuation count for thinking-only turns without text or tool calls, matching the SDK's
@@ -687,8 +803,104 @@ const defaultEmptyTurnNudges = 2
 const emptyTurnNudge = "[No-output reminder] Your previous turn produced only reasoning, with neither a text response nor a tool call. " +
 	"That turn produced no result. Execute the next step you already decided on: call a tool or state your conclusion. Do not repeat the reasoning."
 
-const malformedToolCallNudge = "[No-output reminder] Your previous turn emitted an unparsed <sw_tool> or <tool_call> block instead of executing a valid tool call. " +
-	`Emit strictly valid JSON inside <sw_tool>{"name":"...","arguments":{...}}</sw_tool> (escape all inner double quotes and backslashes, avoid raw newlines inside strings, and use Write for multi-line scripts), or provide your final answer without raw tool tags.`
+const devinMalformedToolCallNudge = "[No-output reminder] Your previous turn emitted an unparsed <sw_tool> or <tool_call> block instead of executing a valid tool call. " +
+	`Emit strictly valid JSON inside <sw_tool>{"name":"<tool_name>","arguments":{}}</sw_tool> (valid JSON object arguments matching the declared schema; escape all inner double quotes and backslashes, avoid raw newlines inside strings, and use Write for multi-line scripts), or provide your final answer without raw tool tags.`
+
+const nativeMalformedToolCallNudge = "[No-output reminder] Your previous turn emitted plain-text tool markup or unparsed tool JSON instead of executing a structured tool call. " +
+	"Do NOT emit <tool_call>, <sw_tool>, <function_call>, or Markdown/XML tool blocks in message text. " +
+	"Invoke the declared tool using the structured tool_calls API with strictly valid JSON object arguments, or provide your final answer without tool tags."
+
+func malformedToolCallNudge(devinBridge bool) string {
+	if devinBridge {
+		return devinMalformedToolCallNudge
+	}
+	return nativeMalformedToolCallNudge
+}
+
+func envFirst(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isBridgeLoopbackHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDevinACPBridgeEndpoint(format, baseURL, model, name string) bool {
+	fmtLower := strings.ToLower(strings.TrimSpace(format))
+	if fmtLower != "" && fmtLower != "openai" {
+		return false
+	}
+	baseTrim := strings.TrimSpace(baseURL)
+	if baseTrim == "" {
+		return false
+	}
+	u, err := url.Parse(baseTrim)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	path := strings.ToLower(u.Path)
+	if strings.Contains(host, "devin-acp") || strings.Contains(host, "devin_acp") ||
+		strings.Contains(path, "devin-acp") || strings.Contains(path, "devin_acp") {
+		return true
+	}
+	if !isBridgeLoopbackHost(host) {
+		return false
+	}
+	if port == "4098" || port == "4099" {
+		return true
+	}
+	nameLower := strings.ToLower(strings.TrimSpace(name))
+	modelLower := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(nameLower, "devin") || strings.HasPrefix(modelLower, "swe-2")
+}
+
+func isDevinACPBridgeProfile(p *db.LLMProfile) bool {
+	if p == nil {
+		return false
+	}
+	return isDevinACPBridgeEndpoint(p.Format, p.BaseURL, p.Model, p.Name)
+}
+
+func (e *Engine) usesDevinACPBridge(taskID string) bool {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return isDevinACPBridgeEndpoint("", envFirst("LLM_BASE_URL", "OPENAI_BASE_URL"), envFirst("LLM_MODEL", "OPENAI_MODEL"), "")
+	}
+	pg := e.m.pg
+	if ag, err := pg.GetAgentByKey("worker"); err == nil && ag != nil && ag.LLMProfileID != nil {
+		if p, err := pg.ProfileByID(*ag.LLMProfileID); err == nil && p != nil {
+			return isDevinACPBridgeProfile(p)
+		}
+	}
+	if tid, err := strconv.ParseInt(taskID, 10, 64); err == nil && tid > 0 {
+		if pt, err := pg.GetTask(tid); err == nil && pt != nil {
+			pid := pt.ActiveLLMProfileID
+			if pid == nil {
+				pid = pt.LLMProfileID
+			}
+			if pid != nil {
+				if p, err := pg.ProfileByID(*pid); err == nil && p != nil {
+					return isDevinACPBridgeProfile(p)
+				}
+			}
+		}
+	}
+	if p, err := pg.ActiveProfile(); err == nil && p != nil {
+		return isDevinACPBridgeProfile(p)
+	}
+	return isDevinACPBridgeEndpoint("", envFirst("LLM_BASE_URL", "OPENAI_BASE_URL"), envFirst("LLM_MODEL", "OPENAI_MODEL"), "")
+}
 
 // isThinkingOnlyTurn reports whether the latest assistant turn produced neither
 // text nor a tool call — i.e. the model spent the whole round thinking.
@@ -716,7 +928,7 @@ func hasToolTagOpen(lower, tag string) bool {
 		}
 		if strings.HasPrefix(rest, tag) {
 			tail := rest[len(tag):]
-			if tail == "" || tail[0] == '>' || tail[0] == ' ' || tail[0] == '\t' || tail[0] == '\r' || tail[0] == '\n' {
+			if tail == "" || tail[0] == '>' || tail[0] == ' ' || tail[0] == '\t' || tail[0] == '\r' || tail[0] == '\n' || tail[0] == '"' || tail[0] == '\'' || tail[0] == '/' {
 				return true
 			}
 		}
@@ -724,9 +936,94 @@ func hasToolTagOpen(lower, tag string) bool {
 	}
 }
 
+func isToolCallJSONMap(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	name, _ := m["name"].(string)
+	if strings.TrimSpace(name) == "" {
+		if tool, _ := m["tool"].(string); strings.TrimSpace(tool) != "" {
+			name = tool
+		} else if fn, _ := m["function"].(string); strings.TrimSpace(fn) != "" {
+			name = fn
+		}
+	}
+	if strings.TrimSpace(name) == "" {
+		return false
+	}
+	for _, k := range []string{"arguments", "parameters", "input"} {
+		if v, ok := m[k]; ok {
+			switch v.(type) {
+			case map[string]any, string:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func looksLikeToolJSONSnippet(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+		return isToolCallJSONMap(obj)
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &arr); err == nil && len(arr) > 0 {
+		for _, item := range arr {
+			if isToolCallJSONMap(item) {
+				return true
+			}
+		}
+		return false
+	}
+	// Truncated tool JSON inside a JSON/tool fence: requires object prefix + name + arguments/parameters/input keys.
+	if trimmed[0] == '{' && strings.Contains(trimmed, `"name"`) &&
+		(strings.Contains(trimmed, `"arguments"`) || strings.Contains(trimmed, `"parameters"`) || strings.Contains(trimmed, `"input"`)) {
+		return true
+	}
+	return false
+}
+
+func hasFencedToolJSON(text string) bool {
+	search := 0
+	for search < len(text) {
+		rel := strings.Index(text[search:], "```")
+		if rel < 0 {
+			return false
+		}
+		openStart := search + rel + 3
+		lineEnd := strings.IndexByte(text[openStart:], '\n')
+		if lineEnd < 0 {
+			return false
+		}
+		info := strings.ToLower(strings.TrimSpace(text[openStart : openStart+lineEnd]))
+		bodyStart := openStart + lineEnd + 1
+		closeRel := strings.Index(text[bodyStart:], "```")
+		var body string
+		if closeRel >= 0 {
+			body = text[bodyStart : bodyStart+closeRel]
+			search = bodyStart + closeRel + 3
+		} else {
+			body = text[bodyStart:]
+			search = len(text)
+		}
+		switch info {
+		case "", "json", "tool", "tool_call", "function_call", "sw_tool":
+			if looksLikeToolJSONSnippet(body) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // hasUnparsedToolMarkup reports whether the latest assistant turn produced no
-// parsed tool calls and left raw <sw_tool>/<tool_call> tags or leaked control
-// tokens in its visible text.
+// parsed tool calls and left raw <sw_tool>/<tool_call>/<function_call> tags,
+// fenced tool JSON, or leaked control tokens in its visible text.
 func hasUnparsedToolMarkup(messages []llm.Message) bool {
 	for i := len(messages) - 1; i >= 0; i-- {
 		m := messages[i]
@@ -736,11 +1033,24 @@ func hasUnparsedToolMarkup(messages []llm.Message) bool {
 		if len(m.ToolUses()) != 0 {
 			return false
 		}
-		lower := strings.ToLower(m.Text())
-		if hasToolTagOpen(lower, "sw_tool") || hasToolTagOpen(lower, "tool_call") {
+		text := m.Text()
+		lower := strings.ToLower(text)
+		if hasToolTagOpen(lower, "sw_tool") ||
+			hasToolTagOpen(lower, "tool_call") ||
+			hasToolTagOpen(lower, "function_call") ||
+			hasToolTagOpen(lower, "function_calls") {
 			return true
 		}
-		return strings.Contains(lower, "<|close|>") || strings.Contains(lower, "<|sep|>") || strings.Contains(lower, "<|call|>")
+		for _, tok := range []string{
+			"<|close|>", "<|sep|>", "<|call|>",
+			"<|tool_call|>", "<|tool_calls_begin|>", "<|tool_call_begin|>", "<|function_call|>",
+			"<｜tool▁call", "<｜tool▁calls",
+		} {
+			if strings.Contains(lower, tok) {
+				return true
+			}
+		}
+		return hasFencedToolJSON(text)
 	}
 	return false
 }
@@ -783,7 +1093,16 @@ func isReadOnlyDiagnosticTool(name string) bool {
 		"node_detail", "expand_digest",
 		"get_task_graph", "get_task_node_detail", "list_task_findings", "get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
 		"get_finding_traffic", "get_finding_retest_context",
-		"SearchExtraTools", "ToolSearch":
+		"SearchExtraTools", "ToolSearch", "mcp_search":
+		return true
+	default:
+		return false
+	}
+}
+
+func isKnowledgeWriteTool(name string) bool {
+	switch name {
+	case "record_fact", "report_finding", "add_asset", "add_intent", "mark_goal_met", "update_goal":
 		return true
 	default:
 		return false
@@ -793,7 +1112,7 @@ func isReadOnlyDiagnosticTool(name string) bool {
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
 	if h.peek != nil {
 		if item, ok := h.peek(); ok {
-			if item.Source == "operator" && isReadOnlyDiagnosticTool(name) {
+			if isKnowledgeWriteTool(name) || (item.Source == "operator" && isReadOnlyDiagnosticTool(name)) {
 				if h.inner != nil {
 					return h.inner.PreToolUse(ctx, name, input)
 				}
@@ -886,8 +1205,9 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 		return prevent, blocking, msg
 	}
 	if malformedTool {
+		nudge := malformedToolCallNudge(h.isDevinBridge != nil && h.isDevinBridge())
 		log.Printf(locale.Text(locale.FromContext(ctx), "[work %s] Unparsed tool markup with no tool calls; injecting continuation (%d/%d)"), h.label, n, h.limit)
-		return false, []string{malformedToolCallNudge}, ""
+		return false, []string{nudge}, ""
 	}
 	log.Printf(locale.Text(locale.FromContext(ctx), "[work %s] Reasoning-only turn with no text/tools; injecting continuation (%d/%d)"), h.label, n, h.limit)
 	return false, []string{emptyTurnNudge}, ""
@@ -1192,7 +1512,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.EndLLMCall(t.ID)
 		maxRetries, retryBackoff := e.modelErrorRetryPolicy()
 		for attempt := 1; attempt <= maxRetries &&
-			err != nil && !met && !isTaskLLMRuntimeError(err) &&
+			err != nil && !met && !isTaskLLMRuntimeError(err) && !isNonRetryableLLMQuotaOrAuthError(err) &&
 			ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
 			log.Printf("[planner] task %s planning failed; retry in %v (%d/%d): %v", t.ID, retryBackoff, attempt, maxRetries, err)
 			if sleepCtx(ectx, retryBackoff) {
@@ -1203,6 +1523,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			e.EndLLMCall(t.ID)
 		}
 		switch {
+		case err != nil && isNonRetryableLLMQuotaOrAuthError(err) && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.IsDeleting(t.ID) && !e.isSettling(t.ID):
+			log.Printf(locale.Text(locale.FromContext(ctx), "[planner] task %s planning failed with non-retryable LLM quota/auth error; pausing task: %v"), t.ID, err)
+			e.pauseTaskForNonRetryableLLMError(ctx, t, "planner", err)
 		case err != nil && ectx.Err() == nil:
 			log.Printf(locale.Text(locale.FromContext(ctx), "[planner] task %s planning failed: %v"), t.ID, err)
 		case met:
@@ -1337,14 +1660,26 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			return !e.IsPaused(t.ID) && !e.IsDeleting(t.ID) && !e.isSettling(t.ID) &&
 				(e.m == nil || !isTerminalStatus(e.m.TaskStatus(t.ID)))
 		},
-		nudges: &atomic.Int64{},
-		limit:  e.emptyTurnNudgeLimit(),
-		label:  label,
-		emit:   taskEmit,
+		nudges:        &atomic.Int64{},
+		limit:         e.emptyTurnNudgeLimit(),
+		label:         label,
+		emit:          taskEmit,
+		isDevinBridge: func() bool { return e.usesDevinACPBridge(t.ID) },
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	var emittedGoalStopNotice atomic.Bool
+	var emittedText atomic.Bool
+	var emittedSummary atomic.Bool
 	workerEmit := func(r db.Activity) {
+		if r.Kind == "text" && strings.TrimSpace(r.Detail) != "" {
+			emittedText.Store(true)
+		}
+		if r.Kind == "result" && !r.IsError {
+			s := strings.TrimSpace(r.Summary)
+			if emittedText.Load() || (s != "" && !strings.HasPrefix(s, "(")) {
+				emittedSummary.Store(true)
+			}
+		}
 		if r.Kind == "result" && r.IsError && errors.Is(context.Cause(workCtx), agent.AbortGoalMet) {
 			r.IsError = false
 			r.Summary = "stopped_on_goal_completion: task completed gracefully; active worker stopped"
@@ -1446,10 +1781,27 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		return true
 	}
 	// The timeout coordinator's hard fallback cancelled this run, rather than pause/kill: classify it as exhausted,
-	// not blocked. The worker usually already persisted its results during settlement.
+	// not blocked, unless the worker already recorded facts/findings and emitted a terminal summary (or finished cleanly).
 	if ectx.Err() != nil && e.isSettling(t.ID) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
-			log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] task %s intent #%d could not persist timeout settlement state: %v"), name, t.ID, intent.ID, err)
+		preserved := shouldPreserveSettlementCompletion(reason, err, wrote, emittedSummary.Load())
+		state := "exhausted"
+		if preserved {
+			state = "done"
+		}
+		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
+			log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] task %s intent #%d could not persist timeout settlement state: %v"), name, t.ID, intent.ID, stateErr)
+		}
+		if preserved {
+			summary := fmt.Sprintf("Settled at task timeout with recorded work preserved (%s)", wrote)
+			taskEmit(db.Activity{
+				Kind:    "system",
+				Summary: summary,
+				Detail:  fmt.Sprintf("Intent #%d completed wrap-up at task timeout (%s) after saving %s and emitting a terminal summary.", intent.ID, reason, wrote),
+			})
+			log.Printf("[worker %s] task %s intent #%d preserved completion after task timeout (done), saved %s", name, t.ID, intent.ID, wrote)
+			e.touch(t.ID)
+			t.NotifyDone(intent.ID)
+			return true
 		}
 		log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] task %s intent #%d settled after task timeout (exhausted), saved %s"), name, t.ID, intent.ID, wrote)
 		e.touch(t.ID)
@@ -1486,21 +1838,48 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if err != nil {
 		log.Printf("[worker %s] intent %d: %v", name, intent.ID, err)
 	}
-	// Terminal classification: hitting max_turns is not completion. Use exhausted so the planner knows the
-	// direction was attempted but unfinished and may need another approach; errors become blocked, normal completion done.
+	// Terminal classification: hitting max_turns/timeout is not completion when nothing was persisted
+	// or summarized. When the worker already recorded findings/facts/assets and emitted a terminal
+	// summary during budget/settlement wrap-up, preserve completion state as done instead of exhausted.
 	state := "done"
+	preservedBudgetCompletion := false
 	switch {
 	case err != nil:
-		state = "blocked"
+		if shouldPreserveSettlementCompletion(reason, err, wrote, emittedSummary.Load()) {
+			state = "done"
+			preservedBudgetCompletion = true
+		} else {
+			state = "blocked"
+		}
 	case reason == harness.ReasonMaxTurns:
-		state = "exhausted"
-		log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] intent %d reached step limit (exhausted), saved %s"), name, intent.ID, wrote)
+		if shouldPreserveSettlementCompletion(reason, nil, wrote, emittedSummary.Load()) {
+			state = "done"
+			preservedBudgetCompletion = true
+		} else {
+			state = "exhausted"
+			log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] intent %d reached step limit (exhausted), saved %s"), name, intent.ID, wrote)
+		}
 	case reason == harness.ReasonTimeout:
-		state = "exhausted"
-		log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] intent %d timed out (exhausted), saved %s after settlement"), name, intent.ID, wrote)
+		if shouldPreserveSettlementCompletion(reason, nil, wrote, emittedSummary.Load()) {
+			state = "done"
+			preservedBudgetCompletion = true
+		} else {
+			state = "exhausted"
+			log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] intent %d timed out (exhausted), saved %s after settlement"), name, intent.ID, wrote)
+		}
 	}
-	if state == "blocked" && isTaskLLMChainExhausted(err) {
+	if preservedBudgetCompletion {
+		summary := fmt.Sprintf("Settled on %s with recorded work preserved (%s)", reason, wrote)
+		taskEmit(db.Activity{
+			Kind:    "system",
+			Summary: summary,
+			Detail:  fmt.Sprintf("Intent #%d settled (%s) after saving %s and emitting a terminal summary.", intent.ID, reason, wrote),
+		})
+		log.Printf("[worker %s] intent %d settled on %s with recorded work preserved (done), saved %s", name, intent.ID, reason, wrote)
+	}
+	if state == "blocked" && isNonRetryableLLMQuotaOrAuthError(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
+		e.pauseTaskForNonRetryableLLMError(ctx, t, name, err)
 	} else {
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
 			log.Printf(locale.Text(locale.FromContext(ctx), "[worker %s] task %s intent #%d could not persist terminal state %s: %v"), name, t.ID, intent.ID, state, stateErr)
@@ -1574,7 +1953,7 @@ func taskExecutionPaused(cause error) bool {
 	}
 	switch abort.Code {
 	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
-		"queued_for_admission", "llm_unavailable_queued", "task_deleted":
+		"paused_llm_quota", "queued_for_admission", "llm_unavailable_queued", "task_deleted":
 		return true
 	default:
 		return false

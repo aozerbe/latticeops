@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log"
 	"net"
 	"net/http"
@@ -102,17 +104,20 @@ type Server struct {
 	// profChatAgents caches a per-profile ChatAgent (chat page), keyed by profile id.
 	// Built lazily on first use; invalidated when any profile is saved/activated/deleted
 	// so edits take effect.
-	profMu         sync.Mutex
-	profChatAgents map[int64]*agent.ChatAgent // per-profile ChatAgent cache (chat page)
+	profMu                   sync.Mutex
+	profChatAgents           map[int64]*agent.ChatAgent           // per-profile ChatAgent cache (chat page)
+	profChatAgentsByOverride map[provOverrideKey]*agent.ChatAgent // override-aware ChatAgent cache
 
 	// provByProfile caches ONE provider per LLM profile id so every agent bound or
 	// pinned to the same profile shares a single provider instance — hence one rate
 	// limiter. applyLLM also resolves the persisted global-active profile through this
 	// cache, so global fallback and task chains do not accidentally double the
 	// configured request rate. Cleared on profile edits, then repopulated by active reapply.
-	provCacheMu   sync.Mutex
-	provByProfile map[int64]*provEntry
-	provCacheGen  uint64
+	provCacheMu    sync.Mutex
+	provByProfile  map[int64]*provEntry
+	provByOverride map[provOverrideKey]*provEntry
+	profRateGates  map[int64]*profileRateGate
+	provCacheGen   uint64
 
 	// endpointGates shares one admission gate per normalized non-native endpoint
 	// base URL, so two profiles pointing at the same account (e.g. a heavy model
@@ -149,6 +154,12 @@ type Server struct {
 type provEntry struct {
 	prov llm.Provider
 	cfg  agent.Config
+	ov   *db.OpenRouterOverride
+}
+
+type provOverrideKey struct {
+	profileID    int64
+	overrideHash string
 }
 
 // triggeredRun is one queued P3 trigger fire awaiting its turn for an agent.
@@ -181,8 +192,11 @@ func newServer(ctx context.Context, m *Manager, skillDir string, dataDir string,
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
-		profChatAgents: map[int64]*agent.ChatAgent{},
-		provByProfile:  map[int64]*provEntry{},
+		profChatAgents:           map[int64]*agent.ChatAgent{},
+		profChatAgentsByOverride: map[provOverrideKey]*agent.ChatAgent{},
+		provByProfile:            map[int64]*provEntry{},
+		provByOverride:           map[provOverrideKey]*provEntry{},
+		profRateGates:            map[int64]*profileRateGate{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		master:         newMasterHub(),
 		hostToolsStore: hosttools.NewStore(filepath.Join(dataDir, "host-tools-index.json"))}
@@ -265,6 +279,7 @@ func newServer(ctx context.Context, m *Manager, skillDir string, dataDir string,
 		domainReg := s.domainToolRegistry()
 		wireTools(m.pg, domainReg, s.knownToolLanguages()) // Built-in tools: filter by agent, override descriptions/schemas, and inject defaults.
 		seedPrompts(m.pg)                                  // Seed built-in agent prompt bodies into agent_prompts only when empty.
+		s.reconcileStaleOpenRouterProfileNames()           // Repair stale auto-generated OpenRouter profile names before loading active LLM config.
 		s.seedOrchestrationTools()                         // Seed P2 cross-task orchestration tools for per-agent bindings.
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
@@ -387,10 +402,106 @@ func (s *Server) agentRunSeconds(key string) int {
 	return a.RunSecs
 }
 
-// loadLLMConfig reads the active LLM profile from PG (llm_profiles).
-func (s *Server) loadLLMConfig() (agent.Config, bool) {
-	p, err := s.m.pg.ActiveProfile()
-	if err != nil || p == nil {
+func cloneBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
+}
+
+func cloneFloat64Ptr(f *float64) *float64 {
+	if f == nil {
+		return nil
+	}
+	v := *f
+	return &v
+}
+
+func cloneIntPtr(n *int) *int {
+	if n == nil {
+		return nil
+	}
+	v := *n
+	return &v
+}
+
+func toLLMProviderRouting(r *db.ProviderRouting) *llm.ProviderRouting {
+	if r == nil {
+		return nil
+	}
+	var maxPrice *llm.ProviderMaxPrice
+	if r.MaxPrice != nil {
+		maxPrice = &llm.ProviderMaxPrice{
+			Prompt:     cloneFloat64Ptr(r.MaxPrice.Prompt),
+			Completion: cloneFloat64Ptr(r.MaxPrice.Completion),
+			Request:    cloneFloat64Ptr(r.MaxPrice.Request),
+			Image:      cloneFloat64Ptr(r.MaxPrice.Image),
+		}
+	}
+	return (&llm.ProviderRouting{
+		Order:             append([]string(nil), r.Order...),
+		Only:              append([]string(nil), r.Only...),
+		Ignore:            append([]string(nil), r.Ignore...),
+		Sort:              r.Sort,
+		Partition:         r.Partition,
+		AllowFallbacks:    cloneBoolPtr(r.AllowFallbacks),
+		RequireParameters: cloneBoolPtr(r.RequireParameters),
+		DataCollection:    r.DataCollection,
+		ZDR:               cloneBoolPtr(r.ZDR),
+		Quantizations:     append([]string(nil), r.Quantizations...),
+		MaxPrice:          maxPrice,
+	}).Normalized()
+}
+
+func fromLLMProviderRouting(r *llm.ProviderRouting) *db.ProviderRouting {
+	if r == nil {
+		return nil
+	}
+	var maxPrice *db.ProviderMaxPrice
+	if r.MaxPrice != nil {
+		maxPrice = &db.ProviderMaxPrice{
+			Prompt:     cloneFloat64Ptr(r.MaxPrice.Prompt),
+			Completion: cloneFloat64Ptr(r.MaxPrice.Completion),
+			Request:    cloneFloat64Ptr(r.MaxPrice.Request),
+			Image:      cloneFloat64Ptr(r.MaxPrice.Image),
+		}
+	}
+	return (&db.ProviderRouting{
+		Order:             append([]string(nil), r.Order...),
+		Only:              append([]string(nil), r.Only...),
+		Ignore:            append([]string(nil), r.Ignore...),
+		Sort:              r.Sort,
+		Partition:         r.Partition,
+		AllowFallbacks:    cloneBoolPtr(r.AllowFallbacks),
+		RequireParameters: cloneBoolPtr(r.RequireParameters),
+		DataCollection:    r.DataCollection,
+		ZDR:               cloneBoolPtr(r.ZDR),
+		Quantizations:     append([]string(nil), r.Quantizations...),
+		MaxPrice:          maxPrice,
+	}).Normalized()
+}
+
+func cleanRoutingStrings(in []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range in {
+		v := strings.TrimSpace(s)
+		if v == "" {
+			continue
+		}
+		k := strings.ToLower(v)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func (s *Server) buildProfileConfig(p *db.LLMProfile) (agent.Config, bool) {
+	if p == nil {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
@@ -402,9 +513,26 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.KeepAlive, cfg.MaxConcurrent = p.KeepAlive, p.MaxConcurrent
+	cfg.ProviderRouting = toLLMProviderRouting(p.ProviderRouting)
+	cfg.ProviderModels = cleanRoutingStrings(p.ProviderModels)
+	cfg.Transforms = cleanRoutingStrings(p.Transforms)
+	if p.ReasoningMaxTokens != nil && *p.ReasoningMaxTokens > 0 {
+		cfg.ReasoningMaxTokens = cloneIntPtr(p.ReasoningMaxTokens)
+	}
+	cfg.ReasoningExclude = cloneBoolPtr(p.ReasoningExclude)
 	cfg = s.applyLLMPolicy(cfg)
 	s.applyProfileRetry(&cfg, p)
-	if !cfg.Ready() {
+	return cfg, cfg.Ready()
+}
+
+// loadLLMConfig reads the active LLM profile from PG (llm_profiles).
+func (s *Server) loadLLMConfig() (agent.Config, bool) {
+	p, err := s.m.pg.ActiveProfile()
+	if err != nil || p == nil {
+		return agent.Config{}, false
+	}
+	cfg, ready := s.buildProfileConfig(p)
+	if !ready {
 		return cfg, false
 	}
 	s.cfgMu.Lock()
@@ -438,6 +566,10 @@ func (s *Server) saveLLMConfigWithOverrides(cfg agent.Config, ov llmConfigOverri
 	var maxTokensField string
 	sessionHeaderKey := cfg.SessionHeaderKey
 	var retry db.RetryOverride
+	var routing *db.ProviderRouting
+	var providerModels, transforms []string
+	var reasoningMaxTokens *int
+	var reasoningExclude *bool
 	if profs, _ := s.m.pg.ListProfiles(); profs != nil {
 		for _, p := range profs {
 			if p.Name == "default" {
@@ -447,6 +579,11 @@ func (s *Server) saveLLMConfigWithOverrides(cfg agent.Config, ov llmConfigOverri
 					sessionHeaderKey = p.SessionHeaderKey
 				}
 				retry = p.Retry
+				routing = p.ProviderRouting
+				providerModels = p.ProviderModels
+				transforms = p.Transforms
+				reasoningMaxTokens = p.ReasoningMaxTokens
+				reasoningExclude = p.ReasoningExclude
 				if cfg.KeepAlive == "" {
 					cfg.KeepAlive = p.KeepAlive
 				}
@@ -456,6 +593,21 @@ func (s *Server) saveLLMConfigWithOverrides(cfg agent.Config, ov llmConfigOverri
 				break
 			}
 		}
+	}
+	if cfg.ProviderRouting != nil {
+		routing = fromLLMProviderRouting(cfg.ProviderRouting)
+	}
+	if len(cfg.ProviderModels) > 0 {
+		providerModels = cfg.ProviderModels
+	}
+	if len(cfg.Transforms) > 0 {
+		transforms = cfg.Transforms
+	}
+	if cfg.ReasoningMaxTokens != nil {
+		reasoningMaxTokens = cfg.ReasoningMaxTokens
+	}
+	if cfg.ReasoningExclude != nil {
+		reasoningExclude = cfg.ReasoningExclude
 	}
 	if ov.streaming != nil {
 		streaming = *ov.streaming
@@ -483,6 +635,8 @@ func (s *Server) saveLLMConfigWithOverrides(cfg agent.Config, ov llmConfigOverri
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey,
 		Retry: retry, KeepAlive: cfg.KeepAlive, MaxConcurrent: cfg.MaxConcurrent,
+		ProviderRouting: routing, ProviderModels: providerModels, Transforms: transforms,
+		ReasoningMaxTokens: reasoningMaxTokens, ReasoningExclude: reasoningExclude,
 	})
 	if err != nil {
 		return err
@@ -609,25 +763,234 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 // loadProfileConfig builds an agent.Config from a specific profile id (with its key).
 // ok=false when the profile is missing or not ready for its provider.
 func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return agent.Config{}, false
+	}
 	p, err := s.m.pg.ProfileByID(id)
 	if err != nil || p == nil {
 		return agent.Config{}, false
 	}
-	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
-	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
-	cfg.ContextWindowK = p.ContextWindowK
-	cfg.ThinkingType = p.ThinkingType
-	cfg.ReasoningEffort = p.ReasoningEffort
-	cfg.Stream = p.Streaming
-	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
-	cfg.SessionHeaderKey = p.SessionHeaderKey
-	cfg.KeepAlive, cfg.MaxConcurrent = p.KeepAlive, p.MaxConcurrent
-	cfg = s.applyLLMPolicy(cfg)
-	s.applyProfileRetry(&cfg, p)
-	if !cfg.Ready() {
+	return s.buildProfileConfig(p)
+}
+
+func (s *Server) loadProfileConfigWithOverride(id int64, ov *db.OpenRouterOverride) (agent.Config, bool) {
+	cfg, ok := s.loadProfileConfig(id)
+	if !ok {
+		return agent.Config{}, false
+	}
+	cfg, _ = applyOpenRouterOverride(cfg, ov)
+	return cfg, true
+}
+
+func isOpenRouterConfig(cfg agent.Config) bool {
+	return cfg.Format == llm.FormatOpenAI && isOpenRouterURL(cfg.BaseURL)
+}
+
+func applyOpenRouterOverride(cfg agent.Config, ov *db.OpenRouterOverride) (agent.Config, bool) {
+	norm := ov.Normalized()
+	if norm == nil || !isOpenRouterConfig(cfg) {
 		return cfg, false
 	}
-	return cfg, true
+	applied := false
+	if norm.Model != "" {
+		cfg.Model = norm.Model
+		applied = true
+	}
+	if norm.ProviderRouting != nil {
+		cfg.ProviderRouting = toLLMProviderRouting(norm.ProviderRouting)
+		applied = true
+	}
+	if len(norm.ProviderModels) > 0 {
+		cfg.ProviderModels = append([]string(nil), norm.ProviderModels...)
+		applied = true
+	}
+	if len(norm.Transforms) > 0 {
+		cfg.Transforms = append([]string(nil), norm.Transforms...)
+		applied = true
+	}
+	if norm.ReasoningEffort != "" {
+		cfg.ReasoningEffort = norm.ReasoningEffort
+		applied = true
+	}
+	if norm.ThinkingType != "" {
+		cfg.ThinkingType = norm.ThinkingType
+		applied = true
+	}
+	if norm.ReasoningMaxTokens != nil {
+		cfg.ReasoningMaxTokens = cloneIntPtr(norm.ReasoningMaxTokens)
+		applied = true
+	}
+	if norm.ReasoningExclude != nil {
+		cfg.ReasoningExclude = cloneBoolPtr(norm.ReasoningExclude)
+		applied = true
+	}
+	return cfg, applied
+}
+
+func mergeOpenRouterOverrides(agentOv, taskOv *db.OpenRouterOverride) *db.OpenRouterOverride {
+	a := agentOv.Normalized()
+	t := taskOv.Normalized()
+	if a == nil && t == nil {
+		return nil
+	}
+	if a == nil {
+		return t
+	}
+	if t == nil {
+		return a
+	}
+	merged := *a
+	if t.Model != "" {
+		merged.Model = t.Model
+	}
+	if t.ProviderRouting != nil {
+		merged.ProviderRouting = t.ProviderRouting
+	}
+	if len(t.ProviderModels) > 0 {
+		merged.ProviderModels = append([]string(nil), t.ProviderModels...)
+	}
+	if len(t.Transforms) > 0 {
+		merged.Transforms = append([]string(nil), t.Transforms...)
+	}
+	if t.ReasoningEffort != "" {
+		merged.ReasoningEffort = t.ReasoningEffort
+	}
+	if t.ThinkingType != "" {
+		merged.ThinkingType = t.ThinkingType
+	}
+	if t.ReasoningMaxTokens != nil {
+		merged.ReasoningMaxTokens = cloneIntPtr(t.ReasoningMaxTokens)
+	}
+	if t.ReasoningExclude != nil {
+		merged.ReasoningExclude = cloneBoolPtr(t.ReasoningExclude)
+	}
+	return merged.Normalized()
+}
+
+func (s *Server) agentOpenRouterOverride(agentKey string) *db.OpenRouterOverride {
+	if s == nil || s.m == nil || s.m.pg == nil || agentKey == "" {
+		return nil
+	}
+	a, err := s.m.pg.GetAgentByKey(agentKey)
+	if err != nil || a == nil {
+		return nil
+	}
+	return a.OpenRouterOverride.Normalized()
+}
+
+func (s *Server) taskOpenRouterOverride(taskID int64) *db.OpenRouterOverride {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return nil
+	}
+	pt, err := s.m.pg.GetTask(taskID)
+	if err != nil || pt == nil {
+		return nil
+	}
+	return pt.OpenRouterOverride.Normalized()
+}
+
+func (s *Server) resolveEffectiveLLMForAgent(a *db.Agent, convPinID *int64, taskRows ...*db.Task) *EffectiveLLMDTO {
+	var taskRow *db.Task
+	if len(taskRows) > 0 {
+		taskRow = taskRows[0]
+	}
+	return s.resolveEffectiveLLMForAgentWithTaskInheritance(a, convPinID, taskRow, true)
+}
+
+func (s *Server) resolveEffectiveLLMForAgentWithTaskInheritance(a *db.Agent, convPinID *int64, taskRow *db.Task, inheritTaskChain bool) *EffectiveLLMDTO {
+	if s == nil {
+		return nil
+	}
+	var baseProfile *db.LLMProfile
+	baseSource := "none"
+	pg := (*db.DB)(nil)
+	if s.m != nil {
+		pg = s.m.pg
+	}
+	if pg != nil {
+		if a != nil && a.LLMProfileID != nil {
+			if p, err := pg.ProfileByID(*a.LLMProfileID); err == nil && p != nil {
+				if _, ok := s.buildProfileConfig(p); ok {
+					baseProfile = p
+					baseSource = "agent_binding"
+				}
+			}
+		}
+		if baseProfile == nil && convPinID != nil {
+			if p, err := pg.ProfileByID(*convPinID); err == nil && p != nil {
+				if _, ok := s.buildProfileConfig(p); ok {
+					baseProfile = p
+					baseSource = "conversation_pin"
+				}
+			}
+		}
+		if baseProfile == nil && inheritTaskChain && taskRow != nil && len(taskRow.LLMProfileIDs) > 0 && taskRow.ActiveLLMProfileID != nil {
+			if p, err := pg.ProfileByID(*taskRow.ActiveLLMProfileID); err == nil && p != nil {
+				if _, ok := s.buildProfileConfig(p); ok {
+					baseProfile = p
+					baseSource = "task_chain"
+				}
+			}
+		}
+		if baseProfile == nil {
+			if p, err := pg.ActiveProfile(); err == nil && p != nil {
+				baseProfile = p
+				baseSource = "global_profile"
+			}
+		}
+	}
+	var (
+		cfg      agent.Config
+		profID   *int64
+		profName string
+	)
+	if baseProfile != nil {
+		id := baseProfile.ID
+		profID = &id
+		profName = baseProfile.Name
+		cfg, _ = s.buildProfileConfig(baseProfile)
+	} else {
+		s.cfgMu.Lock()
+		on, envName, envCfg := s.llmOn, s.llmProf, s.llmCfg
+		s.cfgMu.Unlock()
+		if on {
+			cfg = envCfg
+			profName = envName
+			baseSource = "environment"
+		}
+	}
+	ovSource := baseSource
+	if isOpenRouterConfig(cfg) {
+		if a != nil && a.OpenRouterOverride != nil {
+			if updated, ok := applyOpenRouterOverride(cfg, a.OpenRouterOverride); ok {
+				cfg = updated
+				ovSource = "agent_override"
+			}
+		}
+		if taskRow != nil && taskRow.OpenRouterOverride != nil && convPinID == nil {
+			if updated, ok := applyOpenRouterOverride(cfg, taskRow.OpenRouterOverride); ok {
+				cfg = updated
+				ovSource = "task_override"
+			}
+		}
+	}
+	provName := ""
+	if baseSource != "none" {
+		provName = cfg.Provider()
+	}
+	var effRouting *db.ProviderRouting
+	if isOpenRouterConfig(cfg) {
+		effRouting = fromLLMProviderRouting(cfg.ProviderRouting)
+	}
+	return &EffectiveLLMDTO{
+		EffectiveProfileID:       profID,
+		EffectiveProfileName:     profName,
+		EffectiveModel:           cfg.Model,
+		EffectiveBaseURL:         cfg.BaseURL,
+		EffectiveProvider:        provName,
+		EffectiveProviderRouting: effRouting,
+		OverrideSource:           ovSource,
+	}
 }
 
 // effectiveProfileForAgent resolves the LLM profile id an agent should run on, by
@@ -651,13 +1014,23 @@ func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 
 // picked a valid profile still got rejected as LLM unconfigured when no global
 // config was active.
 func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
-	ca := s.chatAgentRef()
+	agentOv := s.agentOpenRouterOverride(c.AgentKey)
+	var taskOv *db.OpenRouterOverride
+	if c.LLMProfileID == nil && c.ContextTaskID != nil && *c.ContextTaskID > 0 {
+		taskOv = s.taskOpenRouterOverride(*c.ContextTaskID)
+	}
+	effOv := mergeOpenRouterOverrides(agentOv, taskOv)
 	if eff := s.effectiveProfileForAgent(c.AgentKey, c.LLMProfileID); eff != nil {
-		if pa := s.chatAgentForProfile(*eff); pa != nil {
-			ca = pa
+		if pa := s.chatAgentForProfileWithOverride(*eff, effOv); pa != nil {
+			return pa
 		}
 	}
-	return ca
+	if effOv != nil {
+		if pa := s.globalChatAgentWithOverride(effOv); pa != nil {
+			return pa
+		}
+	}
+	return s.chatAgentRef()
 }
 
 // chatUnavailableReason explains why no ChatAgent could be resolved, so the user
@@ -675,6 +1048,127 @@ func (s *Server) chatUnavailableReason(langs ...locale.Lang) string {
 	return locale.Text(locale.First(langs), "LLM is not ready for chat. Check for an available active profile under System → LLM Profiles.")
 }
 
+type rateBucket struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newRateBucket(rate, burst float64) *rateBucket {
+	return &rateBucket{rate: rate, burst: burst, tokens: burst, last: time.Now()}
+}
+
+func (b *rateBucket) reserve() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	b.tokens += now.Sub(b.last).Seconds() * b.rate
+	if b.tokens > b.burst {
+		b.tokens = b.burst
+	}
+	b.last = now
+	b.tokens--
+	if b.tokens >= 0 {
+		return 0
+	}
+	return time.Duration(-b.tokens / b.rate * float64(time.Second))
+}
+
+type profileRateGate struct {
+	rps float64
+	rpm float64
+	sec *rateBucket
+	min *rateBucket
+}
+
+func newProfileRateGate(rps, rpm float64) *profileRateGate {
+	if rps <= 0 && rpm <= 0 {
+		return nil
+	}
+	g := &profileRateGate{rps: rps, rpm: rpm}
+	if rps > 0 {
+		g.sec = newRateBucket(rps, rps)
+	}
+	if rpm > 0 {
+		g.min = newRateBucket(rpm/60.0, rpm)
+	}
+	return g
+}
+
+func (g *profileRateGate) Wait(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	var d time.Duration
+	if g.sec != nil {
+		d = g.sec.reserve()
+	}
+	if g.min != nil {
+		if dm := g.min.reserve(); dm > d {
+			d = dm
+		}
+	}
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+type profileRateProvider struct {
+	inner llm.Provider
+	gate  *profileRateGate
+}
+
+func (p *profileRateProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if err := p.gate.Wait(ctx); err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
+		for ev, err := range p.inner.Stream(ctx, req) {
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+func (p *profileRateProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if err := p.gate.Wait(ctx); err != nil {
+		return llm.Message{}, "", llm.Usage{}, err
+	}
+	return p.inner.Complete(ctx, req)
+}
+
+func (s *Server) sharedProfileRateProvider(id int64, prov llm.Provider, cfg agent.Config) llm.Provider {
+	if id <= 0 || (cfg.RatePerSecond <= 0 && cfg.RatePerMinute <= 0) {
+		return prov
+	}
+	s.provCacheMu.Lock()
+	if s.profRateGates == nil {
+		s.profRateGates = map[int64]*profileRateGate{}
+	}
+	g := s.profRateGates[id]
+	if g == nil || g.rps != cfg.RatePerSecond || g.rpm != cfg.RatePerMinute {
+		g = newProfileRateGate(cfg.RatePerSecond, cfg.RatePerMinute)
+		s.profRateGates[id] = g
+	}
+	s.provCacheMu.Unlock()
+	if g == nil {
+		return prov
+	}
+	return &profileRateProvider{inner: prov, gate: g}
+}
+
 // providerForProfile returns a cached provider+cfg for a profile id, so every agent
 // bound/pinned to the same profile shares one provider instance (one rate limiter).
 // ok=false when the profile is missing/invalid → caller falls back to the global pair.
@@ -690,11 +1184,14 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	if !ok {
 		return nil, agent.Config{}, false
 	}
-	prov, err := cfg.NewProvider()
+	buildCfg := cfg
+	buildCfg.RatePerSecond, buildCfg.RatePerMinute = 0, 0
+	prov, err := buildCfg.NewProvider()
 	if err != nil {
 		log.Printf("[engine] build provider for LLM profile %d failed: %v", id, err)
 		return nil, agent.Config{}, false
 	}
+	prov = s.sharedProfileRateProvider(id, prov, cfg)
 	// Wrap with recorder, tagged with this profile's name.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
@@ -717,6 +1214,131 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	return prov, cfg, true
 }
 
+// providerForProfileWithOverride returns an override-aware cached provider keyed by
+// (profileID, overrideHash) while sharing profileID-scoped rate-limiter and concurrency gates.
+func (s *Server) providerForProfileWithOverride(id int64, ov *db.OpenRouterOverride) (llm.Provider, agent.Config, bool) {
+	norm := ov.Normalized()
+	if norm == nil {
+		return s.providerForProfile(id)
+	}
+	baseCfg, ok := s.loadProfileConfig(id)
+	if !ok {
+		return nil, agent.Config{}, false
+	}
+	cfg, applied := applyOpenRouterOverride(baseCfg, norm)
+	if !applied {
+		return s.providerForProfile(id)
+	}
+	key := provOverrideKey{profileID: id, overrideHash: norm.Hash()}
+	s.provCacheMu.Lock()
+	if e := s.provByOverride[key]; e != nil {
+		s.provCacheMu.Unlock()
+		return e.prov, e.cfg, true
+	}
+	generation := s.provCacheGen
+	s.provCacheMu.Unlock()
+
+	buildCfg := cfg
+	buildCfg.RatePerSecond, buildCfg.RatePerMinute = 0, 0
+	prov, err := buildCfg.NewProvider()
+	if err != nil {
+		log.Printf("[engine] build overridden provider for LLM profile %d failed: %v", id, err)
+		return nil, agent.Config{}, false
+	}
+	prov = s.sharedProfileRateProvider(id, prov, cfg)
+	if p, _ := s.m.pg.ProfileByID(id); p != nil {
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = bindSideProvider(prov, cfg, id, p.Name)
+	}
+	prov = s.profileConcurrencyProvider(prov, cfg)
+
+	s.provCacheMu.Lock()
+	if generation != s.provCacheGen {
+		s.provCacheMu.Unlock()
+		return s.providerForProfileWithOverride(id, norm)
+	}
+	if s.provByOverride == nil {
+		s.provByOverride = map[provOverrideKey]*provEntry{}
+	}
+	if e := s.provByOverride[key]; e != nil {
+		prov, cfg = e.prov, e.cfg
+	} else {
+		s.provByOverride[key] = &provEntry{prov: prov, cfg: cfg, ov: norm}
+		log.Printf("[engine] built overridden provider for LLM profile %d (%s / %s)", id, cfg.Provider(), cfg.Model)
+	}
+	s.provCacheMu.Unlock()
+	return prov, cfg, true
+}
+
+func (s *Server) globalProviderWithOverride(ov *db.OpenRouterOverride) (llm.Provider, agent.Config, bool) {
+	norm := ov.Normalized()
+	if norm == nil {
+		return s.globalProvider()
+	}
+	if s.m != nil && s.m.pg != nil {
+		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
+			if prov, cfg, ok := s.providerForProfileWithOverride(active.ID, norm); ok {
+				return s.poolForActive(active.ID, prov, cfg), cfg, true
+			}
+		}
+	}
+	s.cfgMu.Lock()
+	on, profName, baseCfg := s.llmOn, s.llmProf, s.llmCfg
+	s.cfgMu.Unlock()
+	if !on {
+		return nil, agent.Config{}, false
+	}
+	cfg, applied := applyOpenRouterOverride(baseCfg, norm)
+	if !applied {
+		return s.globalProvider()
+	}
+	key := provOverrideKey{profileID: 0, overrideHash: norm.Hash()}
+	s.provCacheMu.Lock()
+	if e := s.provByOverride[key]; e != nil {
+		s.provCacheMu.Unlock()
+		return e.prov, e.cfg, true
+	}
+	generation := s.provCacheGen
+	s.provCacheMu.Unlock()
+
+	prov, err := cfg.NewProvider()
+	if err != nil {
+		return s.globalProvider()
+	}
+	prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+	prov = bindSideProvider(prov, cfg, 0, profName)
+	prov = s.profileConcurrencyProvider(prov, cfg)
+
+	s.provCacheMu.Lock()
+	if generation != s.provCacheGen {
+		s.provCacheMu.Unlock()
+		return s.globalProviderWithOverride(norm)
+	}
+	if s.provByOverride == nil {
+		s.provByOverride = map[provOverrideKey]*provEntry{}
+	}
+	if e := s.provByOverride[key]; e != nil {
+		prov, cfg = e.prov, e.cfg
+	} else {
+		s.provByOverride[key] = &provEntry{prov: prov, cfg: cfg, ov: norm}
+	}
+	s.provCacheMu.Unlock()
+	return prov, cfg, true
+}
+
+func (s *Server) buildChatAgentFromProvider(prov llm.Provider, cfg agent.Config) *agent.ChatAgent {
+	tx := transcript.NewStore(s.m.transcriptsDir())
+	ca := agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	ca.SetWebSearch(s.m.WebSearchOpts())
+	ca.SetGuard(s.chatGuard())
+	ca.SetNonStreaming(nonStreamingResolver(cfg))
+	ca.SetMaxTokens(maxTokensResolver(cfg))
+	ca.SetNativeOllamaResolver(func() bool { return cfg.Format == llm.Format("ollama") })
+	ca.SetNoaEnabled(s.m.NoaCompactionEnabled)
+	return ca
+}
+
 // chatAgentForProfile returns a ChatAgent built from a specific LLM profile, cached
 // per profile id. Returns nil if the profile is missing or not ready.
 func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
@@ -730,20 +1352,86 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	if !ok {
 		return nil
 	}
-	tx := transcript.NewStore(s.m.transcriptsDir())
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
-	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	ca.SetWebSearch(s.m.WebSearchOpts())
-	ca.SetGuard(s.chatGuard())
-	ca.SetNonStreaming(nonStreamingResolver(cfg))
-	ca.SetMaxTokens(maxTokensResolver(cfg))
-	ca.SetNativeOllamaResolver(func() bool { return cfg.Format == llm.Format("ollama") })
-	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // Experimental noa compaction, read once per run.
+	ca := s.buildChatAgentFromProvider(s.poolForBinding(id, prov, cfg), cfg)
 	s.profMu.Lock()
 	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
 		ca = ex
 	} else {
 		s.profChatAgents[id] = ca
+	}
+	s.profMu.Unlock()
+	return ca
+}
+
+func (s *Server) chatAgentForProfileWithOverride(id int64, ov *db.OpenRouterOverride) *agent.ChatAgent {
+	norm := ov.Normalized()
+	if norm == nil {
+		return s.chatAgentForProfile(id)
+	}
+	baseCfg, ok := s.loadProfileConfig(id)
+	if !ok {
+		return nil
+	}
+	if _, applied := applyOpenRouterOverride(baseCfg, norm); !applied {
+		return s.chatAgentForProfile(id)
+	}
+	key := provOverrideKey{profileID: id, overrideHash: norm.Hash()}
+	s.profMu.Lock()
+	cached := s.profChatAgentsByOverride[key]
+	s.profMu.Unlock()
+	if cached != nil {
+		return cached
+	}
+	prov, cfg, ok := s.providerForProfileWithOverride(id, norm)
+	if !ok {
+		return nil
+	}
+	ca := s.buildChatAgentFromProvider(s.poolForBinding(id, prov, cfg), cfg)
+	s.profMu.Lock()
+	if s.profChatAgentsByOverride == nil {
+		s.profChatAgentsByOverride = map[provOverrideKey]*agent.ChatAgent{}
+	}
+	if ex := s.profChatAgentsByOverride[key]; ex != nil {
+		ca = ex
+	} else {
+		s.profChatAgentsByOverride[key] = ca
+	}
+	s.profMu.Unlock()
+	return ca
+}
+
+func (s *Server) globalChatAgentWithOverride(ov *db.OpenRouterOverride) *agent.ChatAgent {
+	norm := ov.Normalized()
+	if norm == nil {
+		return s.chatAgentRef()
+	}
+	if s.m != nil && s.m.pg != nil {
+		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
+			if ca := s.chatAgentForProfileWithOverride(active.ID, norm); ca != nil {
+				return ca
+			}
+		}
+	}
+	prov, cfg, ok := s.globalProviderWithOverride(norm)
+	if !ok {
+		return s.chatAgentRef()
+	}
+	key := provOverrideKey{profileID: 0, overrideHash: norm.Hash()}
+	s.profMu.Lock()
+	cached := s.profChatAgentsByOverride[key]
+	s.profMu.Unlock()
+	if cached != nil {
+		return cached
+	}
+	ca := s.buildChatAgentFromProvider(prov, cfg)
+	s.profMu.Lock()
+	if s.profChatAgentsByOverride == nil {
+		s.profChatAgentsByOverride = map[provOverrideKey]*agent.ChatAgent{}
+	}
+	if ex := s.profChatAgentsByOverride[key]; ex != nil {
+		ca = ex
+	} else {
+		s.profChatAgentsByOverride[key] = ca
 	}
 	s.profMu.Unlock()
 	return ca
@@ -755,10 +1443,13 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 func (s *Server) invalidateProfileAgents() {
 	s.profMu.Lock()
 	s.profChatAgents = map[int64]*agent.ChatAgent{}
+	s.profChatAgentsByOverride = map[provOverrideKey]*agent.ChatAgent{}
 	s.profMu.Unlock()
 	s.provCacheMu.Lock()
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
+	s.provByOverride = map[provOverrideKey]*provEntry{}
+	s.profRateGates = map[int64]*profileRateGate{}
 	s.endpointGates = nil
 	s.provCacheMu.Unlock()
 	s.invalidateTaskAgents()
@@ -965,6 +1656,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/conversations/{id}/messages", s.pgSendConversationMessage)
 	mux.HandleFunc("POST /api/conversations/{id}/stop", s.pgStopConversation)
 	mux.HandleFunc("GET /api/conversations/{id}/messages/{seq}", s.pgConversationMsgDetail)
+	mux.HandleFunc("GET /api/conversations/{id}/context", s.pgConversationContext)
 
 	mux.HandleFunc("GET /api/agents", s.pgListAgents)
 	mux.HandleFunc("POST /api/agents", s.pgCreateAgent)
@@ -1040,6 +1732,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/pool", s.pgLLMPoolStatus)
 	mux.HandleFunc("POST /api/llm/pool/reset", s.pgLLMPoolReset)
 	mux.HandleFunc("POST /api/llm/models", s.pgListModels)
+	mux.HandleFunc("POST /api/llm/openrouter/key-info", s.pgOpenRouterKeyInfo)
+	mux.HandleFunc("POST /api/llm/openrouter/endpoints", s.pgOpenRouterEndpoints)
 
 	// Interception-rule management.
 	mux.HandleFunc("GET /api/intercept/rules", s.interceptListRules)
@@ -1208,6 +1902,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	metrics, _ := s.m.PG().TaskListMetricsAll()
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	wsMeta, _ := s.m.PG().TaskWorkspaceMetaAll()
+	taskOverrides, _ := s.m.PG().TaskOpenRouterOverrides()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
@@ -1215,6 +1910,9 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 			if meta, ok := wsMeta[tid]; ok {
 				dto.TaskKind = meta.TaskKind
 				dto.SourceDir = meta.SourceDir
+			}
+			if ov, ok := taskOverrides[tid]; ok {
+				dto.OpenRouterOverride = ov
 			}
 		}
 		s.applyTaskPhase(&dto, t.ID)
@@ -1600,8 +2298,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		ThinkingType     string  `json:"thinking_type"`
 		ReasoningEffort  string  `json:"reasoning_effort"`
 		ProfileID        *int64  `json:"profile_id"`         // Existing profile under test; an empty api_key uses its stored key.
-		Streaming        *bool   `json:"streaming"`          // Omitted means streaming, matching profile-save defaults.
-		SessionHeaderKey string  `json:"session_header_key"` // Optional custom session header, also sent during testing with a fresh random session ID.
+		Streaming        *bool               `json:"streaming"`          // Omitted means streaming, matching profile-save defaults.
+		SessionHeaderKey string              `json:"session_header_key"` // Optional custom session header, also sent during testing with a fresh random session ID.
+		ProviderRouting    *db.ProviderRouting `json:"provider_routing"`
+		ProviderModels     []string            `json:"provider_models"`
+		Transforms         []string            `json:"transforms"`
+		ReasoningMaxTokens *int                `json:"reasoning_max_tokens"`
+		ReasoningExclude   *bool               `json:"reasoning_exclude"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, 400, err)
@@ -1627,6 +2330,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// so omitting the header would make successful conversations fail connection tests.
 	providerSessionHeaderKey := cfg.SessionHeaderKey
 	cfg.SessionHeaderKey = req.SessionHeaderKey
+	cfg.ProviderRouting = toLLMProviderRouting(req.ProviderRouting)
+	cfg.ProviderModels = cleanRoutingStrings(req.ProviderModels)
+	cfg.Transforms = cleanRoutingStrings(req.Transforms)
+	if req.ReasoningMaxTokens != nil && *req.ReasoningMaxTokens > 0 {
+		cfg.ReasoningMaxTokens = cloneIntPtr(req.ReasoningMaxTokens)
+	}
+	cfg.ReasoningExclude = cloneBoolPtr(req.ReasoningExclude)
 	// API-key precedence: submitted form, specified profile's stored key, then global configuration.
 	// Stored keys never return to the browser; testing an existing profile may require reading its key from DB.
 	// Likewise, fall back to the stored custom session-header name when omitted by the form.
@@ -1638,6 +2348,21 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			}
 			if cfg.SessionHeaderKey == "" {
 				cfg.SessionHeaderKey = p.SessionHeaderKey
+			}
+			if cfg.ProviderRouting == nil && p.ProviderRouting != nil {
+				cfg.ProviderRouting = toLLMProviderRouting(p.ProviderRouting)
+			}
+			if len(cfg.ProviderModels) == 0 && len(p.ProviderModels) > 0 {
+				cfg.ProviderModels = cleanRoutingStrings(p.ProviderModels)
+			}
+			if len(cfg.Transforms) == 0 && len(p.Transforms) > 0 {
+				cfg.Transforms = cleanRoutingStrings(p.Transforms)
+			}
+			if cfg.ReasoningMaxTokens == nil && p.ReasoningMaxTokens != nil && *p.ReasoningMaxTokens > 0 {
+				cfg.ReasoningMaxTokens = cloneIntPtr(p.ReasoningMaxTokens)
+			}
+			if cfg.ReasoningExclude == nil && p.ReasoningExclude != nil {
+				cfg.ReasoningExclude = cloneBoolPtr(p.ReasoningExclude)
 			}
 			if req.KeepAlive == "" {
 				cfg.KeepAlive = p.KeepAlive
@@ -1720,8 +2445,9 @@ type createTaskReq struct {
 	CategoryID           *int64   `json:"category_id,omitempty"`
 	Description          string   `json:"description"`
 	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`    // Task LLM profile; omitted/null selects the active profile.
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"`   // Ordered task-level profile chain; the first entry is initially active.
+	LLMProfileID       *int64                 `json:"llm_profile_id,omitempty"`    // Task LLM profile; omitted/null selects the active profile.
+	LLMProfileIDs      []int64                `json:"llm_profile_ids,omitempty"`   // Ordered task-level profile chain; the first entry is initially active.
+	OpenRouterOverride *db.OpenRouterOverride `json:"openrouter_override,omitempty"`
 	SourceTaskIDs        []string `json:"source_task_ids,omitempty"`   // Direct, read-only inheritance source tasks only.
 	CompanyIDs           []int64  `json:"company_ids,omitempty"`       // Associate company scope and snapshot current company assets, without copying assets or forcing intents.
 	TimeoutSeconds       int      `json:"timeout_seconds"`             // Task timeout in seconds; zero/omitted means unlimited.
@@ -1740,7 +2466,18 @@ type createTaskReq struct {
 }
 
 func (s *Server) resolveTaskSourceDir(raw string) (string, error) {
-	cleaned, err := db.NormalizeTaskSourceDir(raw)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" && s.m != nil && strings.TrimSpace(s.m.dir) != "" && (strings.HasPrefix(trimmed, "/") || filepath.IsAbs(trimmed)) {
+		base, realBase := s.wsBaseDir()
+		cand := filepath.Clean(trimmed)
+		if resolved, err := resolveSymlinksBestEffort(cand); err == nil {
+			cand = filepath.Clean(resolved)
+		}
+		if (realBase != "" && isInsideBase(realBase, cand)) || (base != "" && isInsideBase(base, cand)) {
+			trimmed = s.wsRel(cand)
+		}
+	}
+	cleaned, err := db.NormalizeTaskSourceDir(trimmed)
 	if err != nil || cleaned == "" {
 		return cleaned, err
 	}
@@ -1833,7 +2570,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Language: locale.FromRequest(r),
 		Name:     strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
-		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
+		OpenRouterOverride: req.OpenRouterOverride.Normalized(),
+		TimeoutSeconds:     req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled:    req.CoverageEnabled,
 		InterceptRules:     interceptRules,
 		TaskKind:           taskKind,
@@ -1868,6 +2606,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
 	dto.TaskKind = taskKind
 	dto.SourceDir = sourceDir
+	dto.OpenRouterOverride = req.OpenRouterOverride.Normalized()
 	s.applyTaskPhase(&dto, t.ID)
 	writeJSON(w, 201, dto)
 }
@@ -1902,25 +2641,73 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	// after task completion, so an unavailable model must not permanently lock out interaction.
 	before := t.llmStateSnapshot()
 	var req struct {
-		LLMProfileIDs      []int64 `json:"llm_profile_ids"`
-		ActiveLLMProfileID *int64  `json:"active_llm_profile_id"`
+		LLMProfileIDs      json.RawMessage `json:"llm_profile_ids"`
+		ActiveLLMProfileID *int64          `json:"active_llm_profile_id"`
+		OpenRouterOverride json.RawMessage `json:"openrouter_override"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, locale.Text(responseLanguage(w), "bad json: ")+locale.ErrorMessage(responseLanguage(w), err))
 		return
 	}
-	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
-		writeError(w, 400, err)
-		return
-	}
-	active := int64(0)
-	if req.ActiveLLMProfileID != nil {
-		active = *req.ActiveLLMProfileID
-	}
-	reopened, err := s.m.ReplaceTaskLLMProfiles(t.ID, req.LLMProfileIDs, active)
+	taskNum, err := parseTaskID(t.ID)
 	if err != nil {
 		writeError(w, 400, err)
 		return
+	}
+
+	var currentOv *db.OpenRouterOverride
+	overrideChanged := false
+	if req.OpenRouterOverride != nil {
+		rawOv := bytes.TrimSpace(req.OpenRouterOverride)
+		var nextOv *db.OpenRouterOverride
+		if !bytes.Equal(rawOv, []byte("null")) {
+			var parsed db.OpenRouterOverride
+			if err := json.Unmarshal(rawOv, &parsed); err != nil {
+				writeErr(w, 400, locale.Text(responseLanguage(w), "bad openrouter_override: ")+locale.ErrorMessage(responseLanguage(w), err))
+				return
+			}
+			nextOv = parsed.Normalized()
+		}
+		if err := s.m.pg.SetTaskOpenRouterOverride(taskNum, nextOv); err != nil {
+			writeError(w, 500, err)
+			return
+		}
+		currentOv = nextOv
+		overrideChanged = true
+	} else if pt, err := s.m.pg.GetTask(taskNum); err == nil && pt != nil {
+		currentOv = pt.OpenRouterOverride
+	}
+
+	var reopened int64
+	if req.LLMProfileIDs != nil || req.ActiveLLMProfileID != nil {
+		var profileIDs []int64
+		if req.LLMProfileIDs != nil {
+			rawIDs := bytes.TrimSpace(req.LLMProfileIDs)
+			if !bytes.Equal(rawIDs, []byte("null")) {
+				if err := json.Unmarshal(rawIDs, &profileIDs); err != nil {
+					writeErr(w, 400, locale.Text(responseLanguage(w), "bad llm_profile_ids: ")+locale.ErrorMessage(responseLanguage(w), err))
+					return
+				}
+			}
+		} else {
+			profileIDs = before.ProfileIDs
+		}
+		if err := s.validateTaskProfileIDs(profileIDs); err != nil {
+			writeError(w, 400, err)
+			return
+		}
+		active := int64(0)
+		if req.ActiveLLMProfileID != nil {
+			active = *req.ActiveLLMProfileID
+		}
+		reopened, err = s.m.ReplaceTaskLLMProfiles(t.ID, profileIDs, active)
+		if err != nil {
+			writeError(w, 400, err)
+			return
+		}
+	}
+	if overrideChanged {
+		s.invalidateProfileAgents()
 	}
 	// Profile edits affect only subsequent LLM calls. Existing in-flight calls
 	// retain their provider. Concurrency reconciliation treats ActiveLLMCalls as a
@@ -1932,6 +2719,7 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	result := map[string]any{
 		"id": t.ID, "llm_profile_ids": llmState.ProfileIDs,
 		"active_llm_profile_id": llmState.ActiveID,
+		"openrouter_override":   currentOv,
 		"llm_failover_state":    llmState.FailoverState, "reopened_intents": reopened,
 	}
 	if !sameOptionalID(before.ActiveID, llmState.ActiveID) {
@@ -2092,6 +2880,9 @@ func (s *Server) isLLMGatewayTarget(host string, port int) bool {
 }
 
 func (s *Server) seed(t *Task, text string) {
+	if t != nil && t.TaskKind != "" && t.TaskKind != db.TaskKindPentest {
+		return
+	}
 	scheme, host, port, ok := parseTarget(text)
 	if !ok {
 		log.Printf(locale.Text(locale.ServerDefault(), "[seed] task %s: no target host/IP could be parsed from %q; no site created (configure scope manually)"), t.ID, text)
@@ -2189,6 +2980,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 					dto.TaskKind = pt.TaskKind
 				}
 				dto.SourceDir = pt.SourceDir
+				dto.OpenRouterOverride = pt.OpenRouterOverride
 			}
 		}
 		archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()

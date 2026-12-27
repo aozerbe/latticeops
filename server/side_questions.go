@@ -45,7 +45,11 @@ type sideQuestionState struct {
 }
 
 func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
-	b, _ := json.Marshal([]any{cfg.Format, cfg.BaseURL, cfg.Model, cfg.ThinkingType, cfg.ReasoningEffort, cfg.Stream, cfg.MaxTokensField, cfg.SessionHeaderKey, cfg.MaxTokens, cfg.CompactionWindow()})
+	b, _ := json.Marshal([]any{
+		cfg.Format, cfg.BaseURL, cfg.Model, cfg.ThinkingType, cfg.ReasoningEffort,
+		cfg.Stream, cfg.MaxTokensField, cfg.SessionHeaderKey, cfg.MaxTokens, cfg.CompactionWindow(),
+		cfg.ProviderRouting, cfg.ProviderModels, cfg.Transforms, cfg.ReasoningMaxTokens, cfg.ReasoningExclude,
+	})
 	h := sha256.Sum256(b)
 	return sidequestion.Model{ProfileID: id, Name: name, Format: string(cfg.Format), Model: cfg.Model, Identity: hex.EncodeToString(h[:]), Streaming: cfg.Stream, WindowTokens: cfg.CompactionWindow()}
 }
@@ -200,6 +204,56 @@ func (s *Server) cancelWorkerSide(taskID string, expID, iid int64) {
 	s.cancelSideWhere(func(parent sidequestion.Parent) bool { return parent == p })
 }
 
+func (s *Server) sideOverrideForParent(p sidequestion.Parent) *db.OpenRouterOverride {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	if p.ConversationID > 0 {
+		c, err := s.m.pg.GetConversation(p.ConversationID)
+		if err != nil || c == nil {
+			return nil
+		}
+		agentOv := s.agentOpenRouterOverride(c.AgentKey)
+		var taskOv *db.OpenRouterOverride
+		if c.LLMProfileID == nil && c.ContextTaskID != nil && *c.ContextTaskID > 0 {
+			taskOv = s.taskOpenRouterOverride(*c.ContextTaskID)
+		}
+		return mergeOpenRouterOverrides(agentOv, taskOv)
+	}
+	if p.TaskID > 0 {
+		agentKey := "mainagent"
+		if p.IntentID > 0 {
+			agentKey = "worker"
+		}
+		return mergeOpenRouterOverrides(s.agentOpenRouterOverride(agentKey), s.taskOpenRouterOverride(p.TaskID))
+	}
+	return nil
+}
+
+func (s *Server) sideProviderForParent(p sidequestion.Parent, model sidequestion.Model) (llm.Provider, error) {
+	ov := s.sideOverrideForParent(p)
+	if ov == nil {
+		return s.sideProvider(model)
+	}
+	if model.ProfileID > 0 {
+		current, exists := s.loadProfileConfigWithOverride(model.ProfileID, ov)
+		if !exists || sideModel(current, model.ProfileID, model.Name).Identity != model.Identity {
+			// Fallback to un-overridden profile check in case snapshot predates override.
+			return s.sideProvider(model)
+		}
+		prov, cfg, ok := s.providerForProfileWithOverride(model.ProfileID, ov)
+		if !ok || prov == nil || sideModel(cfg, model.ProfileID, model.Name).Identity != model.Identity {
+			return nil, locale.NewError("Model configuration was deleted or changed; run the main agent to refresh context")
+		}
+		return prov, nil
+	}
+	prov, cfg, ok := s.globalProviderWithOverride(ov)
+	if ok && prov != nil && sideModel(cfg, model.ProfileID, model.Name).Identity == model.Identity {
+		return prov, nil
+	}
+	return s.sideProvider(model)
+}
+
 func (s *Server) sideProvider(model sidequestion.Model) (llm.Provider, error) {
 	var p llm.Provider
 	var cfg agent.Config
@@ -207,19 +261,56 @@ func (s *Server) sideProvider(model sidequestion.Model) (llm.Provider, error) {
 	if model.ProfileID > 0 {
 		// Validate the persisted reference even if a previous provider is cached.
 		current, exists := s.loadProfileConfig(model.ProfileID)
-		if !exists || sideModel(current, model.ProfileID, model.Name).Identity != model.Identity {
+		if exists && sideModel(current, model.ProfileID, model.Name).Identity == model.Identity {
+			p, cfg, ok = s.providerForProfile(model.ProfileID)
+		} else {
+			// Check override-aware cache entries matching this profileID and identity,
+			// still re-validating against the persisted DB profile so edits/deletes reject cleanly.
+			var matchedOv *db.OpenRouterOverride
+			s.provCacheMu.Lock()
+			for k, e := range s.provByOverride {
+				if k.profileID == model.ProfileID && e != nil && sideModel(e.cfg, model.ProfileID, model.Name).Identity == model.Identity {
+					matchedOv = e.ov
+					break
+				}
+			}
+			s.provCacheMu.Unlock()
+			if matchedOv != nil {
+				reloaded, rexists := s.loadProfileConfigWithOverride(model.ProfileID, matchedOv)
+				if rexists && sideModel(reloaded, model.ProfileID, model.Name).Identity == model.Identity {
+					p, cfg, ok = s.providerForProfileWithOverride(model.ProfileID, matchedOv)
+				}
+			}
+		}
+		if !ok || p == nil || sideModel(cfg, model.ProfileID, model.Name).Identity != model.Identity {
 			return nil, locale.NewError("Model configuration was deleted or changed; run the main agent to refresh context")
 		}
-		p, cfg, ok = s.providerForProfile(model.ProfileID)
-	} else {
-		s.cfgMu.Lock()
-		p, cfg, ok = s.llmDirect, s.llmCfg, s.llmOn
-		s.cfgMu.Unlock()
+		return p, nil
 	}
-	if !ok || p == nil || sideModel(cfg, model.ProfileID, model.Name).Identity != model.Identity {
-		return nil, locale.NewError("Model configuration was deleted or changed; run the main agent to refresh context")
+	s.cfgMu.Lock()
+	p, cfg, ok = s.llmDirect, s.llmCfg, s.llmOn
+	s.cfgMu.Unlock()
+	if ok && p != nil && sideModel(cfg, model.ProfileID, model.Name).Identity == model.Identity {
+		return p, nil
 	}
-	return p, nil
+	var matchedOv *db.OpenRouterOverride
+	s.provCacheMu.Lock()
+	for k, e := range s.provByOverride {
+		if k.profileID == 0 && e != nil && sideModel(e.cfg, 0, model.Name).Identity == model.Identity {
+			matchedOv = e.ov
+			break
+		}
+	}
+	s.provCacheMu.Unlock()
+	if matchedOv != nil && ok {
+		if ovCfg, applied := applyOpenRouterOverride(cfg, matchedOv); applied && sideModel(ovCfg, 0, model.Name).Identity == model.Identity {
+			gp, gcfg, gok := s.globalProviderWithOverride(matchedOv)
+			if gok && gp != nil && sideModel(gcfg, 0, model.Name).Identity == model.Identity {
+				return gp, nil
+			}
+		}
+	}
+	return nil, locale.NewError("Model configuration was deleted or changed; run the main agent to refresh context")
 }
 
 func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string) (sidequestion.Parent, bool) {
@@ -363,7 +454,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		}
 		var meta any
 		if snap != nil {
-			_, modelErr := s.sideProvider(snap.Model)
+			_, modelErr := s.sideProviderForParent(p, snap.Model)
 			reason := ""
 			if modelErr != nil {
 				reason = locale.ErrorMessage(responseLanguage(w), modelErr)
@@ -412,7 +503,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, 409, locale.Text(responseLanguage(w), "No context snapshot is available; run the main agent first"))
 		return
 	}
-	provider, err := s.sideProvider(snap.Model)
+	provider, err := s.sideProviderForParent(p, snap.Model)
 	if err != nil {
 		writeError(w, 409, err)
 		return

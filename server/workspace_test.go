@@ -2,8 +2,10 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/aozerbe/latticeops/agent"
 	"github.com/aozerbe/latticeops/db"
 	"github.com/aozerbe/latticeops/internal/dbtest"
 )
@@ -495,5 +499,288 @@ func TestAutoWorkspaceTaskDirForUnexecutedTasks(t *testing.T) {
 		strings.NewReader(`{"agent_key":"auto","workspace_path":"tasks/999999999"}`)))
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for nonexistent task workspace_path, got %d (%s)", badRec.Code, badRec.Body.String())
+	}
+}
+
+func TestResolveTaskSourceDirAndMasterStaging(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{m: &Manager{dir: dir}}
+
+	// 1. Absolute path inside workspace root is safely normalized to workspace-relative.
+	insideAbs := filepath.Join(dir, "master", "43", "doomv4_leviathan")
+	if err := os.MkdirAll(insideAbs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	crackme := filepath.Join(insideAbs, "DoomV4.exe")
+	if err := os.WriteFile(crackme, []byte("MZ\x90\x00test-pe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.resolveTaskSourceDir(insideAbs)
+	if err != nil {
+		t.Fatalf("resolveTaskSourceDir(insideAbs) unexpected err: %v", err)
+	}
+	if got != "master/43/doomv4_leviathan" {
+		t.Fatalf("resolveTaskSourceDir(insideAbs)=%q, want master/43/doomv4_leviathan", got)
+	}
+
+	// 2. Absolute path outside workspace root must still be rejected.
+	outsideAbs := filepath.Join(t.TempDir(), "outside")
+	if _, err := s.resolveTaskSourceDir(outsideAbs); !errors.Is(err, db.ErrSourceDirInvalid) {
+		t.Fatalf("resolveTaskSourceDir(outsideAbs) err=%v, want ErrSourceDirInvalid", err)
+	}
+
+	// 3. Master Agent staging: when Master unpacked into master/43/doomv4_leviathan
+	// and passed relative source_dir="doomv4_leviathan", stageMasterTaskSourceDir copies
+	// the files into <dataDir>/doomv4_leviathan so workers & Workspace UI see them immediately.
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{SessionID: "master-43"})
+	staged := s.stageMasterTaskSourceDir(ctx, "doomv4_leviathan")
+	if staged != "doomv4_leviathan" {
+		t.Fatalf("stageMasterTaskSourceDir=%q, want doomv4_leviathan", staged)
+	}
+	stagedFile := filepath.Join(dir, "doomv4_leviathan", "DoomV4.exe")
+	raw, err := os.ReadFile(stagedFile)
+	if err != nil || string(raw) != "MZ\x90\x00test-pe" {
+		t.Fatalf("expected crackme staged to %s, got data=%q err=%v", stagedFile, string(raw), err)
+	}
+}
+
+func TestTaskWorkspaceExposesBothSourceDirAndRunArtifacts(t *testing.T) {
+	s, m := newWorkspaceTestServer(t)
+
+	srcRel := "workspaces/crackme-re"
+	srcAbs := filepath.Join(m.dir, filepath.FromSlash(srcRel))
+	if err := os.MkdirAll(srcAbs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcAbs, "crackme.bin"), makeFakeELF64Header(4096, 0x401000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := m.CreateTaskWithOptions("Crackme RE", "Keygen crackme.bin", db.TaskCreateOptions{
+		TaskKind:  db.TaskKindReverseEngineering,
+		SourceDir: srcRel,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{DeleteFiles: true}) })
+
+	// Worker writes analysis files into tasks/<id>/i99/analysis.txt.
+	workerDir := filepath.Join(m.dir, "tasks", task.ID, "i99")
+	if err := os.MkdirAll(workerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workerDir, "strings.txt"), []byte("DOOM4{test}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/workspace", nil)
+	req.SetPathValue("id", task.ID)
+	rec := httptest.NewRecorder()
+	s.taskWorkspace(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("taskWorkspace status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		TaskID           string    `json:"task_id"`
+		WorkspaceRoot    string    `json:"workspace_root"`
+		SourceDir        string    `json:"source_dir"`
+		ArtifactsDir     string    `json:"artifacts_dir"`
+		Entries          []wsEntry `json:"entries"`
+		ArtifactsEntries []wsEntry `json:"artifacts_entries"`
+		Stats            wsStats   `json:"stats"`
+		ArtifactsStats   wsStats   `json:"artifacts_stats"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode taskWorkspace: %v", err)
+	}
+	if resp.WorkspaceRoot != srcRel || resp.SourceDir != srcRel {
+		t.Fatalf("unexpected source root: %+v", resp)
+	}
+	if resp.ArtifactsDir != "tasks/"+task.ID {
+		t.Fatalf("ArtifactsDir=%q, want tasks/%s", resp.ArtifactsDir, task.ID)
+	}
+	if resp.Stats.FileCount != 1 || len(resp.Entries) != 1 || resp.Entries[0].Name != "crackme.bin" {
+		t.Fatalf("expected crackme.bin in source entries, got entries=%+v stats=%+v", resp.Entries, resp.Stats)
+	}
+	if resp.ArtifactsStats.FileCount != 1 || len(resp.ArtifactsEntries) != 1 || resp.ArtifactsEntries[0].Name != "i99" {
+		t.Fatalf("expected i99 in artifacts entries, got entries=%+v stats=%+v", resp.ArtifactsEntries, resp.ArtifactsStats)
+	}
+}
+
+func TestWorkspaceEndpointsAvoidBulkFileReadsAndStayFast(t *testing.T) {
+	s, m := newWorkspaceTestServer(t)
+
+	srcRel := "workspaces/huge-tree"
+	srcAbs := filepath.Join(m.dir, filepath.FromSlash(srcRel))
+	const dirCount = 85
+	const filesPerDir = 100 // 8,500 files total, exceeding workspaceStatsEntryCap (5,000)
+	nulPayload := []byte{0x00, 0x01, 0x02, 'b', 'i', 'n'}
+	for d := 0; d < dirCount; d++ {
+		sub := filepath.Join(srcAbs, "dir_"+strconv.Itoa(d))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for f := 0; f < filesPerDir; f++ {
+			name := filepath.Join(sub, "item_"+strconv.Itoa(f)+".txt")
+			if err := os.WriteFile(name, nulPayload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	task, err := m.CreateTaskWithOptions("Large workspace", "Verify fast stats without bulk file opens", db.TaskCreateOptions{
+		SourceDir: srcRel,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{DeleteFiles: true}) })
+
+	start := time.Now()
+	twReq := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/workspace", nil)
+	twReq.SetPathValue("id", task.ID)
+	twRec := httptest.NewRecorder()
+	s.taskWorkspace(twRec, twReq)
+	twElapsed := time.Since(start)
+	if twRec.Code != http.StatusOK {
+		t.Fatalf("taskWorkspace status=%d body=%s", twRec.Code, twRec.Body.String())
+	}
+	var twResp struct {
+		Entries []wsEntry `json:"entries"`
+		Stats   wsStats   `json:"stats"`
+	}
+	if err := json.Unmarshal(twRec.Body.Bytes(), &twResp); err != nil {
+		t.Fatalf("decode taskWorkspace: %v", err)
+	}
+	if twResp.Stats.FileCount != workspaceStatsEntryCap {
+		t.Fatalf("expected capped FileCount=%d, got %d", workspaceStatsEntryCap, twResp.Stats.FileCount)
+	}
+	if twResp.Stats.BinaryCount != 0 {
+		t.Fatalf("workspacePathStats must not open/read .txt file contents for binary probing, got BinaryCount=%d", twResp.Stats.BinaryCount)
+	}
+	if twElapsed > 2*time.Second {
+		t.Fatalf("taskWorkspace took %v on 8,500 files; expected fast metadata", twElapsed)
+	}
+
+	startCtx := time.Now()
+	ctxRec := httptest.NewRecorder()
+	s.wsContext(ctxRec, httptest.NewRequest(http.MethodGet, "/api/workspace/context?path="+srcRel, nil))
+	ctxElapsed := time.Since(startCtx)
+	if ctxRec.Code != http.StatusOK {
+		t.Fatalf("wsContext status=%d body=%s", ctxRec.Code, ctxRec.Body.String())
+	}
+	var ctxResp struct {
+		Stats wsStats `json:"stats"`
+	}
+	if err := json.Unmarshal(ctxRec.Body.Bytes(), &ctxResp); err != nil {
+		t.Fatalf("decode wsContext: %v", err)
+	}
+	if ctxResp.Stats.FileCount != workspaceStatsEntryCap || ctxResp.Stats.BinaryCount != 0 {
+		t.Fatalf("unexpected wsContext stats on 8,500 .txt files: %+v", ctxResp.Stats)
+	}
+	if ctxElapsed > 2*time.Second {
+		t.Fatalf("wsContext took %v on 8,500 files; expected fast metadata", ctxElapsed)
+	}
+
+	// Single-file wsRead still inspects content/4KiB header and detects the NUL-byte .txt file as binary.
+	readRec := httptest.NewRecorder()
+	s.wsRead(readRec, httptest.NewRequest(http.MethodGet, "/api/workspace/read?path="+srcRel+"/dir_0/item_0.txt", nil))
+	if readRec.Code != http.StatusOK {
+		t.Fatalf("wsRead status=%d body=%s", readRec.Code, readRec.Body.String())
+	}
+	var readResp map[string]any
+	if err := json.Unmarshal(readRec.Body.Bytes(), &readResp); err != nil {
+		t.Fatal(err)
+	}
+	if readResp["binary"] != true {
+		t.Fatalf("wsRead must still detect NUL-byte file as binary: %#v", readResp)
+	}
+}
+
+func TestWorkspacePathStatsAvoidsFileReadsAndStaysFast(t *testing.T) {
+	t.Parallel()
+	workDir := t.TempDir()
+	s := &Server{m: &Manager{dir: workDir}}
+
+	srcRel := "workspaces/huge-tree-nodb"
+	srcAbs := filepath.Join(workDir, filepath.FromSlash(srcRel))
+	const dirCount = 85
+	const filesPerDir = 100 // 8,500 files total
+	nulPayload := []byte{0x00, 0x01, 0x02, 'b', 'i', 'n'}
+	for d := 0; d < dirCount; d++ {
+		sub := filepath.Join(srcAbs, "dir_"+strconv.Itoa(d))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for f := 0; f < filesPerDir; f++ {
+			name := filepath.Join(sub, "item_"+strconv.Itoa(f)+".txt")
+			if err := os.WriteFile(name, nulPayload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	start := time.Now()
+	stats := workspacePathStats(srcAbs)
+	elapsed := time.Since(start)
+	if stats.FileCount != workspaceStatsEntryCap {
+		t.Fatalf("expected capped FileCount=%d, got %d", workspaceStatsEntryCap, stats.FileCount)
+	}
+	if stats.BinaryCount != 0 {
+		t.Fatalf("workspacePathStats must not read .txt file contents, got BinaryCount=%d", stats.BinaryCount)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("workspacePathStats took %v on 8,500 files", elapsed)
+	}
+
+	// Verify wsContext and taskWorkspace (with no PG manager) also stay fast and avoid reading files.
+	task := &Task{ID: "42", SourceDir: srcRel}
+	s.m.tasks = map[string]*Task{"42": task}
+
+	twReq := httptest.NewRequest(http.MethodGet, "/api/tasks/42/workspace", nil)
+	twReq.SetPathValue("id", "42")
+	twRec := httptest.NewRecorder()
+	s.taskWorkspace(twRec, twReq)
+	if twRec.Code != http.StatusOK {
+		t.Fatalf("taskWorkspace status=%d body=%s", twRec.Code, twRec.Body.String())
+	}
+	var twResp struct {
+		Stats wsStats `json:"stats"`
+	}
+	if err := json.Unmarshal(twRec.Body.Bytes(), &twResp); err != nil {
+		t.Fatal(err)
+	}
+	if twResp.Stats.FileCount != workspaceStatsEntryCap || twResp.Stats.BinaryCount != 0 {
+		t.Fatalf("unexpected taskWorkspace stats: %+v", twResp.Stats)
+	}
+
+	ctxRec := httptest.NewRecorder()
+	s.wsContext(ctxRec, httptest.NewRequest(http.MethodGet, "/api/workspace/context?path="+srcRel, nil))
+	if ctxRec.Code != http.StatusOK {
+		t.Fatalf("wsContext status=%d body=%s", ctxRec.Code, ctxRec.Body.String())
+	}
+	var ctxResp struct {
+		Stats wsStats `json:"stats"`
+	}
+	if err := json.Unmarshal(ctxRec.Body.Bytes(), &ctxResp); err != nil {
+		t.Fatal(err)
+	}
+	if ctxResp.Stats.FileCount != workspaceStatsEntryCap || ctxResp.Stats.BinaryCount != 0 {
+		t.Fatalf("unexpected wsContext stats: %+v", ctxResp.Stats)
+	}
+
+	// Single-file wsRead still reads the 4 KiB header and flags the NUL-byte .txt file as binary.
+	readRec := httptest.NewRecorder()
+	s.wsRead(readRec, httptest.NewRequest(http.MethodGet, "/api/workspace/read?path="+srcRel+"/dir_0/item_0.txt", nil))
+	if readRec.Code != http.StatusOK {
+		t.Fatalf("wsRead status=%d body=%s", readRec.Code, readRec.Body.String())
+	}
+	var readResp map[string]any
+	if err := json.Unmarshal(readRec.Body.Bytes(), &readResp); err != nil {
+		t.Fatal(err)
+	}
+	if readResp["binary"] != true {
+		t.Fatalf("wsRead must still detect NUL-byte file as binary: %#v", readResp)
 	}
 }

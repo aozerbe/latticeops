@@ -1,5 +1,5 @@
 "use client";
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 
 import { type StoreApi, useStore } from "zustand";
 
@@ -11,8 +11,6 @@ import {
   SIDEBAR_COLLAPSIBLE_VALUES,
   SIDEBAR_VARIANT_VALUES,
 } from "@/lib/preferences/layout";
-import { THEME_MODE_VALUES, THEME_PRESET_VALUES } from "@/lib/preferences/theme";
-import { applyThemeMode, subscribeToSystemTheme } from "@/lib/preferences/theme-utils";
 
 import { createPreferencesStore, type PreferencesState } from "./preferences-store";
 
@@ -34,13 +32,7 @@ function filterDefinedDomState(domState: Partial<PreferencesState>): Partial<Pre
 function readDomState(): Partial<PreferencesState> {
   const root = document.documentElement;
 
-  const themeModeAttr = getSafeValue(root.getAttribute("data-theme-mode"), THEME_MODE_VALUES);
-  const resolvedMode = root.classList.contains("dark") ? "dark" : "light";
-
   return filterDefinedDomState({
-    themeMode: themeModeAttr ?? resolvedMode,
-    resolvedThemeMode: resolvedMode,
-    themePreset: getSafeValue(root.getAttribute("data-theme-preset"), THEME_PRESET_VALUES),
     font: getSafeValue(root.getAttribute("data-font"), FONT_VALUES),
     contentLayout: getSafeValue(root.getAttribute("data-content-layout"), CONTENT_LAYOUT_VALUES),
     navbarStyle: getSafeValue(root.getAttribute("data-navbar-style"), NAVBAR_STYLE_VALUES),
@@ -51,15 +43,11 @@ function readDomState(): Partial<PreferencesState> {
 
 export const PreferencesStoreProvider = ({
   children,
-  themeMode,
-  themePreset,
   font,
   contentLayout,
   navbarStyle,
 }: {
   children: React.ReactNode;
-  themeMode: PreferencesState["themeMode"];
-  themePreset: PreferencesState["themePreset"];
   font: PreferencesState["font"];
   contentLayout: PreferencesState["contentLayout"];
   navbarStyle: PreferencesState["navbarStyle"];
@@ -69,54 +57,23 @@ export const PreferencesStoreProvider = ({
 
   const [store] = useState<StoreApi<PreferencesState>>(() =>
     createPreferencesStore({
-      themeMode,
-      themePreset,
       font,
       contentLayout,
       navbarStyle,
     }),
   );
 
-  const domSnapshotRef = useRef<Partial<PreferencesState> | null>(null);
-
   useEffect(() => {
-    const domState = readDomState();
-    domSnapshotRef.current = domState;
+    const root = document.documentElement;
+    root.classList.add("dark");
+    root.style.colorScheme = "dark";
 
+    const domState = readDomState();
     store.setState((prev) => ({
       ...prev,
       ...domState,
       isSynced: true,
     }));
-  }, [store]);
-
-  useEffect(() => {
-    let unsubscribeMedia: (() => void) | undefined;
-
-    const applyFromMode = (mode: PreferencesState["themeMode"]) => {
-      unsubscribeMedia?.();
-      const resolved = applyThemeMode(mode);
-      store.setState((prev) => ({ ...prev, resolvedThemeMode: resolved }));
-
-      if (mode === "system") {
-        unsubscribeMedia = subscribeToSystemTheme(() => {
-          const next = applyThemeMode("system");
-          store.setState((prev) => ({ ...prev, resolvedThemeMode: next }));
-        });
-      }
-    };
-
-    const startMode = domSnapshotRef.current?.themeMode ?? store.getState().themeMode;
-    applyFromMode(startMode);
-
-    const unsubscribeStore = store.subscribe((s, p) => {
-      if (s.themeMode !== p.themeMode) applyFromMode(s.themeMode);
-    });
-
-    return () => {
-      unsubscribeMedia?.();
-      unsubscribeStore();
-    };
   }, [store]);
 
   return <PreferencesStoreContext.Provider value={store}>{children}</PreferencesStoreContext.Provider>;

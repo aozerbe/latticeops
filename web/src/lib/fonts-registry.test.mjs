@@ -8,9 +8,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fontsDir = path.join(here, "fonts");
 
-test("preference defaults use dark mode and Inter font with default preset", () => {
-  assert.equal(PREFERENCE_DEFAULTS.theme_mode, "dark");
-  assert.equal(PREFERENCE_DEFAULTS.theme_preset, "default");
+test("preference defaults use Inter font", () => {
   assert.equal(PREFERENCE_DEFAULTS.font, "inter");
 });
 

@@ -158,7 +158,10 @@ export function FindingsTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     let active = true;
+    let inFlight = false;
     const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .findings(taskId)
         .then((fs) => {
@@ -166,13 +169,23 @@ export function FindingsTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           // Keep the last successful snapshot during transient refresh failures.
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
     load();
-    const t = setInterval(load, 3000);
+    const t = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 3000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       active = false;
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId]);
 

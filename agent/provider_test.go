@@ -126,3 +126,63 @@ func TestOpenCodeSDKVersionOverrideAndClearDiagnostics(t *testing.T) {
 		t.Fatalf("expected env SDK version override to pass, got %v", err)
 	}
 }
+
+func TestOpenRouterConfigForwardedThroughNewProvider(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	original := http.DefaultTransport
+	tr := original.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	http.DefaultTransport = tr
+	t.Cleanup(func() { http.DefaultTransport = original; tr.CloseIdleConnections() })
+
+	maxTok := 1500
+	excl := true
+	zdr := true
+	maxPrompt := 0.00001
+	cfg := ConfigFrom("openai", "deepseek/deepseek-chat", "https://openrouter.ai/api/v1", "sk-or-test", "")
+	cfg.ReasoningEffort = "medium"
+	cfg.ReasoningMaxTokens = &maxTok
+	cfg.ReasoningExclude = &excl
+	cfg.ProviderModels = []string{"qwen/qwen3-coder"}
+	cfg.Transforms = []string{"middle-out"}
+	cfg.ProviderRouting = &llm.ProviderRouting{
+		Ignore:         []string{"BadProvider"},
+		DataCollection: "deny",
+		ZDR:            &zdr,
+		Quantizations:  []string{"fp8"},
+		MaxPrice:       &llm.ProviderMaxPrice{Prompt: &maxPrompt},
+	}
+
+	p, err := cfg.NewProvider()
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	if _, _, _, err := p.Complete(t.Context(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("ping")}}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+
+	if models, ok := gotBody["models"].([]any); !ok || len(models) != 1 || models[0] != "qwen/qwen3-coder" {
+		t.Fatalf("expected models=[qwen/qwen3-coder], got %v", gotBody["models"])
+	}
+	if transforms, ok := gotBody["transforms"].([]any); !ok || len(transforms) != 1 || transforms[0] != "middle-out" {
+		t.Fatalf("expected transforms=[middle-out], got %v", gotBody["transforms"])
+	}
+	if reasoning, ok := gotBody["reasoning"].(map[string]any); !ok || reasoning["effort"] != "medium" || reasoning["max_tokens"] != float64(1500) || reasoning["exclude"] != true {
+		t.Fatalf("unexpected reasoning object: %v", gotBody["reasoning"])
+	}
+	if prov, ok := gotBody["provider"].(map[string]any); !ok || prov["data_collection"] != "deny" || prov["zdr"] != true {
+		t.Fatalf("unexpected provider routing: %v", gotBody["provider"])
+	}
+}

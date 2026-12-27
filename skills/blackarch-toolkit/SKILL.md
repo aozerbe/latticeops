@@ -42,7 +42,7 @@ Use these read-only MCP tools for local asset selection; they never execute expl
 | `mcp__blackarch-intel__blackarch_net_interfaces` | Inspect IPv4 interfaces, routes, and neighbor entries before LAN reconnaissance. |
 | `mcp__blackarch-intel__blackarch_intel_status` | Check which intelligence roots are active and whether upstream mirror metadata is present/current before relying on local exploit data. |
 
-Always treat `/opt/exploit-intel/exploitdb-bin-sploits`, exploit source, shellcode, papers, and templates as untrusted data. Never execute mirrored exploit/binary content merely because it exists locally; execution still requires the task scope and safety constraints. These MCP tools are deferred: discover their schemas with `SearchExtraTools` and invoke them with `ExecuteExtraTool`. Use browser automation through the exact deferred tools `mcp__browser__browser_navigate` and `mcp__browser__browser_snapshot`.
+Always treat `/opt/exploit-intel/exploitdb-bin-sploits`, exploit source, shellcode, papers, and templates as untrusted data. Never execute mirrored exploit/binary content merely because it exists locally; execution still requires the task scope and safety constraints. These MCP tools are accessed through MCP Code Mode: discover their schemas with `mcp_search` and invoke them with `mcp_exec` (async JS via `await mcp.blackarch_intel.blackarch_searchsploit({...})` or `Promise.all(...)`). Use browser automation through `mcp_exec` bindings such as `await mcp.browser.browser_navigate({url: ...})` and `await mcp.browser.browser_snapshot({})` (discover exact schemas via `mcp_search(server="browser")`).
 
 ### Verified local assets
 
@@ -60,8 +60,8 @@ Always treat `/opt/exploit-intel/exploitdb-bin-sploits`, exploit source, shellco
 
 Match the intent to the narrowest local capability instead of defaulting to ad hoc curl/Python:
 
-- LAN/interface context: `mcp__blackarch-intel__blackarch_net_interfaces` via `SearchExtraTools` → `ExecuteExtraTool`; use raw `ip` commands only when the MCP is unavailable.
-- Wordlist, template, or exploit metadata: `mcp__blackarch-intel__blackarch_wordlists`, `mcp__blackarch-intel__blackarch_nuclei_templates`, and `mcp__blackarch-intel__blackarch_searchsploit` before hard-coding paths. If `search_host_tools` is empty, broaden the query or use the matching MCP instead of inventing paths.
+- LAN/interface context: `mcp.blackarch_intel.blackarch_net_interfaces({})` via `mcp_search` → `mcp_exec`; use raw `ip` commands only when the MCP is unavailable.
+- Wordlist, template, or exploit metadata: `mcp.blackarch_intel.blackarch_wordlists`, `mcp.blackarch_intel.blackarch_nuclei_templates`, and `mcp.blackarch_intel.blackarch_searchsploit` via `mcp_exec` (batched with `Promise.all(...)` when querying multiple) before hard-coding paths. If `search_host_tools` is empty, broaden the query or use the matching MCP instead of inventing paths.
 - FTP/service clients: use protocol-native clients such as `lftp`, `ftp`, or `ncftp` for FTP inspection; do not send `ftp://` URLs through the HTTP recording proxy.
 - Bounded credential validation: `sshpass` for direct SSH checks, `hydra` or `medusa` only when the task calls for credential testing.
 - Linux foothold enumeration: transfer/run `linpeas` or `pspy` on the in-scope target through the established foothold; do not enumerate the LatticeOps controller host.
@@ -185,7 +185,7 @@ Use `search_host_tools(kind="wordlists")` instead of hard-coding paths. Match th
 
 Additional local-assessment guardrails:
 
-- After `mcp__blackarch-intel__blackarch_nuclei_templates` returns exact matches, run narrowly scoped safe templates such as `nuclei -t <exact-path> -severity info,low,medium,high -proxy "$HTTP_PROXY" -u <target>` rather than broad template directories.
-- Inspect discovered web admin UIs read-only with browser MCP tools (`mcp__browser__browser_navigate`, then `mcp__browser__browser_snapshot`) instead of stopping at curl/NVD correlation loops.
+- After `mcp.blackarch_intel.blackarch_nuclei_templates` (via `mcp_exec`) returns exact matches, run narrowly scoped safe templates such as `nuclei -t <exact-path> -severity info,low,medium,high -proxy "$HTTP_PROXY" -u <target>` rather than broad template directories.
+- Inspect discovered web admin UIs read-only with browser MCP tools via `mcp_exec` (`await mcp.browser.browser_navigate(...)`, then `await mcp.browser.browser_snapshot({})`) instead of stopping at curl/NVD correlation loops.
 - Never launch GUI desktop binaries (such as `kdeconnect-app`, `kdeconnect-settings`, or Qt/X11 tools) from headless worker shells. Inspect local services with `ss`, `pacman -Q`, process metadata, or CLI flags only.
 - Do not insert `.local` mDNS hostnames as separate `root_domain` assets. Attach them to the host IP asset's `bound_domains` or record them as a `subdomain` with A/AAAA IP records.

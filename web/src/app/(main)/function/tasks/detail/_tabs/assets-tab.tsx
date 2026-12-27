@@ -430,9 +430,12 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
     let active = true;
+    let inFlight = false;
     const dsl = query.trim();
     const request = ++assetsRequestRef.current;
-    const load = async () => {
+    const load = async (isPoll = false) => {
+      if (isPoll && inFlight) return;
+      inFlight = true;
       setLoading(true);
       try {
         // The search always stays within this task's assets: taskAssets and
@@ -459,6 +462,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           toast.error(swt("interface.m0505", { p0: message }));
         }
       } finally {
+        inFlight = false;
         if (active && assetsRequestRef.current === request) {
           setLoading(false);
           setLoaded(true);
@@ -466,12 +470,19 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       }
     };
     // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
-    const debounce = setTimeout(() => void load(), dsl ? 400 : 0);
-    const timer = setInterval(() => void load(), 10_000);
+    const debounce = setTimeout(() => void load(false), dsl ? 400 : 0);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") void load(true);
+    }, 10_000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void load(true);
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       active = false;
       clearTimeout(debounce);
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [page, query, refreshKey, size, tab, taskId]);
 

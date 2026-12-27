@@ -60,4 +60,31 @@ func TestFilterAPICatalogMultiTokenAndSchemaMatching(t *testing.T) {
 	if strings.TrimSpace(createEp.ResponseSummary) == "" {
 		t.Fatal("POST /api/tasks missing response_summary metadata")
 	}
+
+	// OpenRouter & override catalog checks.
+	expectedSubstrings := map[string]string{
+		"PUT /api/agents/{key}/config":       "openrouter_override",
+		"PUT /api/tasks/{id}/llm":            "openrouter_override",
+		"POST /api/llm/profiles/active":      "unbind_agents",
+		"POST /api/llm/test":                 "provider_models",
+		"POST /api/llm/openrouter/key-info":  "credits",
+		"GET /api/conversations/{id}/context": "effective_llm",
+	}
+	for target, substr := range expectedSubstrings {
+		parts := strings.SplitN(target, " ", 2)
+		var found *APIEndpointSpec
+		for i := range MasterAPICatalog {
+			if MasterAPICatalog[i].Method == parts[0] && MasterAPICatalog[i].Path == parts[1] {
+				found = &MasterAPICatalog[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("missing catalog entry %s", target)
+		}
+		raw, _ := json.Marshal(found)
+		if !strings.Contains(string(raw), substr) {
+			t.Fatalf("catalog entry %s missing %q: %s", target, substr, string(raw))
+		}
+	}
 }

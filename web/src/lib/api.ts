@@ -28,6 +28,7 @@ import type {
   BatchCategoryItem,
   BatchControlItem,
   ChatAttachment,
+  ChatContextView,
   CommandRecord,
   Company,
   CompanyScopeMutation,
@@ -65,6 +66,7 @@ import type {
   LLMModelDetail,
   LLMPoolStatus,
   LLMProfile,
+  LLMProviderRouting,
   LLMRecordDetail,
   LLMRecordItem,
   LLMRetryOverride,
@@ -83,6 +85,9 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  OpenRouterEndpoint,
+  OpenRouterKeyInfo,
+  OpenRouterOverride,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
@@ -294,6 +299,7 @@ export const api = {
     scannersAllowed?: boolean;
     reviewPolicy?: string;
     llmProfileIds?: number[];
+    openrouterOverride?: OpenRouterOverride | null;
     sourceTaskIds?: string[];
     companyIds?: number[];
     timeoutSeconds?: number;
@@ -315,6 +321,7 @@ export const api = {
       ...(input.scannersAllowed !== undefined ? { scanners_allowed: input.scannersAllowed } : {}),
       ...(input.reviewPolicy ? { review_policy: input.reviewPolicy } : {}),
       llm_profile_ids: input.llmProfileIds ?? [],
+      ...(input.openrouterOverride ? { openrouter_override: input.openrouterOverride } : {}),
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
@@ -347,17 +354,24 @@ export const api = {
     input: Partial<Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">>,
   ) => patch<TaskTemplate>(`/task-templates/${id}`, input),
   deleteTaskTemplate: (id: number) => del<{ deleted: number }>(`/task-templates/${id}`),
-  updateTaskLLMProfiles: (id: string, llmProfileIds: number[], activeLLMProfileId?: number) =>
+  updateTaskLLMProfiles: (
+    id: string,
+    llmProfileIds: number[],
+    activeLLMProfileId?: number,
+    openrouterOverride?: OpenRouterOverride | null,
+  ) =>
     put<{
       id: string;
       llm_profile_ids: number[];
       active_llm_profile_id?: number;
+      openrouter_override?: OpenRouterOverride | null;
       llm_failover_state: string;
       reopened_intents: number;
       switch_event?: Activity;
     }>(`/tasks/${id}/llm`, {
       llm_profile_ids: llmProfileIds,
       active_llm_profile_id: activeLLMProfileId ?? null,
+      ...(openrouterOverride !== undefined ? { openrouter_override: openrouterOverride } : {}),
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
@@ -502,9 +516,12 @@ export const api = {
       task_id: r.task_id ?? id,
       workspace_root: r.workspace_root ?? "",
       source_dir: r.source_dir ?? "",
+      artifacts_dir: r.artifacts_dir ?? `tasks/${id}`,
       entries: arr(r.entries),
+      artifacts_entries: r.artifacts_entries ? arr(r.artifacts_entries) : undefined,
       conversations: arr(r.conversations),
       stats: r.stats ?? { file_count: 0, total_bytes: 0, binary_count: 0 },
+      artifacts_stats: r.artifacts_stats ?? undefined,
     })),
   workspaceWrite: (path: string, content: string) =>
     post<{ ok: boolean; path: string }>(`/workspace/write`, { path, content }),
@@ -1025,6 +1042,11 @@ export const api = {
       max_tokens?: number;
       max_tokens_field?: string;
       llm_max_concurrent?: number;
+      provider_routing?: LLMProviderRouting;
+      provider_models?: string[];
+      transforms?: string[];
+      reasoning_max_tokens?: number | null;
+      reasoning_exclude?: boolean | null;
     } = {},
   ) =>
     // reply contains truncated actual model output; an entirely empty response fails the backend test.
@@ -1064,9 +1086,19 @@ export const api = {
     retry?: LLMRetryOverride; // Per-profile retry overrides; zeros inherit global retry policy.
     keep_alive?: string; // Ollama residency such as 30m; empty uses the backend default.
     llm_max_concurrent?: number; // 0 inherits the global cap (Ollama: one request per endpoint).
+    provider_routing?: LLMProviderRouting; // Optional OpenRouter upstream provider routing.
+    provider_models?: string[]; // Optional OpenRouter fallback model slugs.
+    transforms?: string[]; // Optional OpenRouter transforms (e.g. ["middle-out"]).
+    reasoning_max_tokens?: number | null;
+    reasoning_exclude?: boolean | null;
   }) => post<{ id: number }>("/llm/profiles", p),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
-  activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
+  activateLLMProfile: (id: string, opts?: { unbind_agents?: boolean; unbind_agent_keys?: string[] }) =>
+    post<{ ok: boolean; unbound_agents?: number }>("/llm/profiles/active", {
+      id: Number(id),
+      ...(opts?.unbind_agents !== undefined ? { unbind_agents: opts.unbind_agents } : {}),
+      ...(opts?.unbind_agent_keys !== undefined ? { unbind_agent_keys: opts.unbind_agent_keys } : {}),
+    }),
   // Actual rotation order and circuit-breaker state per profile.
   llmPool: () => get<LLMPoolStatus>("/llm/pool"),
   // Clear a breaker to retry on the next call; omitted ID clears all.
@@ -1082,6 +1114,24 @@ export const api = {
       proxy,
       profile_id,
     }),
+  openRouterKeyInfo: (api_key: string, proxy = "", profile_id?: number, base_url = "") =>
+    post<OpenRouterKeyInfo>("/llm/openrouter/key-info", {
+      api_key,
+      proxy,
+      profile_id,
+      ...(base_url ? { base_url } : {}),
+    }),
+  openRouterEndpoints: (model: string, api_key = "", proxy = "", profile_id?: number, base_url = "") =>
+    post<{ ok: boolean; model?: string; endpoints?: OpenRouterEndpoint[]; error?: string }>(
+      "/llm/openrouter/endpoints",
+      {
+        model,
+        api_key,
+        proxy,
+        profile_id,
+        ...(base_url ? { base_url } : {}),
+      },
+    ),
 
   // ---- agents ----
   agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),
@@ -1131,6 +1181,7 @@ export const api = {
   },
   conversationMsgDetail: (id: number, seq: number) =>
     get<{ detail: string }>(`/conversations/${id}/messages/${seq}`).then((r) => r.detail ?? ""),
+  conversationContext: (id: number) => get<ChatContextView>(`/conversations/${id}/context`),
   sendConversationMessage: (id: number, message: string, attachments?: ChatAttachment[]) =>
     post<{ status: string }>(`/conversations/${id}/messages`, { message, attachments }),
   stopConversation: (id: number) => post<{ status: string }>(`/conversations/${id}/stop`, {}),
@@ -1163,6 +1214,7 @@ export const api = {
     key: string,
     patch: {
       llm_profile_id?: number | null; // Number binds a profile, null unbinds to inherited task/global settings, omission preserves.
+      openrouter_override?: OpenRouterOverride | null; // Object sets lightweight OpenRouter override, null clears, omission preserves.
       max_turns?: number;
       run_seconds?: number;
       web_search?: boolean;

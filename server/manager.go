@@ -971,6 +971,9 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 	if strings.TrimSpace(m.dir) != "" && t.ID != "" {
 		_ = os.MkdirAll(filepath.Join(m.dir, "tasks", t.ID), 0o755)
+		if src := strings.TrimSpace(t.SourceDir); src != "" {
+			_ = os.MkdirAll(filepath.Join(m.dir, filepath.FromSlash(src)), 0o755)
+		}
 	}
 	m.mu.Lock()
 	m.tasks[t.ID] = t
@@ -1173,6 +1176,9 @@ func (m *Manager) LoadExisting() []*Task {
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 	if strings.TrimSpace(m.dir) != "" && t.ID != "" {
 		_ = os.MkdirAll(filepath.Join(m.dir, "tasks", t.ID), 0o755)
+		if src := strings.TrimSpace(t.SourceDir); src != "" {
+			_ = os.MkdirAll(filepath.Join(m.dir, filepath.FromSlash(src)), 0o755)
+		}
 	}
 		m.tasks[id] = t
 		loaded = append(loaded, t)

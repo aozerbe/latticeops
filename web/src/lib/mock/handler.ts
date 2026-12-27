@@ -1215,6 +1215,134 @@ export async function mockHandle<T>(method: string, rawPath: string, body?: Body
 function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Record<string, unknown>): unknown {
   const task = q.get("task") ?? undefined;
 
+  if (path === "/health" && m === "GET") {
+    return { ok: true, service: "latticeops", version: "0.2.0" };
+  }
+
+  if (path === "/llm/models" && m === "POST") {
+    const provider = String(b.provider ?? "").toLowerCase();
+    const baseUrl = String(b.base_url ?? "").toLowerCase();
+    if (provider === "openrouter" || baseUrl.includes("openrouter.ai")) {
+      const sample = [
+        {
+          model: "anthropic/claude-sonnet-4.5",
+          name: "anthropic/claude-sonnet-4.5",
+          display_name: "Anthropic: Claude Sonnet 4.5",
+          context_length: 200000,
+          pricing: { prompt: "0.000003", completion: "0.000015" },
+          capabilities: ["tools", "thinking", "vision"],
+        },
+        {
+          model: "openai/gpt-5.4",
+          name: "openai/gpt-5.4",
+          display_name: "OpenAI: GPT-5.4",
+          context_length: 400000,
+          pricing: { prompt: "0.0000025", completion: "0.00001" },
+          capabilities: ["tools", "thinking", "vision"],
+        },
+        {
+          model: "deepseek/deepseek-v3.2",
+          name: "deepseek/deepseek-v3.2",
+          display_name: "DeepSeek: DeepSeek V3.2",
+          context_length: 131072,
+          pricing: { prompt: "0.00000028", completion: "0.00000042" },
+          capabilities: ["tools", "thinking"],
+        },
+        {
+          model: "google/gemini-2.5-pro",
+          name: "google/gemini-2.5-pro",
+          display_name: "Google: Gemini 2.5 Pro",
+          context_length: 1000000,
+          pricing: { prompt: "0.00000125", completion: "0.00001" },
+          capabilities: ["tools", "thinking", "vision"],
+        },
+        {
+          model: "meta-llama/llama-3.3-70b-instruct:free",
+          name: "meta-llama/llama-3.3-70b-instruct:free",
+          display_name: "Meta: Llama 3.3 70B Instruct (free)",
+          context_length: 131072,
+          pricing: { prompt: "0", completion: "0" },
+          is_free: true,
+          capabilities: ["tools"],
+        },
+      ];
+      return { ok: true, models: sample.map((s) => s.model), model_details: sample };
+    }
+    return { ok: true, models: [D.llmConfig.model] };
+  }
+
+  if (path === "/llm/openrouter/key-info" && m === "POST") {
+    const key = String(b.api_key ?? "").trim();
+    if (!key && !b.profile_id) {
+      return { ok: false, error: "API key was not provided" };
+    }
+    return {
+      ok: true,
+      label: "openrouter-demo",
+      usage: 1.25,
+      usage_daily: 0.15,
+      usage_weekly: 0.85,
+      usage_monthly: 1.25,
+      limit: 25,
+      limit_remaining: 23.75,
+      is_free_tier: false,
+      rate_limit: { requests: 200, interval: "10s" },
+      credits: { total_credits: 25, total_usage: 1.25, remaining_credits: 23.75 },
+    };
+  }
+
+  if (path === "/llm/openrouter/endpoints" && m === "POST") {
+    const model = String(b.model ?? "");
+    return {
+      ok: true,
+      model,
+      endpoints: [
+        {
+          provider_name: "Prime Intellect",
+          tag: "prime-intellect",
+          context_length: 131072,
+          quantization: "fp8",
+          pricing: { prompt: "0.00000018", completion: "0.00000054" },
+          supports_tools: true,
+          supported_parameters: ["tools", "reasoning", "max_tokens"],
+          uptime_last_30m: 99.8,
+          latency_last_30m: { p50: 320, p95: 780 },
+          throughput_last_30m: { p50: 74 },
+          zdr: true,
+          data_retention: "zdr",
+        },
+        {
+          provider_name: "Relace",
+          tag: "relace",
+          context_length: 131072,
+          quantization: "bf16",
+          pricing: { prompt: "0.00000025", completion: "0.00000075" },
+          supports_tools: true,
+          supported_parameters: ["tools", "reasoning"],
+          uptime_last_30m: 99.5,
+          latency_last_30m: { p50: 260, p95: 620 },
+          throughput_last_30m: { p50: 92 },
+          zdr: false,
+          data_retention: "allow",
+        },
+        {
+          provider_name: "DeepInfra",
+          tag: "deepinfra",
+          context_length: 131072,
+          quantization: "fp8",
+          pricing: { prompt: "0.0000003", completion: "0.0000009" },
+          supports_tools: true,
+          supported_parameters: ["tools"],
+          uptime_last_30m: 99.9,
+          latency_last_30m: { p50: 210, p95: 500 },
+          throughput_last_30m: { p50: 105 },
+          zdr: true,
+          data_retention: "zdr",
+        },
+      ],
+    };
+  }
+
   if (path === "/chat/mentions" && m === "GET") {
     const kind = q.get("kind") ?? "";
     const query = (q.get("q") ?? "").trim().toLowerCase();
@@ -1714,11 +1842,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       target.active_llm_profile_id = activeID;
       target.llm_failover_state = ids.length ? "ready" : "default";
       target.llm_failover_reason = undefined;
+      if ("openrouter_override" in b) {
+        target.openrouter_override = (b.openrouter_override as Task["openrouter_override"]) ?? null;
+      }
     }
     return {
       id: seg[1],
       llm_profile_ids: ids,
       active_llm_profile_id: activeID,
+      openrouter_override: target?.openrouter_override ?? null,
       llm_failover_state: ids.length ? "ready" : "default",
       reopened_intents: 0,
     };
@@ -2034,17 +2166,21 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const binaryCount = listing.entries.filter(
       (e) => !e.dir && /\.(elf|so|dll|exe|bin|dylib|apk)$/i.test(e.name),
     ).length;
+    const stats = {
+      file_count: listing.entries.filter((e) => !e.dir).length,
+      total_bytes: listing.entries.reduce((acc, e) => acc + (e.dir ? 0 : e.size), 0),
+      binary_count: binaryCount,
+    };
     return {
       task_id: seg[1],
       workspace_root: root,
       source_dir: taskObj?.source_dir ?? "",
+      artifacts_dir: `tasks/${seg[1]}`,
       entries: listing.entries,
+      artifacts_entries: listing.entries,
       conversations: linkedConversations,
-      stats: {
-        file_count: listing.entries.filter((e) => !e.dir).length,
-        total_bytes: listing.entries.reduce((acc, e) => acc + (e.dir ? 0 : e.size), 0),
-        binary_count: binaryCount,
-      },
+      stats,
+      artifacts_stats: stats,
     };
   }
   if (path === "/vpn/status" || path === "/vpn/verify") {
@@ -2721,7 +2857,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { ok: true, latency_ms: 128, model: String(b.model ?? "claude-opus-4-8"), reply: "OK" };
   if (path === "/llm/profiles" && m === "GET") return { profiles: D.llmProfiles };
   if (path === "/llm/profiles" && m === "POST") return { id: Number(b.id) || 3 };
-  if (path === "/llm/profiles/active") return { ok: true };
+  if (path === "/llm/profiles/active") {
+    return {
+      ok: true,
+      unbound_agents: b.unbind_agents ? D.agents.filter((a) => a.builtin && a.llm_profile_id != null).length : 0,
+    };
+  }
   if (path === "/llm/pool" && m === "GET") return D.llmPool;
   if (path === "/llm/pool/reset")
     return { ...D.llmPool, chain: D.llmPool.chain.map((c) => ({ ...c, state: "ok", fails: 0, cooldown_secs: 0 })) };
@@ -2729,7 +2870,36 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { deleted: Number(seg[2]) };
 
   // ── agents ──
-  if (path === "/agents" && m === "GET") return { agents: D.agents };
+  if (path === "/agents" && m === "GET") {
+    const defaultProf = D.llmProfiles.find((p) => p.is_default) ?? D.llmProfiles[0];
+    return {
+      agents: D.agents.map((a) => {
+        const bound =
+          a.llm_profile_id != null ? D.llmProfiles.find((p) => Number(p.id) === a.llm_profile_id) : defaultProf;
+        return {
+          ...a,
+          effective_llm: bound
+            ? {
+                effective_profile_id: Number(bound.id),
+                effective_profile_name: bound.name,
+                effective_model: a.openrouter_override?.model || bound.model,
+                effective_base_url: bound.base_url,
+                effective_provider: bound.format,
+                effective_provider_routing: a.openrouter_override?.provider_routing ?? bound.provider_routing,
+                override_source: a.openrouter_override
+                  ? "agent_override"
+                  : a.llm_profile_id != null
+                    ? "agent_binding"
+                    : "global_profile",
+              }
+            : undefined,
+        };
+      }),
+    };
+  }
+  if (seg[0] === "agents" && seg[2] === "config" && m === "PUT") {
+    return { ok: true, openrouter_override: "openrouter_override" in b ? b.openrouter_override : undefined };
+  }
   if (path === "/agents" && m === "POST")
     return {
       id: "9",
@@ -2761,6 +2931,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       llm_profile_id: 1,
       llm_profile_name: D.llmProfiles[0]?.name ?? "default",
       model: D.llmConfig.model,
+      effective_llm: {
+        effective_profile_id: 1,
+        effective_profile_name: D.llmProfiles[0]?.name ?? "default",
+        effective_model: D.llmConfig.model,
+        effective_provider: D.llmConfig.provider,
+        override_source: "global_profile",
+      },
       tools: [
         "manage_task",
         "latticeops_api",

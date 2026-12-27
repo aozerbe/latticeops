@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -91,6 +92,18 @@ type Config struct {
 	// Retry holds resolved profile -> global -> built-in retry parameters, resolved
 	// by the server. See RetryConfig for layers; zero values use built-in defaults.
 	Retry RetryConfig
+	// ProviderRouting carries optional OpenRouter-style upstream provider routing
+	// preferences (order, only, ignore, sort, partition, allow_fallbacks,
+	// require_parameters, data_collection, zdr, quantizations, max_price) sent as "provider" on OpenAI calls.
+	ProviderRouting *llm.ProviderRouting
+	// ProviderModels sends OpenRouter top-level "models" fallback slugs when non-empty.
+	ProviderModels []string
+	// Transforms sends OpenRouter top-level "transforms" (e.g. ["middle-out"]) when non-empty.
+	Transforms []string
+	// ReasoningMaxTokens and ReasoningExclude configure OpenRouter's native
+	// "reasoning": {"effort", "max_tokens", "exclude"} object.
+	ReasoningMaxTokens *int
+	ReasoningExclude   *bool
 }
 
 // RetryConfig travels with an LLM profile. Attempts have consistent semantics:
@@ -293,6 +306,15 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 	return c
 }
 
+func isOpenRouterBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+}
+
 // isFalsy reports whether an env-var string explicitly requests "off". Empty or
 // unrecognized → false (so an unset var keeps the streaming default).
 func isFalsy(s string) bool {
@@ -375,6 +397,19 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	// Choose the output-limit field name (empty means max_tokens). Its value comes
 	// from agentcore.Options.MaxTokens per round; the provider only chooses the key.
 	lc.MaxTokensField = c.MaxTokensField
+	if c.Format == llm.FormatOpenAI && isOpenRouterBaseURL(c.BaseURL) {
+		lc.ProviderRouting = c.ProviderRouting.Normalized()
+		lc.ProviderModels = append([]string(nil), c.ProviderModels...)
+		lc.Transforms = append([]string(nil), c.Transforms...)
+		if c.ReasoningMaxTokens != nil && *c.ReasoningMaxTokens > 0 {
+			v := *c.ReasoningMaxTokens
+			lc.ReasoningMaxTokens = &v
+		}
+		if c.ReasoningExclude != nil {
+			v := *c.ReasoningExclude
+			lc.ReasoningExclude = &v
+		}
+	}
 	// Pass SDK retry semantics unchanged: counts 0=default/negative=off; interval 0=exponential/positive=fixed.
 	lc.MaxRetries = c.Retry.ConnectAttempts
 	lc.RetryInterval = c.Retry.ConnectInterval

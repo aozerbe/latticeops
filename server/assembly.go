@@ -18,6 +18,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/aozerbe/latticeops/agent"
 	"github.com/aozerbe/latticeops/db"
+	"github.com/aozerbe/latticeops/mcpcodemode"
 	"github.com/aozerbe/latticeops/traffic"
 )
 
@@ -331,13 +332,47 @@ func sanitizeMCPServerNames(servers []*db.MCPServer) map[int64]string {
 	return out
 }
 
-func sanitizeMCPToolFullName(serverName, sanitizedServer, rawFullName string) string {
-	prefix := "mcp__" + serverName + "__"
-	toolPart := rawFullName
-	if strings.HasPrefix(rawFullName, prefix) {
-		toolPart = strings.TrimPrefix(rawFullName, prefix)
+// sanitizeMCPJSNames deterministically maps each enabled MCP server ID to a
+// collision-free JavaScript identifier avoiding mcp root method names.
+func sanitizeMCPJSNames(servers []*db.MCPServer) map[int64]string {
+	enabled := make([]*db.MCPServer, 0, len(servers))
+	for _, m := range servers {
+		if m != nil && m.Enabled {
+			enabled = append(enabled, m)
+		}
 	}
-	return "mcp__" + sanitizedServer + "__" + sanitizeMCPToken(toolPart)
+	sort.Slice(enabled, func(i, j int) bool { return enabled[i].ID < enabled[j].ID })
+	used := map[string]bool{
+		"listServers": true,
+		"search":      true,
+		"describe":    true,
+		"call":        true,
+		"then":        true,
+		"catch":       true,
+		"finally":     true,
+		"toJSON":      true,
+		"constructor": true,
+		"prototype":   true,
+		"__proto__":   true,
+	}
+	out := make(map[int64]string, len(enabled))
+	for _, m := range enabled {
+		base := mcpcodemode.SanitizeJSIdent(m.Name)
+		cand := base
+		if used[cand] {
+			cand = fmt.Sprintf("%s_%d", base, m.ID)
+			for used[cand] {
+				cand += "_"
+			}
+		}
+		used[cand] = true
+		out[m.ID] = cand
+	}
+	return out
+}
+
+func sanitizeMCPToolFullName(serverName, sanitizedServer, rawFullName string) string {
+	return mcpcodemode.CanonicalToolName(serverName, sanitizedServer, rawFullName)
 }
 
 type wrappedMCPTool struct {
@@ -439,13 +474,28 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 			}
 		}
 
-		// --- mcp: connect enabled servers that are directly visible to this agent
-		// OR referenced by a visible skill's mcps field. Directly-visible MCPs are
-		// always global (unlocked from session start). MCPs that are only referenced
-		// by a visible skill remain skill-gated until that skill is invoked.
-		var closers []io.Closer
-		serverTools := map[string][]string{} // canonical server name -> sanitized tool names
-		var allNames, globalNames []string
+		// --- mcp: assemble visible enabled MCP servers using MCP Code Mode
+		// (progressive discovery via mcp_search + sandboxed execution via mcp_exec).
+		// Connections are acquired lazily on first search (if uncached) or tool call
+		// via mcpPool.acquire / connectMCP, rather than spawning every MCP server
+		// upfront or injecting mcp__* schemas into the prompt. ---
+		var (
+			ephemeralMu    sync.Mutex
+			closers        []io.Closer
+			ephemeralCache = map[int64][]mcpcodemode.LiveTool{}
+		)
+		serverTools := map[string][]string{} // canonical server name -> cached canonical tool names
+		serverPrefixes := map[string]string{}
+		serverSpecByName := map[string]mcpcodemode.ServerSpec{}
+		serverByID := map[int64]*db.MCPServer{}
+		var (
+			visibleServers []mcpcodemode.ServerSpec
+			globalPrefixes []string
+			gatedPrefixes  = map[string]string{}
+			gatedTools     = map[string]string{}
+			allNames       []string // non-MCP deferred custom tools only
+			globalNames    []string // non-MCP deferred custom tools only
+		)
 		globalSet := map[string]bool{}
 		pool := mcpPoolForDB(pg)
 		{
@@ -453,6 +503,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 			want := idSet(mcpIDs)
 			all, _ := pg.ListMCP()
 			sanitizedServers := sanitizeMCPServerNames(all)
+			jsServers := sanitizeMCPJSNames(all)
 			for _, m := range all {
 				if !m.Enabled {
 					continue
@@ -462,97 +513,98 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
 				}
-				scope := mcpScopeKey(m, a.Key, ri)
-				var (
-					ts  []actool.CoreTool
-					mu  *sync.Mutex
-					err error
-				)
-				if scope == "" {
-					start := time.Now()
-					cl, cerr := connectMCP(ctx, m)
-					if cerr != nil {
-						pool.RecordDiag(m.ID, cerr, time.Since(start))
-						log.Printf(locale.Text(locale.ServerDefault(), "[mcp] Connection to %s failed: %v"), m.Name, cerr)
-						continue
-					}
-					closers = append(closers, cl)
-					ts, err = cl.Tools(ctx)
-					pool.RecordDiag(m.ID, err, time.Since(start))
-					if err != nil {
-						log.Printf(locale.Text(locale.ServerDefault(), "[mcp] %s tools/list failed: %v"), m.Name, err)
-						continue
-					}
-					if m.Transport != "http" {
-						mu = &sync.Mutex{}
-					}
-				} else {
-					var ent *pooledMCP
-					ent, ts, err = pool.acquire(ctx, m, scope)
-					if err != nil {
-						log.Printf(locale.Text(locale.ServerDefault(), "[mcp] Connection to %s failed: %v"), m.Name, err)
-						continue
-					}
-					if ent.stateful {
-						mu = &ent.callMu
-					}
-				}
 				sanitizedServer := sanitizedServers[m.ID]
 				if sanitizedServer == "" {
 					sanitizedServer = sanitizeMCPToken(m.Name)
 				}
-				seenToolNames := map[string]bool{}
-				for _, t := range ts {
-					toolName := sanitizeMCPToolFullName(m.Name, sanitizedServer, t.Name())
-					if seenToolNames[toolName] {
-						continue
-					}
-					seenToolNames[toolName] = true
-					wrapped := &wrappedMCPTool{CoreTool: t, name: toolName, mu: mu}
-					extra = append(extra, wrapped)
-					allNames = append(allNames, toolName)
-					serverTools[m.Name] = append(serverTools[m.Name], toolName)
-					if mcpGlobalVisible(directVisible, skillGated) || promote[m.Name] {
-						// directly visible (or promoted by an injected toolkit skill)
-						// → available from session start, even if a skill also references it
-						globalNames = append(globalNames, toolName)
-						globalSet[toolName] = true
-					}
-					// skill-only tools stay out of globalNames; unlocked via unlockSkill()
+				jsIdent := jsServers[m.ID]
+				if jsIdent == "" {
+					jsIdent = mcpcodemode.SanitizeJSIdent(m.Name)
 				}
-			}
-		}
-
-		// Shared call-gate: global MCP tools are unlocked from the start; skill-gated
-		// ones are unlocked when their skill loads (or replayed from history — C2).
-		unlock := actool.NewUnlockSet(globalNames...)
-		if reg != nil {
-			for _, sk := range reg.List() {
-				for _, srv := range sk.MCPs {
-					for _, tn := range serverTools[srv] {
-						if !globalSet[tn] {
-							unlock.SetSkillGate(tn, sk.Name)
+				prefix := "mcp__" + sanitizedServer + "__"
+				unlockedByDefault := mcpGlobalVisible(directVisible, skillGated) || promote[m.Name]
+				reqSkill := ""
+				if !unlockedByDefault && reg != nil {
+					for _, sk := range reg.List() {
+						if contains(sk.MCPs, m.Name) {
+							reqSkill = sk.Name
+							break
 						}
 					}
 				}
+				srvSpec := mcpcodemode.ServerSpec{
+					ID:            m.ID,
+					Name:          m.Name,
+					SanitizedName: sanitizedServer,
+					JSIdent:       jsIdent,
+					Transport:     m.Transport,
+					DirectVisible: directVisible || promote[m.Name],
+					SkillGated:    skillGated,
+					RequiredSkill: reqSkill,
+				}
+				detailed, _ := pg.MCPToolsDetailed(m.ID)
+				cachedSpecs := make([]mcpcodemode.ToolSpec, 0, len(detailed))
+				for _, dt := range detailed {
+					tspec := mcpcodemode.BuildToolSpec(srvSpec, dt.Name, dt.Description, dt.Schema, false)
+					cachedSpecs = append(cachedSpecs, tspec)
+					serverTools[m.Name] = append(serverTools[m.Name], tspec.CanonicalName)
+					if !unlockedByDefault && reqSkill != "" {
+						gatedTools[tspec.CanonicalName] = reqSkill
+					}
+				}
+				srvSpec.CachedTools = cachedSpecs
+				visibleServers = append(visibleServers, srvSpec)
+				serverByID[m.ID] = m
+				serverPrefixes[m.Name] = prefix
+				serverSpecByName[m.Name] = srvSpec
+				if unlockedByDefault {
+					globalPrefixes = append(globalPrefixes, prefix)
+				} else if reqSkill != "" {
+					gatedPrefixes[prefix] = reqSkill
+				}
 			}
 		}
-		unlockSkill := newUnlockSkill(reg, serverTools, unlock)
 
-		// Skill meta-tool: on load, unlock the skill's MCPs and reveal their names
-		// (the ones not already in the global block).
+		// Shared call-gate: directly-visible (and promoted toolkit) MCP servers are
+		// unlocked from session start; skill-gated ones stay locked until their skill
+		// loads (or replayed from history — C2).
+		unlock := actool.NewUnlockSet(globalNames...)
+		unlock.AddPrefix(globalPrefixes...)
+		for prefix, sk := range gatedPrefixes {
+			unlock.SetPrefixSkillGate(prefix, sk)
+		}
+		for tn, sk := range gatedTools {
+			unlock.SetSkillGate(tn, sk)
+		}
+		unlockSkill := newUnlockSkillWithPrefixes(reg, serverTools, serverPrefixes, unlock)
+
+		// Skill meta-tool: on load, unlock the skill's MCPs and reveal their Code Mode
+		// namespaces (or any non-MCP deferred tools).
 		if reg != nil {
 			reg.OnInvoke = func(s skill.Skill) string {
 				unlockSkill(s.Name)
+				var unlockedServers []string
+				for _, srv := range s.MCPs {
+					if spec, ok := serverSpecByName[srv]; ok {
+						unlockedServers = append(unlockedServers, fmt.Sprintf("- %s (js: mcp.%s) — now unlocked; use mcp_search(server=%q) and mcp_exec", spec.Name, spec.JSIdent, spec.Name))
+					}
+				}
+				var parts []string
+				if len(unlockedServers) > 0 {
+					parts = append(parts, "<mcp-servers-unlocked>\n"+strings.Join(unlockedServers, "\n")+"\n</mcp-servers-unlocked>")
+				}
 				var reveal []string
 				for _, srv := range s.MCPs {
 					for _, n := range serverTools[srv] {
-						if !globalSet[n] {
+						if !strings.HasPrefix(n, "mcp__") && !globalSet[n] {
 							reveal = append(reveal, n)
 						}
 					}
 				}
-				return actool.RenderDeferredToolsBlock(reveal)
+				if b := actool.RenderDeferredToolsBlock(reveal); b != "" {
+					parts = append(parts, b)
+				}
+				return strings.Join(parts, "\n")
 			}
 			// Attribution for the usage ledger: ToolAugment only gets (ctx, agentKey),
 			// so the run's task/session ids ride in on the ctx (agent.RunInfo). Read it
@@ -561,10 +613,84 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 			extra = append(extra, meterSkillTool(reg.Tool(), pg, reg, a.Key, ri))
 		}
 
+		var mcpBlock string
+		if len(visibleServers) > 0 {
+			acquireFn := func(actx context.Context, srv mcpcodemode.ServerSpec) ([]mcpcodemode.LiveTool, error) {
+				m := serverByID[srv.ID]
+				if m == nil {
+					return nil, fmt.Errorf("unknown MCP server %q", srv.Name)
+				}
+				scope := mcpScopeKey(m, a.Key, ri)
+				if scope == "" {
+					ephemeralMu.Lock()
+					if cached, ok := ephemeralCache[m.ID]; ok {
+						ephemeralMu.Unlock()
+						return cached, nil
+					}
+					ephemeralMu.Unlock()
+
+					start := time.Now()
+					cl, cerr := connectMCP(actx, m)
+					if cerr != nil {
+						pool.RecordDiag(m.ID, cerr, time.Since(start))
+						return nil, cerr
+					}
+					ts, terr := cl.Tools(actx)
+					pool.RecordDiag(m.ID, terr, time.Since(start))
+					if terr != nil {
+						_ = cl.Close()
+						return nil, terr
+					}
+					var mu *sync.Mutex
+					if m.Transport != "http" {
+						mu = &sync.Mutex{}
+					}
+					live := wrapLiveMCPTools(pg, m, srv, ts, mu)
+
+					ephemeralMu.Lock()
+					if cached, ok := ephemeralCache[m.ID]; ok {
+						ephemeralMu.Unlock()
+						_ = cl.Close()
+						return cached, nil
+					}
+					closers = append(closers, cl)
+					ephemeralCache[m.ID] = live
+					ephemeralMu.Unlock()
+
+					if len(srv.CachedTools) == 0 {
+						cacheDiscoveredMCPTools(pg, m.ID, ts)
+					}
+					return live, nil
+				}
+
+				ent, ts, err := pool.acquire(actx, m, scope)
+				if err != nil {
+					return nil, err
+				}
+				var mu *sync.Mutex
+				if ent.stateful {
+					mu = &ent.callMu
+				}
+				if len(srv.CachedTools) == 0 {
+					cacheDiscoveredMCPTools(pg, m.ID, ts)
+				}
+				return wrapLiveMCPTools(pg, m, srv, ts, mu), nil
+			}
+
+			rt := mcpcodemode.NewRuntime(mcpcodemode.Config{
+				Servers:      visibleServers,
+				Unlock:       unlock,
+				Hooks:        agent.ToolHooksFrom(ctx),
+				AcquireTools: acquireFn,
+			})
+			extra = append(extra, rt.SearchTool(), rt.ExecTool())
+			mcpBlock = mcpcodemode.RenderMCPCodeModeBlock(visibleServers, unlock)
+		}
+
 		// host tools (traffic / orchestration / custom) — added to every agent's base;
 		// ToolResolve then keeps them only for agents the tool is bound to. Custom
 		// tools flagged deferred contribute their names to the deferred wiring so
-		// their schema is withheld (SearchExtraTools/ExecuteExtraTool), same as MCP.
+		// their schema is withheld (SearchExtraTools/ExecuteExtraTool).
 		if hostTools != nil {
 			ht, deferredBinds := hostTools(ctx)
 			extra = append(extra, ht...)
@@ -582,14 +708,24 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 		}
 
 		cleanup := func() {
-			for _, c := range closers {
+			ephemeralMu.Lock()
+			toClose := append([]io.Closer(nil), closers...)
+			closers = nil
+			ephemeralCache = map[int64][]mcpcodemode.LiveTool{}
+			ephemeralMu.Unlock()
+			for _, c := range toClose {
 				_ = c.Close()
 			}
 		}
+		var outUnlock *actool.UnlockSet
+		if len(visibleServers) > 0 || len(allNames) > 0 {
+			outUnlock = unlock
+		}
 		def := agent.DeferredInfo{
+			MCPBlock:     mcpBlock,
 			Deferred:     allNames,
 			GlobalNames:  globalNames,
-			Unlock:       unlock,
+			Unlock:       outUnlock,
 			UnlockSkill:  unlockSkill,
 			InjectSkills: injected,
 		}
@@ -642,16 +778,69 @@ func toolkitInjections(reg *skill.Registry, agentKey string, applies bool) ([]ag
 // the deferred tool names of every server its `mcps:` declares to the session's
 // shared UnlockSet. reg nil → no-op.
 func newUnlockSkill(reg *skill.Registry, serverTools map[string][]string, unlock *actool.UnlockSet) func(string) {
+	return newUnlockSkillWithPrefixes(reg, serverTools, nil, unlock)
+}
+
+func newUnlockSkillWithPrefixes(reg *skill.Registry, serverTools map[string][]string, serverPrefixes map[string]string, unlock *actool.UnlockSet) func(string) {
 	return func(skillName string) {
-		if reg == nil {
+		if reg == nil || unlock == nil {
 			return
 		}
 		if s, ok := reg.Get(skillName); ok {
 			for _, srv := range s.MCPs {
+				if p := serverPrefixes[srv]; p != "" {
+					unlock.AddPrefix(p)
+				}
 				unlock.Add(serverTools[srv]...)
 			}
 		}
 	}
+}
+
+func wrapLiveMCPTools(pg *db.DB, m *db.MCPServer, srv mcpcodemode.ServerSpec, ts []actool.CoreTool, mu *sync.Mutex) []mcpcodemode.LiveTool {
+	seen := map[string]bool{}
+	out := make([]mcpcodemode.LiveTool, 0, len(ts))
+	for _, t := range ts {
+		var schemaJSON json.RawMessage
+		if s := t.InputSchema(); len(s) > 0 {
+			if raw, err := json.Marshal(s); err == nil {
+				schemaJSON = raw
+			}
+		}
+		spec := mcpcodemode.BuildToolSpec(srv, t.Name(), t.Description(), schemaJSON, t.IsReadOnly(nil))
+		if seen[spec.CanonicalName] {
+			continue
+		}
+		seen[spec.CanonicalName] = true
+		wrapped := &wrappedMCPTool{CoreTool: t, name: spec.CanonicalName, mu: mu}
+		final := agent.GuardPanic(wrapVPNTool(pg, wrapped))
+		out = append(out, mcpcodemode.LiveTool{Spec: spec, Tool: final})
+	}
+	return out
+}
+
+func cacheDiscoveredMCPTools(pg *db.DB, serverID int64, ts []actool.CoreTool) {
+	if pg == nil || serverID <= 0 {
+		return
+	}
+	tools := make([]db.MCPTool, 0, len(ts))
+	for _, t := range ts {
+		var schemaJSON json.RawMessage
+		if s := t.InputSchema(); len(s) > 0 {
+			if raw, err := json.Marshal(s); err == nil {
+				schemaJSON = raw
+			}
+		}
+		if len(schemaJSON) == 0 {
+			schemaJSON = json.RawMessage(`{}`)
+		}
+		tools = append(tools, db.MCPTool{
+			Name:        t.Name(),
+			Description: t.Description(),
+			Schema:      schemaJSON,
+		})
+	}
+	_ = pg.SaveMCPTools(serverID, tools)
 }
 
 func mcpGlobalVisible(directVisible, _ bool) bool {

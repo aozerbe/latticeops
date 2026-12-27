@@ -37,7 +37,7 @@ export default {id:"latticeops.host-capture",async setup(ctx){
     // Host instructions use the public custom-agent system setting. Keep the
     // runtime's generated initial context; replace only conversation history.
     event.messages=structuredClone(history);
-    event.system.push({type:"text",text:'LatticeOps tool policy: The host application owns tool execution. Use only direct function tools whose description starts with "Host tool:". All other OpenCode tools, including execute and native filesystem, shell, browser, and subagent tools, are disabled by policy. Do not call them. If no host tools are listed, respond without tools.'});
+    event.system.push({type:"text",text:'LatticeOps tool policy: The host application owns tool execution. Use only direct function tools whose description starts with "Host tool:" (including mcp_search and mcp_exec when MCP servers are available). All other OpenCode tools, including execute and native filesystem, shell, browser, MCP (mcp__*), and subagent tools, are disabled by policy. Do not call them. If no host tools are listed, respond without tools.'});
     const current=JSON.parse(await readFile(inputURL,"utf8"));
     event.options.maxTokens=current.request.max_tokens;
     if(request.temperature!==undefined)event.options.temperature=request.temperature;

@@ -22,6 +22,7 @@ from openai_wire import (
     WireError,
     build_completion_json,
     build_error_json,
+    default_state_dir,
     estimate_tokens,
     extract_tool_calls,
     format_sse_chunk,
@@ -44,7 +45,7 @@ class Config:
         self.idle_ttl = env_int("DEVIN_BRIDGE_IDLE_TTL", 600, 1)
         self.timeout_seconds = env_int("DEVIN_BRIDGE_TIMEOUT_SECONDS", 600, 1)
         self.prompt_tokens = env_int("DEVIN_BRIDGE_PROMPT_TOKENS", 180000, 1024)
-        self.state_dir = os.environ.get("DEVIN_BRIDGE_STATE_DIR", "/tmp/devin-acp-bridge")
+        self.state_dir = default_state_dir()
 
 
 def env_int(name, default, minimum):

@@ -11,6 +11,10 @@ import { useI18n } from "@/i18n";
 import type { WorkspaceFile } from "@/lib/types";
 import { formatWorkspaceBytes } from "@/lib/workspace-helpers";
 
+const LARGE_FILE_PREVIEW_THRESHOLD_BYTES = 256 * 1024;
+const LARGE_FILE_PREVIEW_INITIAL_CHARS = 64 * 1024;
+const LARGE_FILE_PREVIEW_STEP_CHARS = 128 * 1024;
+
 export interface WorkspaceFileInspectorProps {
   file: WorkspaceFile | null;
   content: string;
@@ -36,6 +40,10 @@ export function WorkspaceFileInspector({
 }: WorkspaceFileInspectorProps) {
   "use no memo";
   const { t: swt } = useI18n();
+  const [previewState, setPreviewState] = React.useState<{ path: string; limit: number }>({
+    path: "",
+    limit: LARGE_FILE_PREVIEW_INITIAL_CHARS,
+  });
 
   if (loading) {
     return (
@@ -55,8 +63,14 @@ export function WorkspaceFileInspector({
   }
 
   const isBinaryOrLarge = file.binary || Boolean(file.too_large);
+  const isLargeTextPreview =
+    !isBinaryOrLarge &&
+    (file.size > LARGE_FILE_PREVIEW_THRESHOLD_BYTES || content.length > LARGE_FILE_PREVIEW_THRESHOLD_BYTES);
   const meta = file.binary_meta;
-  const lineCount = isBinaryOrLarge ? 0 : content.split("\n").length;
+  const lineCount = isBinaryOrLarge || isLargeTextPreview ? 0 : content.split("\n").length;
+  const previewLimit = previewState.path === file.path ? previewState.limit : LARGE_FILE_PREVIEW_INITIAL_CHARS;
+  const previewSlice = isLargeTextPreview ? content.slice(0, previewLimit) : "";
+  const previewTruncated = isLargeTextPreview && content.length > previewLimit;
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
@@ -82,7 +96,7 @@ export function WorkspaceFileInspector({
               {meta.format}
             </Badge>
           )}
-          {!isBinaryOrLarge && dirty && (
+          {!isBinaryOrLarge && !isLargeTextPreview && dirty && (
             <Badge
               variant="outline"
               className="shrink-0 border-amber-500/35 bg-amber-500/10 font-mono text-[10px] text-amber-700 dark:text-amber-300"
@@ -90,9 +104,17 @@ export function WorkspaceFileInspector({
               {swt("interface.m1131")}
             </Badge>
           )}
+          {isLargeTextPreview && (
+            <Badge
+              variant="outline"
+              className="shrink-0 border-amber-500/35 bg-amber-500/10 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+            >
+              Read-only preview
+            </Badge>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          {!isBinaryOrLarge && (
+          {!isBinaryOrLarge && !isLargeTextPreview && (
             <>
               <span className="hidden font-mono text-[11px] text-muted-foreground sm:inline">{lineCount} ln</span>
               <Button type="button" size="sm" variant="ghost" onClick={onRevert} disabled={!dirty || saving}>
@@ -198,6 +220,47 @@ export function WorkspaceFileInspector({
               </Button>
             </div>
           </div>
+        </div>
+      ) : isLargeTextPreview ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/8 px-3 py-2 text-xs text-muted-foreground">
+            <span>
+              Large file ({formatWorkspaceBytes(file.size)}) — showing read-only preview of{" "}
+              {previewSlice.length.toLocaleString()} / {content.length.toLocaleString()} chars
+              {previewTruncated ? " (truncated)" : ""}.
+            </span>
+            <div className="flex items-center gap-2">
+              {previewTruncated && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2 text-xs"
+                  onClick={() =>
+                    setPreviewState({
+                      path: file.path,
+                      limit: Math.min(content.length, previewLimit + LARGE_FILE_PREVIEW_STEP_CHARS),
+                    })
+                  }
+                >
+                  Load more (+128 KiB)
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 px-2 text-xs"
+                onClick={() => onDownload(file.path)}
+              >
+                <DownloadIcon className="size-3.5" />
+                {swt("interface.m1126")}
+              </Button>
+            </div>
+          </div>
+          <pre className="min-h-0 flex-1 overflow-auto rounded-md border border-border/80 bg-muted/30 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words dark:bg-slate-950/60">
+            <code>{previewSlice}</code>
+          </pre>
         </div>
       ) : (
         <div className="min-h-0 flex-1 p-3">

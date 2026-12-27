@@ -11,7 +11,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 
-from openai_wire import format_delta_prompt, format_initial_prompt, tools_hash, turn_hash
+from openai_wire import default_state_dir, format_delta_prompt, format_initial_prompt, tools_hash, turn_hash
 
 FALLBACK_MODELS = [
     "swe-2-1-high",
@@ -134,10 +134,10 @@ def prepare_runtime(state_dir: str) -> tuple[str, str]:
 
 
 class ACPSession:
-    def __init__(self, devin_bin: str, model_uid: str, state_dir: str = "/tmp/devin-acp-bridge"):
+    def __init__(self, devin_bin: str, model_uid: str, state_dir: str | None = None):
         self.devin_bin = devin_bin
         self.model_uid = model_uid
-        self.state_dir = state_dir
+        self.state_dir = state_dir or default_state_dir()
         self.proc = None
         self.session_id = None
         self.scratch_cwd = None
@@ -528,9 +528,9 @@ class _Entry:
 
 
 class ACPSessionPool:
-    def __init__(self, devin_bin, state_dir="/tmp/devin-acp-bridge", max_sessions=6, idle_ttl=600):
+    def __init__(self, devin_bin, state_dir=None, max_sessions=6, idle_ttl=600):
         self.devin_bin = devin_bin
-        self.state_dir = state_dir
+        self.state_dir = state_dir or default_state_dir()
         self.max_sessions = int(max_sessions)
         self.idle_ttl = int(idle_ttl)
         self._entries = {}

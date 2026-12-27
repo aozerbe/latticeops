@@ -8,14 +8,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/aozerbe/latticeops/agent"
 	"github.com/aozerbe/latticeops/db"
+	"github.com/aozerbe/latticeops/guard"
 	"github.com/aozerbe/latticeops/internal/dbtest"
 	"github.com/aozerbe/latticeops/locale"
+	"github.com/aozerbe/latticeops/mcpcodemode"
 	"github.com/aozerbe/latticeops/traffic"
 )
 
@@ -504,9 +508,262 @@ func newMCPDiagTestServer(t *testing.T) *httptest.Server {
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"pong"}]}}`))
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"pong","inputSchema":{"type":"object","properties":{"host":{"type":"string"}},"required":["host"]}}]}}`))
+		case "tools/call":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"pong\":true}"}]}}`))
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
+}
+
+func TestSanitizedMCPJSNamesCollisionFree(t *testing.T) {
+	servers := []*db.MCPServer{
+		{ID: 1, Name: "blackarch-intel", Enabled: true},
+		{ID: 2, Name: "blackarch_intel", Enabled: true},
+		{ID: 3, Name: "call", Enabled: true},
+		{ID: 4, Name: "123srv", Enabled: true},
+	}
+	names := sanitizeMCPJSNames(servers)
+	seen := map[string]bool{}
+	for _, m := range servers {
+		got := names[m.ID]
+		if got == "" || got == "call" {
+			t.Fatalf("invalid JS ident %q for server %q", got, m.Name)
+		}
+		if seen[got] {
+			t.Fatalf("JS ident collision on %q: %v", got, names)
+		}
+		seen[got] = true
+	}
+}
+
+func TestWrapLiveMCPToolsSerializationAndPanicGuard(t *testing.T) {
+	var mu sync.Mutex
+	panicking := actool.Build(actool.Spec{
+		Name:   "mcp__srv__boom",
+		Schema: map[string]any{"type": "object"},
+		Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+			panic("boom")
+		},
+	})
+	srv := mcpcodemode.ServerSpec{ID: 1, Name: "srv", SanitizedName: "srv", JSIdent: "srv"}
+	wrapped := wrapLiveMCPTools(nil, &db.MCPServer{ID: 1, Name: "srv"}, srv, []actool.CoreTool{panicking}, &mu)
+	if len(wrapped) != 1 || wrapped[0].Spec.CanonicalName != "mcp__srv__boom" {
+		t.Fatalf("unexpected wrapped tools: %+v", wrapped)
+	}
+	if wrapped[0].Tool.IsConcurrencySafe(nil) {
+		t.Fatal("stateful wrapped tool with non-nil mutex must report IsConcurrencySafe=false")
+	}
+	res, err := wrapped[0].Tool.Call(context.Background(), json.RawMessage(`{}`), nil)
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "boom") {
+		t.Fatalf("expected guardPanic to convert panic into tool error, got err=%v res=%+v", err, res)
+	}
+}
+
+func TestDiscoverAndCacheMCPPersistsSchemas(t *testing.T) {
+	srv := newMCPDiagTestServer(t)
+	defer srv.Close()
+
+	s := newMgmtFixture(t)
+	defer s.CloseMCPPool()
+
+	m := &db.MCPServer{Name: "schema_srv", Transport: "http", URL: srv.URL, Enabled: true}
+	id, err := s.m.pg.SaveMCP(m)
+	if err != nil {
+		t.Fatalf("SaveMCP: %v", err)
+	}
+	m.ID = id
+	t.Cleanup(func() { _ = s.m.pg.DeleteMCP(id) })
+
+	if err := s.discoverAndCacheMCP(context.Background(), m); err != nil {
+		t.Fatalf("discoverAndCacheMCP: %v", err)
+	}
+	detailed, err := s.m.pg.MCPToolsDetailed(id)
+	if err != nil || len(detailed) != 1 {
+		t.Fatalf("MCPToolsDetailed err=%v detailed=%+v", err, detailed)
+	}
+	if !strings.Contains(string(detailed[0].Schema), `"host"`) {
+		t.Fatalf("expected persisted inputSchema with host property, got %s", string(detailed[0].Schema))
+	}
+}
+
+func TestWireAgentAugmentMCPCodeModeAndSkillGate(t *testing.T) {
+	var listCalls atomic.Int32
+	var toolCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			listCalls.Add(1)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"ping target","inputSchema":{"type":"object","properties":{"host":{"type":"string"}},"required":["host"]}}]}}`))
+		case "tools/call":
+			toolCalls.Add(1)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"alive\":true}"}]}}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	s := newMgmtFixture(t)
+	defer s.CloseMCPPool()
+	pg := s.m.pg
+
+	skillDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(skillDir, "gated-skill"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md := "---\nname: gated-skill\ndescription: unlocks gated-mcp\nmcps: gated-mcp\n---\nUse gated-mcp."
+	if err := os.WriteFile(filepath.Join(skillDir, "gated-skill", "SKILL.md"), []byte(md), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	directM := &db.MCPServer{Name: "direct-mcp", Transport: "http", URL: srv.URL, Enabled: true}
+	directID, err := pg.SaveMCP(directM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directM.ID = directID
+	t.Cleanup(func() { _ = pg.DeleteMCP(directID) })
+	if err := s.discoverAndCacheMCP(context.Background(), directM); err != nil {
+		t.Fatal(err)
+	}
+
+	gatedM := &db.MCPServer{Name: "gated-mcp", Transport: "http", URL: srv.URL, Enabled: true}
+	gatedID, err := pg.SaveMCP(gatedM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatedM.ID = gatedID
+	t.Cleanup(func() { _ = pg.DeleteMCP(gatedID) })
+	if err := s.discoverAndCacheMCP(context.Background(), gatedM); err != nil {
+		t.Fatal(err)
+	}
+
+	listCalls.Store(0)
+
+	ag, _ := pg.GetAgentByKey("planner")
+	if ag == nil {
+		t.Fatal("planner agent missing")
+	}
+	origSkills, _ := pg.AgentSkillNames(ag.ID)
+	origMCPs, _ := pg.AgentVisible(ag.ID, "mcp")
+	t.Cleanup(func() {
+		_ = pg.SetAgentSkillVisibility(ag.ID, origSkills)
+		_ = pg.SetAgentVisibilityKind(ag.ID, "mcp", origMCPs)
+	})
+	if err := pg.SetAgentSkillVisibility(ag.ID, []string{"gated-skill"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.SetAgentVisibilityKind(ag.ID, "mcp", []int64{directID}); err != nil {
+		t.Fatal(err)
+	}
+
+	wireAgentAugment(pg, skillDir, func(context.Context) ([]actool.CoreTool, map[string][]string) {
+		custom := actool.Build(actool.Spec{
+			Name:   "custom_deferred_host",
+			Schema: map[string]any{"type": "object"},
+			Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+				return actool.Text("custom-ok"), nil
+			},
+		})
+		return []actool.CoreTool{custom}, map[string][]string{"custom_deferred_host": {"planner"}}
+	}, nil)
+	t.Cleanup(func() { agent.ToolAugment = nil })
+
+	g := guard.New()
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 99})
+	ctx = agent.WithToolHooks(ctx, g.Hooks())
+	extra, def, cleanup := agent.ToolAugment(ctx, "planner")
+	defer cleanup()
+
+	if listCalls.Load() != 0 {
+		t.Fatalf("wireAgentAugment must not connect to MCP servers upfront, got %d tools/list calls", listCalls.Load())
+	}
+	for _, tl := range extra {
+		if strings.HasPrefix(tl.Name(), "mcp__") {
+			t.Fatalf("upfront mcp__* tool %q must not be injected", tl.Name())
+		}
+	}
+	for _, dn := range def.Deferred {
+		if strings.HasPrefix(dn, "mcp__") {
+			t.Fatalf("mcp__* tool %q must not be in DeferredTools", dn)
+		}
+	}
+	if len(def.Deferred) != 1 || def.Deferred[0] != "custom_deferred_host" {
+		t.Fatalf("expected non-MCP custom deferred host tool preserved, got %v", def.Deferred)
+	}
+	if !strings.Contains(def.MCPBlock, "<mcp-code-mode>") || !strings.Contains(def.MCPBlock, "mcp.direct_mcp") || !strings.Contains(def.MCPBlock, "mcp.gated_mcp") {
+		t.Fatalf("MCPBlock missing expected servers:\n%s", def.MCPBlock)
+	}
+
+	var searchTool, execTool, skillTool actool.CoreTool
+	for _, tl := range extra {
+		switch tl.Name() {
+		case mcpcodemode.SearchToolName:
+			searchTool = tl
+		case mcpcodemode.ExecToolName:
+			execTool = tl
+		case "Skill":
+			skillTool = tl
+		}
+	}
+	if searchTool == nil || execTool == nil || skillTool == nil {
+		t.Fatalf("expected mcp_search, mcp_exec, and Skill tools, got search=%v exec=%v skill=%v", searchTool != nil, execTool != nil, skillTool != nil)
+	}
+
+	// Search shows direct-mcp unlocked with schema, gated-mcp locked without schema.
+	sRes, err := searchTool.Call(ctx, json.RawMessage(`{"query":"ping"}`), nil)
+	if err != nil || sRes.IsError {
+		t.Fatalf("mcp_search error: %v %+v", err, sRes)
+	}
+	if !strings.Contains(sRes.Flatten(), `"mcp__direct-mcp__ping"`) || !strings.Contains(sRes.Flatten(), `"gated-skill"`) {
+		t.Fatalf("unexpected mcp_search output: %s", sRes.Flatten())
+	}
+
+	// Calling gated-mcp via mcp_exec fails before loading Skill.
+	eLocked, _ := execTool.Call(ctx, json.RawMessage(`{"code":"return await mcp.gated_mcp.ping({host:'127.0.0.1'});"}`), nil)
+	if !eLocked.IsError || !strings.Contains(eLocked.Flatten(), "gated-skill") {
+		t.Fatalf("expected gated-mcp to be blocked before Skill load, got: %s", eLocked.Flatten())
+	}
+
+	// Calling direct-mcp via mcp_exec succeeds via lazy mcpPool.acquire and records Guard audit entry!
+	eDirect, err := execTool.Call(ctx, json.RawMessage(`{"code":"return await mcp.direct_mcp.ping({host:'127.0.0.1'});"}`), nil)
+	if err != nil || eDirect.IsError || !strings.Contains(eDirect.Flatten(), `"alive":true`) {
+		t.Fatalf("expected direct-mcp call to succeed, got err=%v res=%s", err, eDirect.Flatten())
+	}
+	if toolCalls.Load() != 1 {
+		t.Fatalf("expected 1 MCP tool call, got %d", toolCalls.Load())
+	}
+	audit := g.Audit()
+	foundAudit := false
+	for _, entry := range audit {
+		if entry.Tool == "mcp__direct-mcp__ping" {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected Guard audit entry for canonical mcp__direct-mcp__ping, got %+v", audit)
+	}
+
+	// Load Skill("gated-skill") -> unlocks gated-mcp for mcp_exec!
+	skRes, err := skillTool.Call(ctx, json.RawMessage(`{"name":"gated-skill"}`), nil)
+	if err != nil || skRes.IsError {
+		t.Fatalf("Skill load failed: %v %+v", err, skRes)
+	}
+	eUnlocked, err := execTool.Call(ctx, json.RawMessage(`{"code":"return await mcp.gated_mcp.ping({host:'127.0.0.1'});"}`), nil)
+	if err != nil || eUnlocked.IsError || !strings.Contains(eUnlocked.Flatten(), `"alive":true`) {
+		t.Fatalf("expected gated-mcp call to succeed after Skill load, got err=%v res=%s", err, eUnlocked.Flatten())
+	}
 }

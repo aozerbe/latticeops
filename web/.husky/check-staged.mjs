@@ -1,13 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const webRoot = resolve(import.meta.dirname, "..");
 const root = resolve(webRoot, "..");
-const theme = "web/src/lib/preferences/theme.ts";
-const generator = "web/src/scripts/generate-theme-presets.ts";
 const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const forGit = (paths) => `${paths.join("\0")}\0`;
 
@@ -33,18 +31,6 @@ function records(output) {
 
 function indexedFiles() {
   return git(["ls-files", "--stage", "-z", "--", "web/", ".gitignore", ".editorconfig"]);
-}
-
-function isThemeInput(path) {
-  return (
-    path === theme ||
-    path === generator ||
-    path === "web/biome.json" ||
-    path === "web/tsconfig.json" ||
-    path === "web/tsconfig.scripts.json" ||
-    path === "web/src/app/globals.css" ||
-    /^web\/src\/styles\/presets\/[^/]+\.css$/.test(path)
-  );
 }
 
 function checkCommitIndex() {
@@ -105,8 +91,7 @@ function check() {
     if (entry) regularFiles.set(record.slice(entry[0].length), entry[1]);
   }
   const targets = new Set(changed.filter((path) => /\.(js|jsx|ts|tsx)$/.test(path) && regularFiles.has(path)));
-  const generateTheme = changed.some(isThemeInput) && regularFiles.has(theme);
-  if (targets.size === 0 && !generateTheme) return;
+  if (targets.size === 0) return;
 
   const snapshot = mkdtempSync(join(tmpdir(), "latticeops-staged-"));
   const stagedRoot = join(snapshot, "staged");
@@ -117,26 +102,9 @@ function check() {
       ["checkout-index", "--ignore-skip-worktree-bits", `--prefix=${stagedRoot}/`, "-z", "--stdin"],
       forGit([...regularFiles.keys()]),
     );
-    if (generateTheme) targets.add(theme);
     const originals = new Map([...targets].map((path) => [path, readFileSync(join(stagedRoot, path))]));
     const stagedWeb = join(stagedRoot, "web");
     const runTool = (args) => run(process.execPath, args, { cwd: stagedWeb, stdio: "inherit" });
-
-    if (generateTheme) {
-      // Git has no directory entry when all preset CSS files have been deleted.
-      mkdirSync(join(stagedWeb, "src/styles/presets"), { recursive: true });
-      symlinkSync(join(webRoot, "node_modules"), join(stagedWeb, "node_modules"), "junction");
-      runTool([
-        fileURLToPath(import.meta.resolve("ts-node/dist/bin.js")),
-        "-P",
-        join(stagedWeb, "tsconfig.scripts.json"),
-        join(stagedRoot, generator),
-      ]);
-      if (!changed.includes(theme) && readFileSync(join(stagedRoot, theme)).equals(originals.get(theme))) {
-        targets.delete(theme);
-      }
-    }
-    if (targets.size === 0) return;
 
     runTool([
       fileURLToPath(import.meta.resolve("@biomejs/biome/bin/biome")),

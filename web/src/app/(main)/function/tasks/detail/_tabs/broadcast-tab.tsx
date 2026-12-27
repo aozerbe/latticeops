@@ -570,7 +570,9 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 30000);
+    const t = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") setNow(Date.now());
+    }, 30000);
     return () => clearInterval(t);
   }, []);
 
@@ -585,6 +587,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     let alive = true;
+    let inFlight = false;
     let rendered = false; // Whether this query has rendered content already.
     // Task/filter/order changes select a new stream: clear new markers and unread baseline. Pagination does not,
     // or returning to latest would lose the baseline needed for unread counts.
@@ -595,7 +598,9 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
       baselineRef.current = null;
       setPending(0);
     }
-    const load = () =>
+    const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .explorationNodes(taskId, { page, size, kinds, q: query, order })
         .then((r) => {
@@ -623,17 +628,28 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           // Best-effort polling retains the last successful broadcast and retries next time.
+        })
+        .finally(() => {
+          inFlight = false;
         });
+    };
     void load();
     if (!live) {
       return () => {
         alive = false;
       };
     }
-    const timer = setInterval(load, POLL_MS);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, POLL_MS);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId, page, size, kinds, query, order, live, atLive]);
 

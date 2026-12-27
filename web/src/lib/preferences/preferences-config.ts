@@ -14,7 +14,6 @@
 import type { FontKey } from "@/lib/fonts/registry";
 
 import type { ContentLayout, NavbarStyle, SidebarCollapsible, SidebarVariant } from "./layout";
-import type { ThemeMode, ThemePreset } from "./theme";
 
 export type PreferencePersistence = "none" | "client-cookie" | "server-cookie" | "localStorage";
 
@@ -22,8 +21,6 @@ export type PreferencePersistence = "none" | "client-cookie" | "server-cookie" |
  * All available preference keys and their value types.
  */
 export type PreferenceValueMap = {
-  theme_mode: ThemeMode;
-  theme_preset: ThemePreset;
   font: FontKey;
   content_layout: ContentLayout;
   navbar_style: NavbarStyle;
@@ -81,8 +78,6 @@ export function resolveFontKey(value: string | null | undefined): FontKey {
  * Default preference values on first load.
  */
 export const PREFERENCE_DEFAULTS: PreferenceValueMap = {
-  theme_mode: "dark",
-  theme_preset: "default",
   font: "inter",
   content_layout: "full-width",
   navbar_style: "sticky",
@@ -95,8 +90,6 @@ export const PREFERENCE_DEFAULTS: PreferenceValueMap = {
  * You can change these per-key.
  */
 export const PREFERENCE_PERSISTENCE: PreferencePersistenceConfig = {
-  theme_mode: "client-cookie",
-  theme_preset: "client-cookie",
   font: "client-cookie",
   content_layout: "client-cookie",
   navbar_style: "client-cookie",

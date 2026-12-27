@@ -809,10 +809,15 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		building = false
 		raw := strings.TrimSpace(curInput.String())
 		curInput.Reset()
-		if raw == "" || !jsonValid(raw) {
-			raw = "{}"
+		norm, parseErr := llm.ValidateToolInput(raw)
+		inputBytes := []byte(norm)
+		if parseErr != nil {
+			// Preserve non-empty invalid JSON so execOne returns a crisp parse
+			// diagnostic instead of executing with "{}", while AcceptsRawInput
+			// tools still receive the model's raw bytes verbatim.
+			inputBytes = []byte(raw)
 		}
-		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: curID, Name: curName, Input: []byte(raw)}
+		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: curID, Name: curName, Input: inputBytes}
 		if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
 			return false
 		}
@@ -912,36 +917,4 @@ func (l *loop) completeAndExecute(req llm.CompletionRequest) (asst llm.Message, 
 		return asst, exec, stopReason, nil, true, false
 	}
 	return asst, exec, stopReason, nil, false, ab
-}
-
-func jsonValid(s string) bool {
-	// minimal check used only to guard tool input assembly
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-	depth := 0
-	inStr := false
-	esc := false
-	for _, r := range s {
-		if inStr {
-			if esc {
-				esc = false
-			} else if r == '\\' {
-				esc = true
-			} else if r == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch r {
-		case '"':
-			inStr = true
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
-		}
-	}
-	return depth == 0 && !inStr
 }

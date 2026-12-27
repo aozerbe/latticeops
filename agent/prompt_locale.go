@@ -12,7 +12,10 @@ var legacyPromptDefaults = map[string]string{
 	"0afba34ad25d8dfe87bac7596dcaeb59040049ce5c412bd62c04f5881ad5dcce": plannerWrapUpDefault,
 	"12bb69ee0886c4fb9beb936d882021a91104860f1da69a5e3eda3d9e345cd399": mainAgentDefaultTmpl,
 	"14e163f4a44da9fee20a214048a607adc3659b2025275569eb512532ca8c15d5": plannerDefaultTmpl,
+	"1b40bab849dadbc9350acc39cf19b4ad7845c70b1353025809e69048cf8b4d67": mainAgentDefaultTmpl, // prior English stock mainagent (fa8cd1e0)
 	"2613bf7d5d9fdc2f549667355eb747d92f53de2be3756a57361732aed8fd7ebe": settleWrapUpPrompt,
+	"44f265c56408fe7c0b1e9d64dce4a07b02952275ee7ff47f73dfb13e9fae2df2": mainAgentDefaultTmpl, // prior English stock mainagent (8a544540)
+	"4b9b5eebefb92a6e1dd6de6d7c724733ef337c100a4bfe4cd30931acf183d98b": MasterAgentDefaultPrompt, // prior English stock master
 	"52333c82468d757ce3818c8c88379f9d1e7488d9bc388d116abc3423fe9529fa": mainAgentWrapUpDefault,
 	"72a7a0159443b41dde29dfba8a3de6a2c8a15b273935495a7b88561fa708aa68": goalsDefaultTmpl,
 	"80fbb1c610dd57e266c20b9145793339eee540b809f6db8f5336261b45879f08": workerDefaultTmpl,
@@ -25,7 +28,8 @@ var legacyPromptDefaults = map[string]string{
 	"bbefbdf2059d09703a0c6c665d4b4734f99c4df270974bb10c795d987b672343": workerTaskTimeoutDefault,
 	"d002b51c2a5c42f8197714f5b86b11539f85c3451a19e87472e8483ed0adfd76": plannerTaskTimeoutDefault,
 	"d08326aa9fbd9a1367e716cf7ef46533e9096e9a56493f77d364efbf696f7fe0": RetesterDefaultPrompt,
-	"d24489da70bb388bb00f3ae647a9d937b45f60b3b5ca9c9a09caff75cdd69e5a": plannerDefaultTmpl, // prior English stock planner
+	"d24489da70bb388bb00f3ae647a9d937b45f60b3b5ca9c9a09caff75cdd69e5a": plannerDefaultTmpl,   // prior English stock planner
+	"ddb80c929195bc7d1fe7cc11ad78f486f88115aad0fa666164de22bc15cfb37d": mainAgentDefaultTmpl, // prior English stock mainagent
 }
 
 // isBuiltinPrompt restricts substitution to unedited bundled templates.
@@ -65,4 +69,21 @@ func BuiltinPromptText(text string, _ locale.Lang) string {
 		}
 	}
 	return text
+}
+
+// IsStockOrLegacyPrompt reports whether text is empty, matches any current
+// built-in stock template, or matches a recorded legacy stock template SHA-256.
+// Any edited byte returns false so customized operator prompts are preserved.
+func IsStockOrLegacyPrompt(text string) bool {
+	if text == "" {
+		return true
+	}
+	for _, builtin := range []string{goalsDefaultTmpl, goalsScopeTail, plannerDefaultTmpl, workerDefaultTmpl, mainAgentDefaultTmpl, autoDefaultTmpl, pentestDefaultTmpl, MasterAgentDefaultPrompt, DefaultAssistantPrompt, ReporterDefaultPrompt, RetesterDefaultPrompt, settleWrapUpPrompt, plannerWrapUpDefault, mainAgentWrapUpDefault, genericWrapUpDefault, workerTaskTimeoutDefault, plannerTaskTimeoutDefault} {
+		if text == builtin {
+			return true
+		}
+	}
+	digest := sha256.Sum256([]byte(text))
+	_, ok := legacyPromptDefaults[hex.EncodeToString(digest[:])]
+	return ok
 }

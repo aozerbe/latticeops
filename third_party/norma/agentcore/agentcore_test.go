@@ -2,6 +2,7 @@ package agentcore
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -91,5 +92,70 @@ func TestRunConvenience(t *testing.T) {
 	}
 	if out != "hello" {
 		t.Fatalf("out=%q", out)
+	}
+}
+
+func TestStreamedInvalidJSONArgumentsReturnsDiagnosticAndAllowsSelfCorrection(t *testing.T) {
+	var execCount int32
+	ping := tool.Build(tool.Spec{
+		Name:   "Ping",
+		Schema: map[string]any{"type": "object", "properties": map[string]any{"host": map[string]any{"type": "string"}}},
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Decision{Behavior: permission.Allow}
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			atomic.AddInt32(&execCount, 1)
+			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock("pong:" + string(in))}}, nil
+		},
+	})
+
+	var calls int32
+	var sawDiagnosticInTurn2 atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		switch n {
+		case 1:
+			w.Write([]byte(sse(
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"Ping","arguments":"{\"host\":"}}]},"finish_reason":"tool_calls"}]}`, ``,
+				`data: [DONE]`, ``,
+			)))
+		case 2:
+			buf := make([]byte, r.ContentLength)
+			r.Body.Read(buf)
+			if strings.Contains(string(buf), "invalid JSON arguments from model") {
+				sawDiagnosticInTurn2.Store(true)
+			}
+			w.Write([]byte(sse(
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"Ping","arguments":"{\"host\":\"127.0.0.1\"}"}}]},"finish_reason":"tool_calls"}]}`, ``,
+				`data: [DONE]`, ``,
+			)))
+		default:
+			w.Write([]byte(sse(
+				`data: {"choices":[{"delta":{"content":"self-corrected"},"finish_reason":"stop"}]}`, ``,
+				`data: [DONE]`, ``,
+			)))
+		}
+	}))
+	defer srv.Close()
+
+	prov, _ := llm.NewProvider(llm.Config{Format: llm.FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m"})
+	out, err := Run(context.Background(), Options{
+		Provider:               prov,
+		SystemPrompt:           []string{"hi"},
+		Tools:                  []tool.CoreTool{ping},
+		PermissionMode:         permission.ModeBypass,
+		DisableBackgroundTasks: true,
+	}, "ping")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out != "self-corrected" {
+		t.Fatalf("out = %q, want self-corrected", out)
+	}
+	if !sawDiagnosticInTurn2.Load() {
+		t.Fatal("model turn 2 did not receive invalid JSON arguments diagnostic in tool_result")
+	}
+	if atomic.LoadInt32(&execCount) != 1 {
+		t.Fatalf("Ping executed %d times, want 1 (only after valid JSON self-correction)", execCount)
 	}
 }

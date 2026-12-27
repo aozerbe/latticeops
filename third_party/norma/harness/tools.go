@@ -2,6 +2,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -41,6 +42,12 @@ func (l *loop) execOne(toolCtx context.Context, use llm.ContentBlock, emitProgre
 	// here, where the only possible answer is a generic error. The schema is
 	// still advertised to the model either way — see tool.Spec.RawInput.
 	if !acceptsRawInput(t) {
+		if len(bytes.TrimSpace(input)) > 0 {
+			var v any
+			if err := json.Unmarshal(input, &v); err != nil {
+				return llm.ToolResultText(use.ID, fmt.Sprintf("Error: invalid tool input: invalid JSON arguments from model: %v", err), true), nil
+			}
+		}
 		if err := tool.ValidateInput(t.InputSchema(), input); err != nil {
 			return llm.ToolResultText(use.ID, "Error: invalid tool input: "+err.Error(), true), nil
 		}

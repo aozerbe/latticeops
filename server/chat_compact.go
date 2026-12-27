@@ -129,7 +129,7 @@ func (s *Server) chatCompactHTTP(w http.ResponseWriter, r *http.Request, ref cha
 		chatControlError(w, locale.Errorf("keep_recent must be at least 1"))
 		return
 	}
-	cfg, id, ok := s.chatContextBudget(ref)
+	cfg, id, _, effOv, ok := s.chatContextBudgetWithOverride(ref)
 	if !ok {
 		chatControlError(w, locale.Errorf("model unavailable"))
 		return
@@ -138,11 +138,9 @@ func (s *Server) chatCompactHTTP(w http.ResponseWriter, r *http.Request, ref cha
 	if ref.TaskID > 0 {
 		provider = &taskLLMRuntime{s: s, taskID: strconv.FormatInt(ref.TaskID, 10), agentKey: "mainagent"}
 	} else if id > 0 {
-		provider, _, _ = s.providerForProfile(id)
+		provider, _, _ = s.providerForProfileWithOverride(id, effOv)
 	} else {
-		s.cfgMu.Lock()
-		provider = s.llmProv
-		s.cfgMu.Unlock()
+		provider, _, _ = s.globalProviderWithOverride(effOv)
 	}
 	if provider == nil {
 		chatControlError(w, locale.Errorf("model unavailable"))

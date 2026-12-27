@@ -101,7 +101,7 @@ func masterSystemWithContext(tc TaskContext, dataDir, workDir string, contextTas
 		fmt.Fprintf(&b, "\n\n**Active session task context**: Task #%d is attached to this session. Prefer inspecting or acting on Task #%d when the operator refers to \"this task\" or omits a task_id.", *contextTaskID, *contextTaskID)
 	}
 	b.WriteString(renderTaskWorkspaceContext(tc, dataDir, langs...))
-	fmt.Fprintf(&b, "\n\n**Workspace & scratch directory**: Default working directory is %s (under LatticeOps data root %s). Store session scratch files inside %s.", workDir, dataDir, workDir)
+	fmt.Fprintf(&b, "\n\n**Workspace & scratch directory**: Default working directory is %s (under LatticeOps data root %s). Store session scratch files inside %s. When staging target binaries, archives, or source code for a new task's source_dir, place them under %s/workspaces/<slug>/ (NOT inside %s) and pass source_dir as \"workspaces/<slug>\" (relative to %s, the shared LatticeOps workspace root).", workDir, dataDir, workDir, dataDir, workDir, dataDir)
 	return b.String()
 }
 
@@ -146,6 +146,9 @@ func (m *MasterAgent) Run(
 		runInfo.TaskID = *contextTaskID
 	}
 	ctx = WithRunInfo(ctx, runInfo)
+	if m.guard != nil {
+		ctx = WithToolHooks(ctx, m.guard.Hooks())
+	}
 	tools, def, cleanup := AugmentTools(ctx, "master", base)
 	defer cleanup()
 

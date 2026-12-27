@@ -30,21 +30,28 @@ const (
 // skill loads. Withholding the schema (deferred) is separate from gating the call
 // (unlock): a name may be listed yet locked until its skill is invoked.
 type UnlockSet struct {
-	mu    sync.RWMutex
-	names map[string]bool
-	gates map[string]string // optional tool -> skill name hint
+	mu          sync.RWMutex
+	names       map[string]bool
+	gates       map[string]string // optional tool -> skill name hint
+	prefixes    map[string]bool   // unlocked tool-name prefixes (e.g. "mcp__srv__")
+	prefixGates map[string]string // optional prefix -> skill name hint
 }
 
 // NewUnlockSet builds an unlock set seeded with the given tool names.
 func NewUnlockSet(initial ...string) *UnlockSet {
-	s := &UnlockSet{names: make(map[string]bool, len(initial)), gates: map[string]string{}}
+	s := &UnlockSet{
+		names:       make(map[string]bool, len(initial)),
+		gates:       map[string]string{},
+		prefixes:    map[string]bool{},
+		prefixGates: map[string]string{},
+	}
 	for _, n := range initial {
 		s.names[n] = true
 	}
 	return s
 }
 
-// SetSkillGate records which skill unlocks toolName (for SearchExtraTools hints).
+// SetSkillGate records which skill unlocks toolName (for SearchExtraTools / mcp_search hints).
 func (s *UnlockSet) SetSkillGate(toolName, skillName string) {
 	if s == nil || toolName == "" || skillName == "" {
 		return
@@ -57,6 +64,19 @@ func (s *UnlockSet) SetSkillGate(toolName, skillName string) {
 	s.gates[toolName] = skillName
 }
 
+// SetPrefixSkillGate records which skill unlocks any tool matching prefix (e.g. "mcp__srv__").
+func (s *UnlockSet) SetPrefixSkillGate(prefix, skillName string) {
+	if s == nil || prefix == "" || skillName == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prefixGates == nil {
+		s.prefixGates = map[string]string{}
+	}
+	s.prefixGates[prefix] = skillName
+}
+
 // SkillGate returns the skill name that unlocks toolName, if recorded.
 func (s *UnlockSet) SkillGate(toolName string) string {
 	if s == nil {
@@ -64,27 +84,81 @@ func (s *UnlockSet) SkillGate(toolName string) string {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.gates[toolName]
+	if sk := s.gates[toolName]; sk != "" {
+		return sk
+	}
+	for p, sk := range s.prefixGates {
+		if strings.HasPrefix(toolName, p) {
+			return sk
+		}
+	}
+	return ""
 }
 
 // Add unlocks the given tool names (idempotent).
 func (s *UnlockSet) Add(names ...string) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.names == nil {
+		s.names = map[string]bool{}
+	}
 	for _, n := range names {
 		s.names[n] = true
 	}
 }
 
+// AddPrefix unlocks any tool whose name begins with any of the given prefixes (idempotent).
+func (s *UnlockSet) AddPrefix(prefixes ...string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prefixes == nil {
+		s.prefixes = map[string]bool{}
+	}
+	for _, p := range prefixes {
+		if p != "" {
+			s.prefixes[p] = true
+		}
+	}
+}
+
 // Has reports whether name is currently unlocked (callable).
 func (s *UnlockSet) Has(name string) bool {
+	if s == nil {
+		return false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.names[name]
+	if s.names[name] {
+		return true
+	}
+	for p := range s.prefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// Allowed reports whether name is permitted by the unlock set. A nil UnlockSet
+// imposes no skill gate and allows all tools.
+func (s *UnlockSet) Allowed(name string) bool {
+	if s == nil {
+		return true
+	}
+	return s.Has(name)
 }
 
 // List returns the unlocked names, sorted.
 func (s *UnlockSet) List() []string {
+	if s == nil {
+		return nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]string, 0, len(s.names))

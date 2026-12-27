@@ -159,6 +159,9 @@ type Options struct {
 	Temperature    *float64
 	MaxConcurrency int
 	WorkingDir     string
+	// TaskDir optionally overrides the base directory for background-task
+	// output state. Empty uses tool.BaseTaskDir() (per-UID under os.TempDir()).
+	TaskDir string
 
 	// ToolOutputDir, when set, makes oversized tool output spill to a file there
 	// (full content preserved) and the tool return a head + pointer instead of
@@ -311,9 +314,20 @@ func NewSession(opts Options) *Session {
 	// control it. Disabled by the global AGENT_CORE_DISABLE_BACKGROUND_TASKS env var
 	// or by setting Options.DisableBackgroundTasks for this session only.
 	if !tool.BackgroundTasksDisabled() && !opts.DisableBackgroundTasks {
-		if mgr, err := tool.NewManager(s.sessionID); err == nil {
+		var (
+			mgr *tool.Manager
+			err error
+		)
+		if opts.TaskDir != "" {
+			mgr, err = tool.NewManagerInDir(s.sessionID, opts.TaskDir)
+		} else {
+			mgr, err = tool.NewManager(s.sessionID)
+		}
+		if err == nil {
 			s.tasks = mgr
 			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())
+		} else {
+			s.warn("background task manager disabled: " + err.Error())
 		}
 	}
 	if opts.ToolWrap != nil {

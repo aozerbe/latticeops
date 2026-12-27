@@ -21,7 +21,6 @@ import {
   Trash2Icon,
   UserIcon,
   WifiOffIcon,
-  XIcon,
   ZapOffIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -62,11 +61,11 @@ import { newChatID } from "@/lib/chat-attachment-state";
 import { parseChatCommand } from "@/lib/chat-commands";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
+import { formatActiveLLMDisplay } from "@/lib/openrouter";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
   Activity,
-  ChatAttachment,
   ChatHistoryResult,
   ChatSessionRef,
   IntentAsset,
@@ -81,11 +80,10 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// resolutionLabel names the LLM a session runs on. The badge shows this alone and
-// keeps the model id in its tooltip. Env-backed configs can arrive without a name,
-// so fall back to the model id rather than rendering an empty badge.
 function resolutionLabel(r: TaskLLMResolution): string {
-  return r.name || r.model || swt("interface.m0691");
+  const model = r.effective_model ? r.effective_model : r.model;
+  const profile = r.effective_profile_name ? r.effective_profile_name : r.name;
+  return model || profile ? model || profile : swt("interface.m0691");
 }
 
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
@@ -107,7 +105,8 @@ function fmtBytes(n: number): string {
 //     so refresh / tab-switch / sleep / reconnect never drop the newest records.
 
 const PAGE = 200; // history page size
-const SYSTEM_SCAN_PAGE = 500; // generic activity pages scanned to recover sparse system audit events
+const SYSTEM_SCAN_PAGE = 500; // generic activity pages scanned per bounded window to recover sparse system audit events
+const SYSTEM_SCAN_MAX_PAGES = 4; // cap initial/older system scan to 2,000 activity rows per step
 const MAX_KEEP = 4000; // per-session in-memory cap; older pages re-fetched on scroll-up
 const STREAM_WINDOW_MS = 5000; // "live" = activity seen within this window
 const MAX_WORKER_MESSAGE_CHARS = 4000;
@@ -673,8 +672,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const activeTaskRef = React.useRef(taskId);
   activeTaskRef.current = taskId;
   const firstIntentsRef = React.useRef<TaskNode[]>([]);
+  const intentsInFlightRef = React.useRef(false);
 
   const refreshIntentsNow = React.useCallback(async () => {
+    if (intentsInFlightRef.current) return;
+    intentsInFlightRef.current = true;
     try {
       const r = await api.intentsPage(taskId, 0, 300);
       if (activeTaskRef.current !== taskId) return;
@@ -695,6 +697,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       setFirstIntentsHasMore(r.hasMore);
     } catch {
       // Polling and post-action refresh are best-effort; the next interval retries automatically.
+    } finally {
+      intentsInFlightRef.current = false;
     }
   }, [taskId]);
   const refreshIntentsNowRef = React.useRef(refreshIntentsNow);
@@ -825,6 +829,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // first-load effect and the active-session effect both want "main" on mount (the
   // former also opens the SSE, so it must not be pre-empted).
   const loadingKeysRef = React.useRef<Set<string>>(new Set());
+  const systemWindowStartRef = React.useRef<number | null>(null);
+  const pendingSseFramesRef = React.useRef<Activity[]>([]);
+  const sseFlushTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sseFlushRafRef = React.useRef<number | null>(null);
 
   // ── store helpers ──────────────────────────────────────────────────────────────
   const patchStore = React.useCallback((key: string, fn: (s: SessionState) => SessionState) => {
@@ -845,9 +853,15 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
       if (key === "system") {
         void (async () => {
-          let since = 0;
+          const tailStart =
+            snapshotRef.current > SYSTEM_SCAN_PAGE * SYSTEM_SCAN_MAX_PAGES
+              ? snapshotRef.current - SYSTEM_SCAN_PAGE * SYSTEM_SCAN_MAX_PAGES
+              : 0;
+          let since = tailStart;
           let systemItems: Activity[] = [];
-          for (;;) {
+          let pages = 0;
+          while (pages < SYSTEM_SCAN_MAX_PAGES) {
+            pages += 1;
             const page = await api.activity(taskId, { since, limit: SYSTEM_SCAN_PAGE });
             if (reqTokenRef.current[key] !== token) return;
             systemItems = mergeBySeq(
@@ -859,6 +873,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             if (page.items.length < SYSTEM_SCAN_PAGE || page.cursor <= since) break;
             since = page.cursor;
           }
+          systemWindowStartRef.current = tailStart;
           patchStore(key, (s) => {
             const items = mergeBySeq(systemItems, s.items);
             return {
@@ -866,8 +881,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               items,
               loaded: true,
               loading: false,
-              hasMore: false,
-              earliestSeq: items.length ? items[0].seq : 0,
+              hasMore: tailStart > 0,
+              earliestSeq: items.length ? items[0].seq : tailStart,
               unread: 0,
               lastTs: items.length ? items[items.length - 1].ts : s.lastTs,
               error: undefined,
@@ -927,7 +942,58 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const loadEarlier = React.useCallback(
     (key: string, viewport: () => HTMLElement | null) => {
       const st = store[key];
-      if (!st || st.loadingMore || !st.hasMore || !st.earliestSeq) return;
+      if (!st || st.loadingMore || !st.hasMore) return;
+      if (key === "system") {
+        const prevStart = systemWindowStartRef.current;
+        if (prevStart == null || prevStart <= 0) {
+          patchStore(key, (s) => ({ ...s, hasMore: false }));
+          return;
+        }
+        const vp = viewport();
+        const prevH = vp?.scrollHeight ?? 0;
+        const prevTop = vp?.scrollTop ?? 0;
+        const windowSize = SYSTEM_SCAN_PAGE * SYSTEM_SCAN_MAX_PAGES;
+        const nextStart = Math.max(0, prevStart - windowSize);
+        const token = reqTokenRef.current[key] ?? 0;
+        patchStore(key, (s) => ({ ...s, loadingMore: true }));
+        void (async () => {
+          let since = nextStart;
+          let olderItems: Activity[] = [];
+          let pages = 0;
+          while (pages < SYSTEM_SCAN_MAX_PAGES && since < prevStart) {
+            pages += 1;
+            const page = await api.activity(taskId, { since, limit: SYSTEM_SCAN_PAGE });
+            if ((reqTokenRef.current[key] ?? 0) !== token) return;
+            const matched = page.items.filter(
+              (item) =>
+                item.seq <= prevStart &&
+                (item.worker === "system" || item.kind === "llm_switch" || item.kind === "llm_failover"),
+            );
+            olderItems = mergeBySeq(olderItems, matched);
+            if (page.items.length < SYSTEM_SCAN_PAGE || page.cursor <= since || page.cursor >= prevStart) break;
+            since = page.cursor;
+          }
+          systemWindowStartRef.current = nextStart;
+          patchStore(key, (s) => {
+            const items = mergeBySeq(olderItems, s.items);
+            return {
+              ...s,
+              items,
+              loadingMore: false,
+              hasMore: nextStart > 0,
+              earliestSeq: items.length ? items[0].seq : nextStart,
+            };
+          });
+          requestAnimationFrame(() => {
+            const v = viewport();
+            if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
+          });
+        })().catch(() => {
+          patchStore(key, (s) => ({ ...s, loadingMore: false }));
+        });
+        return;
+      }
+      if (!st.earliestSeq) return;
       const vp = viewport();
       const prevH = vp?.scrollHeight ?? 0;
       const prevTop = vp?.scrollTop ?? 0;
@@ -960,7 +1026,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // ── task token total (whole task, all agents) ───────────────────────────────────
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
+    let inFlight = false;
+    const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .tokenStats(taskId)
         .then((r) => {
@@ -970,21 +1039,35 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
+        })
+        .finally(() => {
+          inFlight = false;
         });
+    };
     void load();
-    const t = setInterval(load, 5000);
+    const t = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 5000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId]);
 
   React.useEffect(() => {
     let alive = true;
+    let inFlight = false;
     setMainChatRunning(null);
     const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       const request = ++chatStatusRequestRef.current;
-      return api
+      api
         .chatStatus(taskId)
         .then(({ running }) => {
           if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
@@ -992,19 +1075,32 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         .catch(() => {
           // Keep the last authoritative value. Before the first success, recent
           // activity remains a conservative fallback.
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
     void load();
-    const timer = setInterval(load, 2000);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 2000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId]);
 
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
+    let inFlight = false;
+    const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .taskLLMResolution(taskId)
         .then((value) => {
@@ -1012,18 +1108,32 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
+        })
+        .finally(() => {
+          inFlight = false;
         });
+    };
     void load();
-    const timer = setInterval(load, 10_000);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 10_000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId]);
 
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
+    let inFlight = false;
+    const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .interceptTask(taskId)
         .then((rows) => {
@@ -1031,12 +1141,23 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
+        })
+        .finally(() => {
+          inFlight = false;
         });
+    };
     void load();
-    const t = setInterval(load, 5000);
+    const t = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 5000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId]);
 
@@ -1049,12 +1170,48 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return () => clearTimeout(timer);
   }, [sseLive]);
 
-  // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
+  const [tabVisible, setTabVisible] = React.useState(
+    () => typeof document === "undefined" || document.visibilityState === "visible",
+  );
+  React.useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => setTabVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  const hasLiveLivenessTick = React.useMemo(() => {
+    if (sending || mainChatRunning) return true;
+    if (
+      intents.some(
+        (n) =>
+          !n.inherited &&
+          n.state !== "done" &&
+          n.state !== "blocked" &&
+          n.state !== "exhausted" &&
+          n.state !== "stopped" &&
+          n.state !== "deleted" &&
+          n.state !== "paused" &&
+          n.state !== "open",
+      )
+    ) {
+      return true;
+    }
+    const now = Date.now();
+    return Object.values(store).some((s) => {
+      if (!s.lastTs) return false;
+      const t = Date.parse(s.lastTs);
+      return t > 0 && now - t < STREAM_WINDOW_MS;
+    });
+  }, [sending, mainChatRunning, intents, store]);
+
+  // Re-render on a timer only while a session is live/streaming and the tab is visible.
   const [, setTick] = React.useState(0);
   React.useEffect(() => {
+    if (!tabVisible || !hasLiveLivenessTick) return;
     const id = setInterval(() => setTick((t) => t + 1), 1500);
     return () => clearInterval(id);
-  }, []);
+  }, [tabVisible, hasLiveLivenessTick]);
 
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from
@@ -1078,6 +1235,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
     snapshotRef.current = 0;
+    systemWindowStartRef.current = null;
+    pendingSseFramesRef.current = [];
+    if (sseFlushTimerRef.current !== null) {
+      clearTimeout(sseFlushTimerRef.current);
+      sseFlushTimerRef.current = null;
+    }
+    if (sseFlushRafRef.current !== null) {
+      cancelAnimationFrame(sseFlushRafRef.current);
+      sseFlushRafRef.current = null;
+    }
     llmToastSeqRef.current = new Set();
     reqTokenRef.current = {};
     // Reserve the initial main key so the active-session effect (which fires for main on
@@ -1158,7 +1325,61 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             unread: 0,
           };
         });
-        // Open the single task SSE from the snapshot cursor.
+        // Open the single task SSE from the snapshot cursor, coalescing bursts via batch timer + rAF.
+        const flushSseFrames = () => {
+          if (!alive || pendingSseFramesRef.current.length === 0) return;
+          const batch = pendingSseFramesRef.current.splice(0);
+          const grouped = new Map<string, Activity[]>();
+          for (const frame of batch) {
+            const key = sessionKeyOf(frame);
+            const list = grouped.get(key);
+            if (list) list.push(frame);
+            else grouped.set(key, [frame]);
+          }
+          setStore((prev) => {
+            const next = { ...prev };
+            const activeK = activeKeyRef.current;
+            for (const [k, frames] of grouped) {
+              const cur = next[k] ?? emptyState();
+              const latestTs = frames[frames.length - 1]?.ts || cur.lastTs;
+              if (!cur.loaded && !cur.loading && k !== activeK) {
+                const accounting = frames.filter((f) => f.kind === "usage" || f.kind === "result");
+                const accountingItems = accounting.length > 0 ? mergeBySeq(cur.items, accounting).slice(-4) : cur.items;
+                next[k] = { ...cur, items: accountingItems, lastTs: latestTs, unread: cur.unread + frames.length };
+                continue;
+              }
+              let items = mergeBySeq(cur.items, frames);
+              let hasMore = cur.hasMore;
+              let earliestSeq = cur.earliestSeq;
+              const trimmable = k !== activeK || atBottomRef.current;
+              if (trimmable && items.length > MAX_KEEP) {
+                items = items.slice(items.length - MAX_KEEP);
+                hasMore = true;
+                earliestSeq = items[0].seq;
+              }
+              const unread = k === activeK ? 0 : cur.unread + frames.length;
+              next[k] = { ...cur, items, lastTs: latestTs, unread, hasMore, earliestSeq };
+            }
+            return next;
+          });
+        };
+
+        const scheduleSseFlush = () => {
+          if (sseFlushTimerRef.current !== null || sseFlushRafRef.current !== null) return;
+          sseFlushTimerRef.current = setTimeout(() => {
+            sseFlushTimerRef.current = null;
+            if (!alive) return;
+            if (typeof requestAnimationFrame === "function") {
+              sseFlushRafRef.current = requestAnimationFrame(() => {
+                sseFlushRafRef.current = null;
+                flushSseFrames();
+              });
+            } else {
+              flushSseFrames();
+            }
+          }, 64);
+        };
+
         const es = new EventSource(
           sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
         );
@@ -1194,39 +1415,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 // The periodic resolver poll will retry if this event-triggered refresh fails.
               });
           }
-          const k = sessionKeyOf(a);
           if (a.intent_id && (a.kind === "result" || a.is_error)) {
             void refreshIntentsNowRef.current();
           }
-          setStore((prev) => {
-            const cur = prev[k] ?? emptyState();
-            const activeK = activeKeyRef.current;
-            // Merge into sessions that are loaded, actively loading, or the current
-            // view (so returning is instant + a frame that lands mid-load isn't lost).
-            // A cold, inactive session also keeps a tiny accounting tail so the
-            // sidebar can add the latest unfinished usage without loading history.
-            if (!cur.loaded && !cur.loading && k !== activeK) {
-              const accountingItems =
-                a.kind === "usage" || a.kind === "result" ? mergeBySeq(cur.items, [a]).slice(-4) : cur.items;
-              return {
-                ...prev,
-                [k]: { ...cur, items: accountingItems, lastTs: a.ts, unread: cur.unread + 1 },
-              };
-            }
-            let items = mergeBySeq(cur.items, [a]);
-            // Memory bound: trim oldest when over cap (older re-fetched on scroll-up),
-            // but never while the user is reading this session's history (scrolled up).
-            let hasMore = cur.hasMore;
-            let earliestSeq = cur.earliestSeq;
-            const trimmable = k !== activeK || atBottomRef.current;
-            if (trimmable && items.length > MAX_KEEP) {
-              items = items.slice(items.length - MAX_KEEP);
-              hasMore = true;
-              earliestSeq = items[0].seq;
-            }
-            const unread = k === activeK ? 0 : cur.unread + 1;
-            return { ...prev, [k]: { ...cur, items, lastTs: a.ts, unread, hasMore, earliestSeq } };
-          });
+          pendingSseFramesRef.current.push(a);
+          scheduleSseFlush();
         };
       })
       .catch((err) => {
@@ -1238,29 +1431,26 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
     return () => {
       alive = false;
+      if (sseFlushTimerRef.current !== null) {
+        clearTimeout(sseFlushTimerRef.current);
+        sseFlushTimerRef.current = null;
+      }
+      if (sseFlushRafRef.current !== null) {
+        cancelAnimationFrame(sseFlushRafRef.current);
+        sseFlushRafRef.current = null;
+      }
+      pendingSseFramesRef.current = [];
       esRef.current?.close();
       esRef.current = null;
     };
   }, [taskId, patchStore, swt]);
 
-  // Reopen only the stream for language changes. Keep the selected session,
-  // transcript, unread counters, and unsent drafts intact.
-  React.useEffect(() => {
-    const previous = esRef.current;
-    if (MOCK || !previous) return;
-    previous.close();
-    const stream = new EventSource(
-      sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
-    );
-    stream.onopen = previous.onopen;
-    stream.onerror = previous.onerror;
-    stream.onmessage = previous.onmessage;
-    esRef.current = stream;
-  }, [taskId]);
-
   React.useEffect(() => {
     let active = true;
-    const load = () =>
+    let inFlight = false;
+    const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .taskIntentAssets(taskId)
         .then((assets) => {
@@ -1268,12 +1458,23 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           // The next poll retries; Worker controls and transcripts remain available.
+        })
+        .finally(() => {
+          inFlight = false;
         });
+    };
     void load();
-    const timer = setInterval(load, 5000);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 5000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       active = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId]);
 
@@ -1286,10 +1487,17 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     setOlderIntentsHasMore(false);
     void refreshIntentsNow();
     const t = setInterval(() => {
-      void refreshIntentsNow();
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void refreshIntentsNow();
+      }
     }, 5000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void refreshIntentsNow();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [refreshIntentsNow]);
 
@@ -2134,30 +2342,45 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               })()}
               {active.role === "worker" && <WorkerStatusPill status={active.status} />}
               <SideQuestionButton side={side} />
-              {activeResolution && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Badge
-                      variant="outline"
-                      className="max-w-32 shrink-0 border-border/80 font-mono text-[10px] font-normal"
-                      aria-label={
-                        activeResolution.available
-                          ? swt("interface.m0732", { p0: resolutionLabel(activeResolution) })
-                          : swt("interface.m0733")
-                      }
-                    >
-                      <span className="truncate">
-                        {activeResolution.available ? resolutionLabel(activeResolution) : swt("interface.m0733")}
-                      </span>
-                    </Badge>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom" className="max-w-xs [overflow-wrap:anywhere]">
-                    {activeResolution.available
-                      ? [resolutionLabel(activeResolution), activeResolution.model].filter(Boolean).join(" / ")
-                      : activeResolution.reason || swt("interface.m0734")}
-                  </TooltipContent>
-                </Tooltip>
-              )}
+              {activeResolution &&
+                (() => {
+                  const resDisplay = formatActiveLLMDisplay({
+                    model: activeResolution.effective_model || activeResolution.model,
+                    profileName: activeResolution.effective_profile_name || activeResolution.name,
+                    overrideSource: activeResolution.override_source,
+                    providerRouting: activeResolution.effective_provider_routing ?? activeResolution.provider_routing,
+                  });
+                  return (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "max-w-44 shrink-0 border-border/80 font-mono text-[10px] font-normal",
+                            resDisplay.hasOverride &&
+                              "border-cyan-500/45 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300",
+                          )}
+                          aria-label={
+                            activeResolution.available
+                              ? swt("interface.m0732", { p0: resolutionLabel(activeResolution) })
+                              : swt("interface.m0733")
+                          }
+                        >
+                          <span className="truncate">
+                            {activeResolution.available
+                              ? resDisplay.primaryLabel || resolutionLabel(activeResolution)
+                              : swt("interface.m0733")}
+                          </span>
+                        </Badge>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom" className="max-w-xs [overflow-wrap:anywhere]">
+                        {activeResolution.available
+                          ? resDisplay.tooltip || resolutionLabel(activeResolution)
+                          : activeResolution.reason || swt("interface.m0734")}
+                      </TooltipContent>
+                    </Tooltip>
+                  );
+                })()}
               {activeAssets && activeAssets.length > 0 && <WorkerAssetBadge assets={activeAssets} />}
               {active.inherited && active.source_task_id && (
                 <Badge variant="outline" className="font-mono text-[10px]">
@@ -2251,6 +2474,20 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             {isMain && <ChatParentLink controls={controls} onNavigate={navigateHistory} />}
             <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
               <div className="min-w-0 max-w-full p-4" ref={contentRef}>
+                {isSystem && activeState?.hasMore && !activeState.loadingMore && (
+                  <div className="flex justify-center pb-3">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-3 text-xs"
+                      onClick={() => loadEarlier("system", viewport)}
+                    >
+                      <RotateCwIcon className="size-3.5" />
+                      Load older
+                    </Button>
+                  </div>
+                )}
                 {activeState?.loadingMore && (
                   <div className="flex items-center justify-center gap-2 pb-2 text-xs text-muted-foreground">
                     <Loader2Icon className="size-3.5 animate-spin" />

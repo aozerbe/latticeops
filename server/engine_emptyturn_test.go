@@ -2,10 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/aozerbe/latticeops/agent"
 )
 
 // Detect and continue empty turns (thinking only, without text or tools); see steerHooks.Stop.
@@ -167,6 +171,16 @@ func TestHasUnparsedToolMarkup(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "truncated quote after sw_tool tag",
+			msgs: []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`<sw_tool"`)}}},
+			want: true,
+		},
+		{
+			name: "corrupted attribute on sw_tool tag",
+			msgs: []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`<sw_tool" replace_all="false">{"name":"Bash","arguments":{"command":"id"}}`)}}},
+			want: true,
+		},
+		{
 			name: "leaked control tokens",
 			msgs: []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("<|close|>argument<|sep|><|close|>call<|sep|>")}}},
 			want: true,
@@ -177,6 +191,34 @@ func TestHasUnparsedToolMarkup(t *testing.T) {
 				llm.TextBlock("<sw_tool>ignored</sw_tool>"),
 				{Type: llm.BlockToolUse, ID: "t1", Name: "Bash"},
 			}}},
+			want: false,
+		},
+		{
+			name: "code snippet inside tool_call explanation when native call succeeded",
+			msgs: []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.TextBlock("Example:\n<tool_call>\n```go\nfmt.Println(\"ok\")\n```\n</tool_call>"),
+				{Type: llm.BlockToolUse, ID: "t2", Name: "Read"},
+			}}},
+			want: false,
+		},
+		{
+			name: "unparsed function_call tag",
+			msgs: []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`<function_call>{"name":"Bash","arguments":{"command":"id"}}</function_call>`)}}},
+			want: true,
+		},
+		{
+			name: "fenced tool JSON block",
+			msgs: []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("Running:\n```json\n{\"name\":\"Bash\",\"arguments\":{\"command\":\"id\"}}\n```")}}},
+			want: true,
+		},
+		{
+			name: "deepseek fullwidth tool call control token",
+			msgs: []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("<｜tool▁calls▁begin｜>Bash")}}},
+			want: true,
+		},
+		{
+			name: "normal go code block and non-tool json",
+			msgs: []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("Config:\n```json\n{\"name\":\"demo\",\"version\":\"1.0\"}\n```\n```go\nfunc main() {}\n```")}}},
 			want: false,
 		},
 	}
@@ -193,15 +235,106 @@ func TestSteerHooksStopNudgesUnparsedToolMarkup(t *testing.T) {
 		Content: []llm.ContentBlock{llm.TextBlock(`<sw_tool>{"name":"Bash","arguments":{"command":"broken"}}</sw_tool>`)},
 	}}
 
-	h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
-	prevent, blocking, _ := h.Stop(context.Background(), unparsed)
-	if prevent || len(blocking) != 1 || blocking[0] != malformedToolCallNudge {
-		t.Fatalf("expected malformedToolCallNudge, got prevent=%v blocking=%v", prevent, blocking)
-	}
+	t.Run("devin bridge receives sw_tool repair guidance", func(t *testing.T) {
+		h := steerHooks{
+			nudges:        &atomic.Int64{},
+			limit:         defaultEmptyTurnNudges,
+			isDevinBridge: func() bool { return true },
+		}
+		prevent, blocking, _ := h.Stop(context.Background(), unparsed)
+		if prevent || len(blocking) != 1 || blocking[0] != devinMalformedToolCallNudge {
+			t.Fatalf("expected devinMalformedToolCallNudge, got prevent=%v blocking=%v", prevent, blocking)
+		}
+		if !strings.Contains(blocking[0], `<sw_tool>{"name":"<tool_name>","arguments":{}}</sw_tool>`) {
+			t.Fatalf("expected <sw_tool> repair guidance, got %q", blocking[0])
+		}
+	})
 
-	h.nudges.Store(int64(defaultEmptyTurnNudges))
-	_, blocking, _ = h.Stop(context.Background(), unparsed)
-	if len(blocking) != 0 {
-		t.Fatalf("expected no nudge after hitting continuation limit, got %v", blocking)
+	t.Run("native tool-calling endpoint forbids raw XML/Markdown tags", func(t *testing.T) {
+		h := steerHooks{
+			nudges:        &atomic.Int64{},
+			limit:         defaultEmptyTurnNudges,
+			isDevinBridge: func() bool { return false },
+		}
+		prevent, blocking, _ := h.Stop(context.Background(), unparsed)
+		if prevent || len(blocking) != 1 || blocking[0] != nativeMalformedToolCallNudge {
+			t.Fatalf("expected nativeMalformedToolCallNudge, got prevent=%v blocking=%v", prevent, blocking)
+		}
+		if !strings.Contains(blocking[0], "structured tool_calls API") || !strings.Contains(blocking[0], "Do NOT emit <tool_call>") {
+			t.Fatalf("expected native tool_calls repair guidance, got %q", blocking[0])
+		}
+	})
+
+	t.Run("stops nudging after continuation limit", func(t *testing.T) {
+		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
+		h.nudges.Store(int64(defaultEmptyTurnNudges))
+		_, blocking, _ := h.Stop(context.Background(), unparsed)
+		if len(blocking) != 0 {
+			t.Fatalf("expected no nudge after hitting continuation limit, got %v", blocking)
+		}
+	})
+}
+
+func TestIsDevinACPBridgeEndpoint(t *testing.T) {
+	cases := []struct {
+		name    string
+		format  string
+		baseURL string
+		model   string
+		prof    string
+		want    bool
+	}{
+		{"secondary bridge 4098", "openai", "http://127.0.0.1:4098/v1", "swe-2-1-high", "Devin Secondary", true},
+		{"primary bridge 4099", "openai", "http://localhost:4099/v1", "swe-2-flash-high", "Primary Failover", true},
+		{"openrouter deepseek", "openai", "https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash-1214", "OpenRouter", false},
+		{"openai official", "openai", "https://api.openai.com/v1", "gpt-5", "OpenAI", false},
+		{"anthropic", "anthropic", "https://api.anthropic.com", "claude-sonnet-4-5", "Anthropic", false},
+		{"ollama local", "ollama", "http://127.0.0.1:11434", "qwen3", "Ollama", false},
+		{"local vllm openai", "openai", "http://127.0.0.1:8000/v1", "deepseek-r1", "Local DeepSeek", false},
+	}
+	for _, tc := range cases {
+		if got := isDevinACPBridgeEndpoint(tc.format, tc.baseURL, tc.model, tc.prof); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestIsReadOnlyDiagnosticToolIncludesMCPSearch(t *testing.T) {
+	for _, name := range []string{"mcp_search", "SearchExtraTools", "ToolSearch"} {
+		if !isReadOnlyDiagnosticTool(name) {
+			t.Errorf("expected %q to be read-only diagnostic tool", name)
+		}
+	}
+	for _, name := range []string{"Bash", "mcp_exec", "Write"} {
+		if isReadOnlyDiagnosticTool(name) {
+			t.Errorf("expected %q NOT to be read-only diagnostic tool", name)
+		}
+	}
+}
+
+func TestShouldPreserveSettlementCompletion(t *testing.T) {
+	wroteFacts := agent.WriteCounts{Facts: 5, Findings: 1}
+	emptyWrites := agent.WriteCounts{}
+
+	if !shouldPreserveSettlementCompletion(harness.ReasonTimeout, nil, wroteFacts, true) {
+		t.Fatal("expected ReasonTimeout with recorded facts/findings and summary to preserve completion")
+	}
+	if !shouldPreserveSettlementCompletion(harness.ReasonMaxTurns, nil, wroteFacts, true) {
+		t.Fatal("expected ReasonMaxTurns with recorded facts/findings and summary to preserve completion")
+	}
+	if !shouldPreserveSettlementCompletion(harness.ReasonTimeout, context.Canceled, wroteFacts, true) {
+		t.Fatal("expected hard-cancelled settlement after recorded work and summary to preserve completion")
+	}
+	if !shouldPreserveSettlementCompletion(harness.ReasonCompleted, nil, emptyWrites, false) {
+		t.Fatal("expected ReasonCompleted without error to remain done")
+	}
+	if shouldPreserveSettlementCompletion(harness.ReasonTimeout, nil, emptyWrites, true) {
+		t.Fatal("timeout with zero recorded writes must stay exhausted")
+	}
+	if shouldPreserveSettlementCompletion(harness.ReasonTimeout, nil, wroteFacts, false) {
+		t.Fatal("timeout without terminal summary must stay exhausted")
+	}
+	if shouldPreserveSettlementCompletion(harness.ReasonModelError, errors.New("boom"), wroteFacts, true) {
+		t.Fatal("model_error must not be converted to preserved completion")
 	}
 }

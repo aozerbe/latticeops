@@ -718,6 +718,25 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "binary": false, "content": string(data)})
 }
 
+func isLikelyBinaryFilename(name string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(name)))
+	switch ext {
+	case ".elf", ".exe", ".dll", ".so", ".dylib", ".bin", ".macho",
+		".o", ".a", ".lib", ".obj", ".pdb", ".wasm",
+		".apk", ".ipa", ".jar", ".war", ".ear",
+		".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".rar",
+		".pdf", ".sqlite", ".sqlite3", ".db", ".pyc", ".pyo", ".class",
+		".iso", ".img", ".qcow2", ".vmdk", ".gguf", ".onnx", ".pt", ".pth", ".safetensors",
+		".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+		".mp3", ".mp4", ".wav", ".avi", ".woff", ".woff2", ".ttf", ".otf", ".eot":
+		return true
+	default:
+		return false
+	}
+}
+
+// workspacePathStats collects bounded directory/file metadata without opening
+// or reading file contents synchronously; single-file binary inspection stays in wsRead.
 func workspacePathStats(abs string) wsStats {
 	var stats wsStats
 	fi, err := os.Stat(abs)
@@ -727,9 +746,7 @@ func workspacePathStats(abs string) wsStats {
 	if !fi.IsDir() {
 		stats.FileCount = 1
 		stats.TotalBytes = fi.Size()
-		if fi.Size() > maxWorkspaceRead {
-			stats.BinaryCount = 1
-		} else if hdr, err := readBoundedHeader(abs, 512); err == nil && isBinarySample(hdr) {
+		if fi.Size() > maxWorkspaceRead || isLikelyBinaryFilename(fi.Name()) {
 			stats.BinaryCount = 1
 		}
 		return stats
@@ -758,9 +775,7 @@ func workspacePathStats(abs string) wsStats {
 		}
 		stats.FileCount++
 		stats.TotalBytes += info.Size()
-		if info.Size() > maxWorkspaceRead {
-			stats.BinaryCount++
-		} else if hdr, herr := readBoundedHeader(p, 512); herr == nil && isBinarySample(hdr) {
+		if info.Size() > maxWorkspaceRead || isLikelyBinaryFilename(d.Name()) {
 			stats.BinaryCount++
 		}
 		return nil
@@ -890,11 +905,12 @@ func (s *Server) taskWorkspace(w http.ResponseWriter, r *http.Request) {
 	if workspaceRoot == "" {
 		workspaceRoot = "tasks/" + t.ID
 	}
+	artifactsDir := "tasks/" + t.ID
 
 	entries := []wsEntry{}
 	var stats wsStats
 	if abs, ok := s.wsResolve(workspaceRoot); ok {
-		if workspaceRoot == "tasks/"+t.ID {
+		if workspaceRoot == artifactsDir {
 			if _, err := os.Stat(abs); os.IsNotExist(err) {
 				_ = os.MkdirAll(abs, 0o755)
 			}
@@ -907,24 +923,60 @@ func (s *Server) taskWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	artifactsEntries := entries
+	artifactsStats := stats
+	if artifactsDir != workspaceRoot {
+		artifactsEntries = []wsEntry{}
+		artifactsStats = wsStats{}
+		if abs, ok := s.wsResolve(artifactsDir); ok {
+			if _, err := os.Stat(abs); os.IsNotExist(err) {
+				_ = os.MkdirAll(abs, 0o755)
+			}
+			if fi, err := os.Stat(abs); err == nil && fi.IsDir() {
+				if list, lerr := s.listDirEntries(abs); lerr == nil {
+					artifactsEntries = list
+				}
+				artifactsStats = workspacePathStats(abs)
+			}
+		}
+	}
+
 	convsOut := []*db.Conversation{}
 	if s.m != nil && s.m.PG() != nil {
 		var taskIDs []int64
 		if tid > 0 {
 			taskIDs = []int64{tid}
 		}
-		if rows, err := s.m.PG().ListConversationsByContext(taskIDs, workspaceRoot); err == nil && rows != nil {
-			convsOut = rows
+		seenConv := map[int64]bool{}
+		addConvs := func(pathFilter string) {
+			rows, err := s.m.PG().ListConversationsByContext(taskIDs, pathFilter)
+			if err != nil {
+				return
+			}
+			for _, row := range rows {
+				if row == nil || seenConv[row.ID] {
+					continue
+				}
+				seenConv[row.ID] = true
+				convsOut = append(convsOut, row)
+			}
+		}
+		addConvs(workspaceRoot)
+		if artifactsDir != workspaceRoot {
+			addConvs(artifactsDir)
 		}
 	}
 
 	writeJSON(w, 200, map[string]any{
-		"task_id":        t.ID,
-		"workspace_root": workspaceRoot,
-		"source_dir":     sourceDir,
-		"entries":        entries,
-		"conversations":  convsOut,
-		"stats":          stats,
+		"task_id":           t.ID,
+		"workspace_root":    workspaceRoot,
+		"source_dir":        sourceDir,
+		"artifacts_dir":     artifactsDir,
+		"entries":           entries,
+		"artifacts_entries": artifactsEntries,
+		"conversations":     convsOut,
+		"stats":             stats,
+		"artifacts_stats":   artifactsStats,
 	})
 }
 

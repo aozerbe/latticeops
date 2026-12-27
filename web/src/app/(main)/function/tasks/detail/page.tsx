@@ -18,6 +18,7 @@ import {
 import { toast } from "sonner";
 
 import { VpnStatusPill } from "@/app/(main)/_components/vpn-status-pill";
+import { OpenRouterOverrideFields } from "@/components/openrouter-override-editor";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -50,7 +51,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useI18n } from "@/i18n";
 import { translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
-import type { LLMProfile, Task } from "@/lib/types";
+import { hasOpenRouterOverride, normalizeOpenRouterOverride, summarizeProviderRouting } from "@/lib/openrouter";
+import type { LLMProfile, OpenRouterOverride, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { buildWorkspaceHubLink, normalizeTaskKind, TASK_KIND_META } from "@/lib/workspace-helpers";
 
@@ -151,6 +153,10 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   const [activeProfileID, setActiveProfileID] = React.useState(
     task.active_llm_profile_id ? String(task.active_llm_profile_id) : (taskProfileIDs(task)[0] ?? ""),
   );
+  const [openrouterOverride, setOpenrouterOverride] = React.useState<OpenRouterOverride | null>(
+    () => task.openrouter_override ?? null,
+  );
+  const [overrideOpen, setOverrideOpen] = React.useState(() => hasOpenRouterOverride(task.openrouter_override));
   const [saving, setSaving] = React.useState(false);
   const popoverContentRef = React.useRef<HTMLDivElement>(null);
 
@@ -166,14 +172,17 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   if (exhausted) activeID = "";
   if (task.active_llm_profile_id) activeID = String(task.active_llm_profile_id);
   const activeProfile = profiles.find((profile) => profile.id === activeID);
-  const currentLabel = exhausted
+  const taskOvActive = hasOpenRouterOverride(task.openrouter_override);
+  const baseLabel = exhausted
     ? swt("interface.m0785")
     : (activeProfile?.name ?? (activeID ? swt("interface.m0786", { p0: activeID }) : swt("interface.m0787")));
+  const currentLabel = task.openrouter_override?.model ? `${task.openrouter_override.model}` : baseLabel;
   const activeIndex = chain.indexOf(activeID);
   const backupCount = activeIndex >= 0 ? Math.max(0, chain.length - activeIndex - 1) : 0;
   const currentTitle = [
-    currentLabel,
-    activeProfile?.model,
+    baseLabel,
+    task.openrouter_override?.model ? task.openrouter_override.model : activeProfile?.model,
+    summarizeProviderRouting(task.openrouter_override?.provider_routing),
     backupCount > 0 ? swt("interface.m0788", { p0: backupCount }) : "",
   ]
     .filter(Boolean)
@@ -188,6 +197,8 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
     const next = taskProfileIDs(task);
     setProfileIDs(next);
     setActiveProfileID(task.active_llm_profile_id ? String(task.active_llm_profile_id) : (next[0] ?? ""));
+    setOpenrouterOverride(task.openrouter_override ?? null);
+    setOverrideOpen(hasOpenRouterOverride(task.openrouter_override));
   }, [task]);
 
   const handleOpenChange = (next: boolean) => {
@@ -203,10 +214,12 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   const save = async () => {
     setSaving(true);
     try {
+      const nextOv = normalizeOpenRouterOverride(openrouterOverride) ?? null;
       const result = await api.updateTaskLLMProfiles(
         task.id,
         profileIDs.map(Number),
         activeProfileID ? Number(activeProfileID) : undefined,
+        nextOv,
       );
       if (result.switch_event) {
         toast.info(result.switch_event.summary, { id: `task-${task.id}-llm-${result.switch_event.seq}` });
@@ -232,15 +245,25 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
         <Button
           size="sm"
           variant={exhausted ? "destructive" : "outline"}
+          className={cn(taskOvActive && !exhausted && "border-cyan-500/45 bg-cyan-500/10")}
           aria-label={swt("interface.m0795")}
           title={currentTitle}
         >
           <BrainIcon data-icon="inline-start" />
-          <span className="hidden max-w-36 truncate lg:inline">{currentLabel}</span>
+          <span className="hidden max-w-40 truncate lg:inline">{currentLabel}</span>
+          {taskOvActive && (
+            <Badge variant="outline" className="hidden h-4 border-cyan-500/40 px-1 font-mono text-[9px] xl:inline-flex">
+              OR
+            </Badge>
+          )}
           {backupCount > 0 && <span className="hidden text-muted-foreground xl:inline">+{backupCount}</span>}
         </Button>
       </PopoverTrigger>
-      <PopoverContent ref={popoverContentRef} align="start" className="w-[min(28rem,calc(100vw-2rem))] gap-4 p-4">
+      <PopoverContent
+        ref={popoverContentRef}
+        align="start"
+        className="max-h-[85svh] w-[min(34rem,calc(100vw-2rem))] gap-4 overflow-y-auto p-4"
+      >
         <PopoverHeader>
           <PopoverTitle>{swt("interface.m0796")}</PopoverTitle>
           <PopoverDescription>{editorDescription}</PopoverDescription>
@@ -264,6 +287,52 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           disabled={saving}
           portalContainer={popoverContentRef}
         />
+
+        <Separator />
+
+        <div className="grid gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="font-medium text-xs">{swt("providers.openrouterTaskOverrideTitle")}</div>
+              <p className="text-[11px] text-muted-foreground">{swt("providers.openrouterTaskOverrideDesc")}</p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {hasOpenRouterOverride(openrouterOverride) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2 text-destructive text-xs hover:text-destructive"
+                  disabled={saving}
+                  onClick={() => setOpenrouterOverride(null)}
+                >
+                  {swt("providers.openrouterClearOverride")}
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 px-2 text-xs"
+                onClick={() => setOverrideOpen((v) => !v)}
+              >
+                {overrideOpen ? "Hide" : "Configure"}
+              </Button>
+            </div>
+          </div>
+
+          {overrideOpen && (
+            <div className="rounded-lg border border-border/80 bg-muted/15 p-3">
+              <OpenRouterOverrideFields
+                idPrefix={`task-${task.id}-or`}
+                value={openrouterOverride}
+                onChange={setOpenrouterOverride}
+                disabled={saving}
+                compact
+              />
+            </div>
+          )}
+        </div>
 
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
@@ -310,7 +379,10 @@ function TaskDetailInner() {
 
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
+    let inFlight = false;
+    const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .interceptTask(id)
         .then((rows) => {
@@ -318,12 +390,23 @@ function TaskDetailInner() {
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
+        })
+        .finally(() => {
+          inFlight = false;
         });
+    };
     void load();
-    const t = setInterval(load, 5000);
+    const t = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 5000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [id]);
 
@@ -358,8 +441,17 @@ function TaskDetailInner() {
   }, [id]);
   React.useEffect(() => {
     load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") load();
+    }, 5000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [load]);
 
   async function togglePause() {

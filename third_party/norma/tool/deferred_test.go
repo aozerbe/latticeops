@@ -41,6 +41,24 @@ func TestUnlockSet(t *testing.T) {
 	if got := s.List(); len(got) != 3 || got[0] != "a" || got[2] != "c" {
 		t.Fatalf("List not sorted/complete: %v", got)
 	}
+	s.SetPrefixSkillGate("mcp__intel__", "blackarch-toolkit")
+	if s.Allowed("mcp__intel__searchsploit") {
+		t.Fatal("gated prefix should not be allowed before AddPrefix")
+	}
+	if got := s.SkillGate("mcp__intel__searchsploit"); got != "blackarch-toolkit" {
+		t.Fatalf("SkillGate=%q, want blackarch-toolkit", got)
+	}
+	s.AddPrefix("mcp__intel__")
+	if !s.Has("mcp__intel__searchsploit") || !s.Allowed("mcp__intel__searchsploit") {
+		t.Fatal("AddPrefix should unlock matching tools")
+	}
+	var nilSet *UnlockSet
+	if nilSet.Has("anything") {
+		t.Fatal("nil UnlockSet.Has must return false")
+	}
+	if !nilSet.Allowed("anything") {
+		t.Fatal("nil UnlockSet.Allowed must return true")
+	}
 }
 
 func TestRenderDeferredToolsBlock(t *testing.T) {

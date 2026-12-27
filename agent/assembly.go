@@ -8,6 +8,7 @@ import (
 	"log"
 	"runtime/debug"
 
+	"github.com/Autumn-27/norma/harness"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -18,16 +19,37 @@ import (
 // from history on a resumed session (design doc C2).
 type DeferredInfo struct {
 	FindingGuidance string            // derived from the final permitted tools, including DB overrides
-	Deferred        []string          // all MCP tool names (schema withheld)
-	GlobalNames     []string          // MCP names to list in the system-prompt block
-	Unlock          *actool.UnlockSet // shared call-gate; nil when no MCP tools
+	MCPBlock        string            // compact <mcp-code-mode> prompt block for visible MCP servers
+	Deferred        []string          // non-MCP deferred tool names (schema withheld)
+	GlobalNames     []string          // non-MCP deferred names to list in the system-prompt block
+	Unlock          *actool.UnlockSet // shared call-gate; nil when no MCP or deferred tools
 	UnlockSkill     func(skillName string)
 	// InjectSkills are visible skills whose instruction bodies get injected into
 	// the agent's system prompt as code-owned guidance (e.g. the host toolkit on
 	// Arch/BlackArch hosts). Their `mcps:`-gated servers are promoted to global
-	// deferred availability, so their names appear in the deferred-tools block
-	// and are callable without a Skill() load.
+	// availability without requiring a Skill() load.
 	InjectSkills []InjectedSkill
+}
+
+type toolHooksKey struct{}
+
+// WithToolHooks attaches a HookRunner (e.g. Guard.Hooks()) to ctx so composite
+// tools assembled by ToolAugment (such as mcp_exec) can enforce PreToolUse and
+// PostToolUse hooks on inner canonical MCP tool calls.
+func WithToolHooks(ctx context.Context, hooks harness.HookRunner) context.Context {
+	if ctx == nil || hooks == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, toolHooksKey{}, hooks)
+}
+
+// ToolHooksFrom returns the HookRunner attached via WithToolHooks, if any.
+func ToolHooksFrom(ctx context.Context) harness.HookRunner {
+	if ctx == nil {
+		return nil
+	}
+	h, _ := ctx.Value(toolHooksKey{}).(harness.HookRunner)
+	return h
 }
 
 // InjectedSkill is one skill preloaded into the system prompt. Name is the
@@ -86,6 +108,9 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	}
 	return out, def, cleanup
 }
+
+// GuardPanic wraps a CoreTool so any panic inside Call becomes a clean tool error.
+func GuardPanic(t actool.CoreTool) actool.CoreTool { return guardPanic(t) }
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The
 // harness runs each tool on its own goroutine, so a panic inside a handler can't

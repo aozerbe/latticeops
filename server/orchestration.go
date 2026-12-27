@@ -548,7 +548,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedMainAgentKillWorkBinding()
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()     // One-time goals prompt version adding operation-constraint extraction.
-	s.reseedMainAgentPrompt() // One-time main-agent prompt guidance to ask about goals when adding intents after completion.
+	s.reseedMainAgentPrompt() // One-time main-agent prompt revision adding authorized-engagement framing (stock/legacy only).
+	s.reseedMasterPrompt()    // One-time master prompt revision authorizing configured external engagements (stock/legacy only).
 	s.reseedPlannerPrompt()   // One-time planner prompt revision for justified zero-intent rounds and quantitative acceptance checks.
 	s.reseedWorkerPrompt()    // One-time worker prompt revision adding evidence requirements for negative conclusions.
 	if !s.seedReporterAgent() {
@@ -663,13 +664,11 @@ func (s *Server) reseedGoalsPrompt() {
 	log.Print(locale.Text(locale.ServerDefault(), "[prompts] Added goals default version with constraint extraction (one-time)"))
 }
 
-// reseedMainAgentPrompt refreshes the main-agent code default, adding guidance to ask whether
-// manually submitted intents after goal completion should become formal goals. First-insert-only
-// SeedPromptIfEmpty cannot update existing versions; ResetPromptToDefault appends and selects a new one.
-// Previous customizations remain recoverable in history. A settings flag allows one attempt; fresh databases
-// already receive the latest default. This follows the same structure as reseedGoalsPrompt.
+// reseedMainAgentPrompt refreshes the main-agent code default only when the active
+// DB prompt is empty or matches a known stock/legacy default SHA-256. Operator-customized
+// prompts are preserved byte-for-byte. Bump the flag for future default changes.
 func (s *Server) reseedMainAgentPrompt() {
-	const flag = "mainagent_prompt_goalless_intent_v1"
+	const flag = "mainagent_prompt_auth_framing_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -682,15 +681,49 @@ func (s *Server) reseedMainAgentPrompt() {
 	if tmpl == "" {
 		return
 	}
-	// Fresh seedPrompts already installed the current default; avoid appending a duplicate version.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil || cur == tmpl {
 		return
+	}
+	if !agent.IsStockOrLegacyPrompt(cur) {
+		return // Preserve customized operator prompt byte-for-byte.
 	}
 	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 		log.Printf(locale.Text(locale.ServerDefault(), "[prompts] Could not refresh the mainagent default: %v"), err)
 		return
 	}
-	log.Print(locale.Text(locale.ServerDefault(), "[prompts] Added mainagent default version with confirmation before new post-completion goals (one-time)"))
+	log.Print(locale.Text(locale.ServerDefault(), "[prompts] Added mainagent default version with authorized-engagement framing (one-time)"))
+}
+
+// reseedMasterPrompt refreshes the master-agent code default only when the active
+// DB prompt is empty or matches a known stock/legacy default SHA-256. Operator-customized
+// prompts are preserved byte-for-byte. Bump the flag for future default changes.
+func (s *Server) reseedMasterPrompt() {
+	const flag = "master_prompt_auth_framing_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // Attempt once regardless of success.
+	a, err := s.m.pg.GetAgentByKey("master")
+	if err != nil || a == nil {
+		return // No agent row yet: fresh-database seedPrompts will install the latest default without migration.
+	}
+	tmpl := agent.BuiltinPromptSeeds()["master"]
+	if tmpl == "" {
+		return
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil || cur == tmpl {
+		return
+	}
+	if !agent.IsStockOrLegacyPrompt(cur) {
+		return // Preserve customized operator prompt byte-for-byte.
+	}
+	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+		log.Printf(locale.Text(locale.ServerDefault(), "[prompts] Could not refresh the master default: %v"), err)
+		return
+	}
+	log.Print(locale.Text(locale.ServerDefault(), "[prompts] Added master default version with authorized-engagement framing (one-time)"))
 }
 
 // reseedPlannerPrompt refreshes the simplified planner default: restraint means deduplication only,

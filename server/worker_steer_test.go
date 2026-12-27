@@ -141,14 +141,14 @@ func TestSteerHooksPreToolUseAndStopDelivery(t *testing.T) {
 		if err := e.SteerWorkFrom(10, "operator", "SECRET_OPERATOR_TEXT"); err != nil {
 			t.Fatal(err)
 		}
-		for _, roTool := range []string{"get_worker_trace", "traffic_get", "graph_overview", "Read", "Grep", "LS"} {
+		for _, roTool := range []string{"get_worker_trace", "traffic_get", "graph_overview", "Read", "Grep", "LS", "record_fact", "report_finding"} {
 			block, msg, _ := h.PreToolUse(context.Background(), roTool, []byte(`{}`))
 			if block || msg != "" {
-				t.Fatalf("read-only tool %s under operator steer must pass through cleanly, got block=%v msg=%q", roTool, block, msg)
+				t.Fatalf("read-only or knowledge-write tool %s under operator steer must pass through cleanly, got block=%v msg=%q", roTool, block, msg)
 			}
 		}
 		if len(emitted) != 0 {
-			t.Fatalf("expected 0 steer activities while read-only diagnostics pass through, got %+v", emitted)
+			t.Fatalf("expected 0 steer activities while read-only/knowledge tools pass through, got %+v", emitted)
 		}
 
 		block, msg, _ := h.PreToolUse(context.Background(), "Bash", []byte(`{}`))
@@ -161,6 +161,12 @@ func TestSteerHooksPreToolUseAndStopDelivery(t *testing.T) {
 
 		if err := e.SteerWork(10, "PLANNER_CORRECTION"); err != nil {
 			t.Fatal(err)
+		}
+		for _, kwTool := range []string{"record_fact", "report_finding"} {
+			block, msg, _ = h.PreToolUse(context.Background(), kwTool, []byte(`{}`))
+			if block || msg != "" {
+				t.Fatalf("knowledge-write tool %s under planner correction must not be blocked, got block=%v msg=%q", kwTool, block, msg)
+			}
 		}
 		block, msg, _ = h.PreToolUse(context.Background(), "Read", []byte(`{}`))
 		if !block || !strings.Contains(msg, "[Live planner correction]") || !strings.Contains(msg, "PLANNER_CORRECTION") {

@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -254,5 +255,28 @@ func TestCleanupRemovesDir(t *testing.T) {
 	info, _ := m.Get(task.ID)
 	if info.Status == TaskRunning {
 		t.Fatalf("task still running after cleanup")
+	}
+}
+
+func TestBaseTaskDirIsUIDScopedAndOverridable(t *testing.T) {
+	t.Setenv("NORMA_TASK_DIR", "")
+	got := BaseTaskDir()
+	wantSuffix := fmt.Sprintf("norma-%d", os.Getuid())
+	if filepath.Base(got) != wantSuffix {
+		t.Fatalf("BaseTaskDir() = %q, want basename %q", got, wantSuffix)
+	}
+
+	custom := filepath.Join(t.TempDir(), "custom-norma")
+	t.Setenv("NORMA_TASK_DIR", custom)
+	if BaseTaskDir() != custom {
+		t.Fatalf("BaseTaskDir() override = %q, want %q", BaseTaskDir(), custom)
+	}
+	m, err := NewManagerInDir("sess-1", custom)
+	if err != nil {
+		t.Fatalf("NewManagerInDir: %v", err)
+	}
+	defer m.Cleanup()
+	if !strings.HasPrefix(m.dir, custom) {
+		t.Fatalf("m.dir = %q, want prefix %q", m.dir, custom)
 	}
 }

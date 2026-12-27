@@ -143,6 +143,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	base := actool.DefaultTools()
 	toolWrap := resolveToolWrap(ctx)
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, ToolWrap: toolWrap})
+	if c.guard != nil {
+		ctx = WithToolHooks(ctx, c.guard.Hooks())
+	}
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 

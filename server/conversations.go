@@ -392,6 +392,14 @@ func (s *Server) pgConversationMsgDetail(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, map[string]any{"detail": detail})
 }
 
+func (s *Server) pgConversationContext(w http.ResponseWriter, r *http.Request) {
+	_, c, ok := s.convByID(w, r)
+	if !ok {
+		return
+	}
+	s.chatContextHTTP(w, r, chatstate.SessionRef{ConversationID: c.ID})
+}
+
 // pgStopConversation aborts the in-flight run for one conversation (manual stop —
 // the run/stop button in the chat UI). It cancels only THIS session's agent run;
 // the P3 trigger queue is untouched, so the agent's next queued fire still starts.

@@ -955,6 +955,18 @@ class BridgeCompletionTests(BridgeTestCase):
         self.assertEqual(json.loads(tool_deltas[0]["function"]["arguments"]), {"cmd": "id"})
         self.assertEqual(frames[-1]["choices"][0]["finish_reason"], "tool_calls")
 
+    def test_corrupted_sw_tool_opening_tag_attributes_are_parsed(self):
+        text = '<sw_tool" replace_all="false">{"name":"Bash","arguments":{"command":"echo ok"}}</sw_tool>'
+        calls, remaining = extract_tool_calls(text, {"Bash"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "Bash")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"command": "echo ok"})
+        self.assertEqual(remaining.strip(), "")
+
+        flt = SSEToolFilter({"Bash"})
+        out = flt.feed('<sw_tool" replace_') + flt.feed('all="false">{"name":"Bash","arguments":{"command":"echo ok"}}</sw_tool>') + flt.finish()
+        self.assertEqual(out, "")
+
     def test_nonstreaming_undeclared_tool_block_remains_visible(self):
         tools = [{"type": "function", "function": {"name": "host_tool", "description": "run", "parameters": {"type": "object"}}}]
         status, body = self.request(
@@ -1294,6 +1306,45 @@ class BridgeCompletionTests(BridgeTestCase):
             time.sleep(0.05)
         _, health = self.request("/health", token=None)
         self.assertEqual(health["active_sessions"], 0)
+
+    def test_state_dir_is_uid_scoped_and_supports_override(self):
+        from acp_session import ACPSession, ACPSessionPool
+        from openai_wire import default_state_dir
+        from server import Config
+
+        old_acp = os.environ.pop("DEVIN_ACP_STATE_DIR", None)
+        old_bridge = os.environ.pop("DEVIN_BRIDGE_STATE_DIR", None)
+        old_token = os.environ.get("DEVIN_BRIDGE_TOKEN")
+        try:
+            os.environ["DEVIN_BRIDGE_TOKEN"] = TOKEN
+            expected_suffix = f"devin-acp-bridge-{os.getuid()}"
+            self.assertEqual(os.path.basename(default_state_dir()), expected_suffix)
+            self.assertEqual(os.path.basename(ACPSession("devin", "swe-2-1-high").state_dir), expected_suffix)
+            pool = ACPSessionPool("devin")
+            try:
+                self.assertEqual(os.path.basename(pool.state_dir), expected_suffix)
+            finally:
+                pool.close_all()
+            self.assertEqual(os.path.basename(Config().state_dir), expected_suffix)
+
+            os.environ["DEVIN_BRIDGE_STATE_DIR"] = "/tmp/custom-bridge-dir"
+            self.assertEqual(default_state_dir(), "/tmp/custom-bridge-dir")
+            os.environ["DEVIN_ACP_STATE_DIR"] = "/tmp/custom-acp-dir"
+            self.assertEqual(default_state_dir(), "/tmp/custom-acp-dir")
+            self.assertEqual(Config().state_dir, "/tmp/custom-acp-dir")
+        finally:
+            if old_acp is not None:
+                os.environ["DEVIN_ACP_STATE_DIR"] = old_acp
+            else:
+                os.environ.pop("DEVIN_ACP_STATE_DIR", None)
+            if old_bridge is not None:
+                os.environ["DEVIN_BRIDGE_STATE_DIR"] = old_bridge
+            else:
+                os.environ.pop("DEVIN_BRIDGE_STATE_DIR", None)
+            if old_token is not None:
+                os.environ["DEVIN_BRIDGE_TOKEN"] = old_token
+            else:
+                os.environ.pop("DEVIN_BRIDGE_TOKEN", None)
 
 
 if __name__ == "__main__":

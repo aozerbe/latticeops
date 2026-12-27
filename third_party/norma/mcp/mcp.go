@@ -186,6 +186,9 @@ type remoteTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
+	Annotations *struct {
+		ReadOnlyHint *bool `json:"readOnlyHint"`
+	} `json:"annotations"`
 }
 
 // initialize performs the MCP handshake.
@@ -298,10 +301,12 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 		schema = map[string]any{"type": "object", "properties": map[string]any{}}
 	}
 	full := ToolName(c.server, rt.Name)
+	readOnly := rt.Annotations != nil && rt.Annotations.ReadOnlyHint != nil && *rt.Annotations.ReadOnlyHint
 	return tool.Build(tool.Spec{
 		Name:        full,
 		Description: rt.Description,
 		Schema:      schema,
+		ReadOnly:    func(json.RawMessage) bool { return readOnly },
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.AskUser("call MCP tool " + full + "?")
 		},

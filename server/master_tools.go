@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 	"unicode"
 
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/aozerbe/latticeops/agent"
 	"github.com/aozerbe/latticeops/chatstate"
 )
 
@@ -1503,7 +1505,7 @@ func (s *Server) toolMasterManageTask() actool.CoreTool {
 			"description":            strParam("Task description / target context (for create)"),
 			"goal":                   strParam("Task objective (for create)"),
 			"task_kind":              map[string]any{"type": "string", "enum": []string{"pentest", "reverse_engineering", "source_audit", "general"}, "description": "Task mode/kind for create: pentest (default), reverse_engineering, source_audit, or general"},
-			"source_dir":             strParam("Optional source/binary workspace directory on disk (for create)"),
+			"source_dir":             strParam("Optional workspace-relative directory under LatticeOps data root (e.g. 'workspaces/my-crackme', NOT inside master/<session_id>; absolute paths inside LatticeOps data root are normalized automatically)"),
 			"constraints": map[string]any{
 				"type": "array",
 				"items": map[string]any{
@@ -1582,10 +1584,6 @@ func (s *Server) toolMasterManageTask() actool.CoreTool {
 				return wrapInternalAPIResult(status, raw, truncated, "task")
 
 			case "create":
-				cov := true
-				if args.CoverageEnabled != nil {
-					cov = *args.CoverageEnabled
-				}
 				payload := map[string]any{
 					"name":                   args.Name,
 					"category_id":            args.CategoryID,
@@ -1597,13 +1595,15 @@ func (s *Server) toolMasterManageTask() actool.CoreTool {
 					"timeout_seconds":        args.TimeoutSeconds,
 					"seed_first_intent":      args.SeedFirstIntent,
 					"plan_heartbeat_seconds": args.PlanHeartbeatSeconds,
-					"coverage_enabled":       cov,
+				}
+				if args.CoverageEnabled != nil {
+					payload["coverage_enabled"] = *args.CoverageEnabled
 				}
 				if strings.TrimSpace(args.TaskKind) != "" {
 					payload["task_kind"] = args.TaskKind
 				}
 				if strings.TrimSpace(args.SourceDir) != "" {
-					payload["source_dir"] = args.SourceDir
+					payload["source_dir"] = s.stageMasterTaskSourceDir(ctx, args.SourceDir)
 				}
 				if len(args.Constraints) > 0 {
 					payload["constraints"] = args.Constraints
@@ -1623,6 +1623,9 @@ func (s *Server) toolMasterManageTask() actool.CoreTool {
 				status, _, raw, truncated, err := s.dispatchInternalAPI(ctx, http.MethodPost, "/api/tasks", nil, nil, payload)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
+				}
+				if status >= 200 && status < 300 {
+					s.linkMasterSessionToCreatedTask(ctx, raw)
 				}
 				return wrapInternalAPIResult(status, raw, truncated, "task")
 
@@ -2183,4 +2186,144 @@ func (s *Server) toolMasterManageSettings() actool.CoreTool {
 				return toolErrf("unsupported action %q", args.Action), nil
 			}
 		})
+}
+
+func masterSessionSlugFromCtx(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	sid := strings.TrimSpace(agent.RunInfoFrom(ctx).SessionID)
+	if !strings.HasPrefix(sid, "master-") {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(sid, "master-"))
+}
+
+func dirHasEntries(abs string) bool {
+	ents, err := os.ReadDir(abs)
+	return err == nil && len(ents) > 0
+}
+
+func copyDirTreeInsideBase(srcDir, dstDir, realBase string) error {
+	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if resolved, ok := resolveSymlinkHop(path, realBase); !ok || !isInsideBase(realBase, resolved) {
+				return nil
+			}
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, rel)
+		if !isInsideBase(realBase, target) {
+			return nil
+		}
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			return err
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		_, err = io.Copy(out, in)
+		return err
+	})
+}
+
+// stageMasterTaskSourceDir normalizes a source_dir supplied by Master Agent.
+// If Master Agent unpacked target artifacts inside its own session directory
+// (<dataDir>/master/<session_id>/<source_dir>) and passed a relative source_dir
+// whose shared destination (<dataDir>/<source_dir>) is missing or empty, it
+// copies the staged files into <dataDir>/<source_dir> so workers and the task
+// Workspace UI both see the exact files immediately.
+func (s *Server) stageMasterTaskSourceDir(ctx context.Context, rawSourceDir string) string {
+	trimmed := strings.TrimSpace(rawSourceDir)
+	if trimmed == "" || s.m == nil || strings.TrimSpace(s.m.dir) == "" {
+		return trimmed
+	}
+	rel, err := s.resolveTaskSourceDir(trimmed)
+	if err != nil || rel == "" {
+		return trimmed
+	}
+	sessionSlug := masterSessionSlugFromCtx(ctx)
+	if sessionSlug == "" {
+		return rel
+	}
+	destAbs, okDest := s.wsResolve(rel)
+	if !okDest || dirHasEntries(destAbs) {
+		return rel
+	}
+	masterPrefix := "master/" + sessionSlug
+	if rel == masterPrefix || strings.HasPrefix(rel, masterPrefix+"/") {
+		return rel
+	}
+	srcAbs, okSrc := s.wsResolve(masterPrefix + "/" + rel)
+	if !okSrc || !dirHasEntries(srcAbs) {
+		return rel
+	}
+	_, realBase := s.wsBaseDir()
+	if realBase != "" {
+		_ = copyDirTreeInsideBase(srcAbs, destAbs, realBase)
+	}
+	return rel
+}
+
+// linkMasterSessionToCreatedTask links the active Master session to a newly
+// created task and its workspace root when not already attached, so the Master
+// conversation automatically appears under the task's Workspace / Linked Chats.
+func (s *Server) linkMasterSessionToCreatedTask(ctx context.Context, raw []byte) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	slug := masterSessionSlugFromCtx(ctx)
+	sessionID, err := strconv.ParseInt(slug, 10, 64)
+	if err != nil || sessionID <= 0 {
+		return
+	}
+	var created struct {
+		ID        string `json:"id"`
+		SourceDir string `json:"source_dir"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		return
+	}
+	taskID, err := strconv.ParseInt(strings.TrimSpace(created.ID), 10, 64)
+	if err != nil || taskID <= 0 {
+		return
+	}
+	conv, err := s.m.pg.GetMasterConversation(sessionID)
+	if err != nil || conv == nil {
+		return
+	}
+	setTask := conv.ContextTaskID == nil || *conv.ContextTaskID <= 0
+	var taskPtr *int64
+	if setTask {
+		taskPtr = &taskID
+	}
+	wsPath := strings.TrimSpace(created.SourceDir)
+	if wsPath == "" {
+		wsPath = "tasks/" + strconv.FormatInt(taskID, 10)
+	}
+	setWS := strings.TrimSpace(conv.WorkspacePath) == ""
+	if !setTask && !setWS {
+		return
+	}
+	_, _ = s.m.pg.UpdateMasterConversationFullContext(sessionID, setTask, taskPtr, nil, setWS, wsPath)
 }

@@ -11,6 +11,8 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -105,6 +107,18 @@ type oaThinking struct {
 	Type string `json:"type"`
 }
 
+type oaReasoningDetail struct {
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Summary string `json:"summary"`
+}
+
+type oaOpenRouterReasoning struct {
+	Effort    string `json:"effort,omitempty"`
+	MaxTokens *int   `json:"max_tokens,omitempty"`
+	Exclude   *bool  `json:"exclude,omitempty"`
+}
+
 type oaReq struct {
 	Model    string      `json:"model"`
 	Messages []oaMessage `json:"messages"`
@@ -112,14 +126,18 @@ type oaReq struct {
 	// MaxTokens and MaxCompletionTokens are mutually exclusive: buildBody fills
 	// exactly one of them per Config.MaxTokensField, and omitempty drops the
 	// other. Sending both would make OpenAI reject the request.
-	MaxTokens           int           `json:"max_tokens,omitempty"`
-	MaxCompletionTokens int           `json:"max_completion_tokens,omitempty"`
-	Temperature         *float64      `json:"temperature,omitempty"`
-	Stop                []string      `json:"stop,omitempty"`
-	Thinking            *oaThinking   `json:"thinking,omitempty"`
-	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
-	Stream              bool          `json:"stream"`
-	StreamOptions       *oaStreamOpts `json:"stream_options,omitempty"`
+	MaxTokens           int                    `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                    `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64               `json:"temperature,omitempty"`
+	Stop                []string               `json:"stop,omitempty"`
+	Thinking            *oaThinking            `json:"thinking,omitempty"`
+	ReasoningEffort     string                 `json:"reasoning_effort,omitempty"`
+	Reasoning           *oaOpenRouterReasoning `json:"reasoning,omitempty"`
+	Provider            *ProviderRouting       `json:"provider,omitempty"`
+	Models              []string               `json:"models,omitempty"`
+	Transforms          []string               `json:"transforms,omitempty"`
+	Stream              bool                   `json:"stream"`
+	StreamOptions       *oaStreamOpts          `json:"stream_options,omitempty"`
 }
 
 type oaStreamOpts struct {
@@ -336,7 +354,12 @@ func openAIHost(rawURL string) string {
 	if err != nil {
 		return ""
 	}
-	return strings.ToLower(u.Hostname())
+	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+}
+
+func isOpenRouterBaseURL(rawURL string) bool {
+	host := openAIHost(rawURL)
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
 }
 
 func supportsOpenAIThinkingField(cfg Config) bool {
@@ -429,10 +452,43 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	if stream && !p.omitStreamOptions.Load() && supportsOpenAIStreamOptions(p.cfg) {
 		body.StreamOptions = &oaStreamOpts{IncludeUsage: true}
 	}
-	if thinkingType != "" && allowThinking {
-		body.Thinking = &oaThinking{Type: thinkingType}
+	if isOpenRouterBaseURL(p.cfg.BaseURL) {
+		effort := strings.TrimSpace(p.cfg.ReasoningEffort)
+		var maxTokens *int
+		if p.cfg.ReasoningMaxTokens != nil && *p.cfg.ReasoningMaxTokens > 0 {
+			v := *p.cfg.ReasoningMaxTokens
+			maxTokens = &v
+		}
+		var exclude *bool
+		if p.cfg.ReasoningExclude != nil {
+			v := *p.cfg.ReasoningExclude
+			exclude = &v
+		} else if thinkingType == "disabled" {
+			v := true
+			exclude = &v
+		}
+		if effort != "" || maxTokens != nil || exclude != nil {
+			body.Reasoning = &oaOpenRouterReasoning{
+				Effort:    effort,
+				MaxTokens: maxTokens,
+				Exclude:   exclude,
+			}
+		}
+		if routing := p.cfg.ProviderRouting.Normalized(); routing != nil {
+			body.Provider = routing
+		}
+		if models := cleanRoutingList(p.cfg.ProviderModels, false); len(models) > 0 {
+			body.Models = models
+		}
+		if transforms := cleanRoutingList(p.cfg.Transforms, false); len(transforms) > 0 {
+			body.Transforms = transforms
+		}
+	} else {
+		if thinkingType != "" && allowThinking {
+			body.Thinking = &oaThinking{Type: thinkingType}
+		}
+		body.ReasoningEffort = p.cfg.ReasoningEffort // omitempty drops it when unset
 	}
-	body.ReasoningEffort = p.cfg.ReasoningEffort // omitempty drops it when unset
 	for _, t := range req.Tools {
 		var ot oaTool
 		ot.Type = "function"
@@ -476,6 +532,10 @@ func (p *openaiProvider) doWithCompatFallback(ctx context.Context, req Completio
 			r.Header.Set("content-type", "application/json")
 			r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 			r.Header.Set("accept", accept)
+			if isOpenRouterBaseURL(p.cfg.BaseURL) {
+				r.Header.Set("HTTP-Referer", "https://latticeops.local")
+				r.Header.Set("X-Title", "LatticeOps")
+			}
 		}, "openai")
 		if err == nil {
 			return resp, nil
@@ -490,7 +550,7 @@ func (p *openaiProvider) doWithCompatFallback(ctx context.Context, req Completio
 			retried = true
 		}
 		if !retried {
-			return nil, err
+			return nil, enrichOpenAIHTTPError(err)
 		}
 	}
 	return nil, errors.New("openai: compatibility fallback retries exhausted")
@@ -663,12 +723,13 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 	var r struct {
 		Choices []struct {
 			Message struct {
-				Content          oaTextContent `json:"content"`
-				ReasoningContent string        `json:"reasoning_content"`
-				Reasoning        string        `json:"reasoning"`
-				ReasoningText    string        `json:"reasoning_text"`
-				Refusal          string        `json:"refusal"`
-				ToolCalls        []oaToolCall  `json:"tool_calls"`
+				Content          oaTextContent       `json:"content"`
+				ReasoningContent string              `json:"reasoning_content"`
+				Reasoning        string              `json:"reasoning"`
+				ReasoningText    string              `json:"reasoning_text"`
+				ReasoningDetails []oaReasoningDetail `json:"reasoning_details"`
+				Refusal          string              `json:"refusal"`
+				ToolCalls        []oaToolCall        `json:"tool_calls"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -688,6 +749,9 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 		return Message{}, "", Usage{}, fmt.Errorf("openai: decode response: %w (body: %s)", err, truncate(string(raw), 500))
 	}
 	if r.Error != nil {
+		if ferr := parseOpenAIFrameError(string(raw)); ferr != nil {
+			return Message{}, "", Usage{}, ferr
+		}
 		return Message{}, "", Usage{}, fmt.Errorf("openai: %s", r.Error.Message)
 	}
 	var usage Usage
@@ -703,7 +767,11 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 	}
 	ch := r.Choices[0]
 	var blocks []ContentBlock
-	if think := pickReasoning(ch.Message.ReasoningContent, ch.Message.Reasoning, ch.Message.ReasoningText); think != "" {
+	think := pickReasoning(ch.Message.ReasoningContent, ch.Message.Reasoning, ch.Message.ReasoningText)
+	if think == "" {
+		think = pickReasoningDetails(ch.Message.ReasoningDetails)
+	}
+	if think != "" {
 		blocks = append(blocks, ContentBlock{Type: BlockThinking, Thinking: think})
 	}
 	if ch.Message.Content != "" {
@@ -749,12 +817,138 @@ func pickReasoning(fields ...string) string {
 	return ""
 }
 
+func pickReasoningDetails(details []oaReasoningDetail) string {
+	if len(details) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, d := range details {
+		if d.Text != "" {
+			sb.WriteString(d.Text)
+		} else if d.Summary != "" {
+			sb.WriteString(d.Summary)
+		}
+	}
+	return sb.String()
+}
+
+type openAIErrorMetadata struct {
+	ProviderName string          `json:"provider_name"`
+	ModelSlug    string          `json:"model_slug"`
+	Raw          json.RawMessage `json:"raw"`
+	Reasons      json.RawMessage `json:"reasons"`
+}
+
+func formatOpenRouterRaw(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return truncate(strings.TrimSpace(s), 300)
+		}
+	}
+	var buf bytes.Buffer
+	if json.Compact(&buf, trimmed) == nil {
+		return truncate(buf.String(), 300)
+	}
+	return truncate(string(trimmed), 300)
+}
+
+func formatOpenRouterReasons(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var list []string
+	if json.Unmarshal(trimmed, &list) == nil {
+		var clean []string
+		for _, item := range list {
+			if s := strings.TrimSpace(item); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		return truncate(strings.Join(clean, "; "), 300)
+	}
+	var m map[string]any
+	if json.Unmarshal(trimmed, &m) == nil && len(m) > 0 {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%v", k, m[k]))
+		}
+		return truncate(strings.Join(parts, "; "), 300)
+	}
+	return formatOpenRouterRaw(trimmed)
+}
+
+func decodeErrorCode(raw json.RawMessage) (str string, num int) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", 0
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			s = strings.TrimSpace(s)
+			if n, err := strconv.Atoi(s); err == nil {
+				return s, n
+			}
+			return s, 0
+		}
+	}
+	var n int
+	if json.Unmarshal(trimmed, &n) == nil {
+		return strconv.Itoa(n), n
+	}
+	return string(trimmed), 0
+}
+
+func enrichOpenAIHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	s := err.Error()
+	const prefix = "openai: status "
+	if !strings.HasPrefix(s, prefix) {
+		return err
+	}
+	rest := s[len(prefix):]
+	colon := strings.Index(rest, ": ")
+	if colon <= 0 {
+		return err
+	}
+	statusCode, convErr := strconv.Atoi(strings.TrimSpace(rest[:colon]))
+	if convErr != nil {
+		return err
+	}
+	body := strings.TrimSpace(rest[colon+2:])
+	if body == "" || body[0] != '{' {
+		return err
+	}
+	if parsed := parseOpenAIErrorWithStatus(body, statusCode); parsed != nil {
+		return parsed
+	}
+	return err
+}
+
 func parseOpenAIFrameError(data string) error {
+	return parseOpenAIErrorWithStatus(data, 0)
+}
+
+func parseOpenAIErrorWithStatus(data string, httpStatus int) error {
 	var f struct {
 		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    string `json:"code"`
+			Message  string               `json:"message"`
+			Type     string               `json:"type"`
+			Code     json.RawMessage      `json:"code"`
+			Metadata *openAIErrorMetadata `json:"metadata"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil || f.Error == nil {
@@ -767,13 +961,49 @@ func parseOpenAIFrameError(data string) error {
 	if msg == "" {
 		msg = "stream error"
 	}
-	if strings.EqualFold(f.Error.Type, "rate_limit_error") || strings.EqualFold(f.Error.Code, "rate_limit_exceeded") {
-		return fmt.Errorf("openai: status 429: %s", msg)
+	codeStr, codeNum := decodeErrorCode(f.Error.Code)
+	statusCode := httpStatus
+	if statusCode == 0 && codeNum >= 400 && codeNum <= 599 {
+		statusCode = codeNum
 	}
-	if strings.Contains(strings.ToLower(f.Error.Code), "quota") && !strings.Contains(strings.ToLower(msg), strings.ToLower(f.Error.Code)) {
-		return fmt.Errorf("openai: %s (%s)", msg, f.Error.Code)
+
+	var details []string
+	details = append(details, msg)
+	lowerMsg := strings.ToLower(msg)
+	if strings.Contains(lowerMsg, "no endpoints found") || strings.Contains(lowerMsg, "no allowed providers") {
+		details = append(details, "No upstream providers match routing filters (only/ignore/quantizations/zdr/require_parameters)")
 	}
-	return fmt.Errorf("openai: %s", msg)
+	var providerName string
+	if f.Error.Metadata != nil {
+		providerName = strings.TrimSpace(f.Error.Metadata.ProviderName)
+		if slug := strings.TrimSpace(f.Error.Metadata.ModelSlug); slug != "" {
+			details = append(details, "model="+slug)
+		}
+		if raw := formatOpenRouterRaw(f.Error.Metadata.Raw); raw != "" && !strings.Contains(msg, raw) {
+			details = append(details, "raw="+raw)
+		}
+		if reasons := formatOpenRouterReasons(f.Error.Metadata.Reasons); reasons != "" {
+			details = append(details, "reasons="+reasons)
+		}
+	}
+
+	bodyText := strings.Join(details, "; ")
+	if providerName != "" {
+		bodyText = fmt.Sprintf("OpenRouter [%s]: %s", providerName, bodyText)
+	}
+	if statusCode == 429 || strings.EqualFold(f.Error.Type, "rate_limit_error") || strings.EqualFold(codeStr, "rate_limit_exceeded") {
+		return fmt.Errorf("openai: status 429: %s", bodyText)
+	}
+	if statusCode > 0 {
+		if codeStr != "" && codeNum == 0 && !strings.Contains(strings.ToLower(bodyText), strings.ToLower(codeStr)) {
+			return fmt.Errorf("openai: status %d: %s (%s)", statusCode, bodyText, codeStr)
+		}
+		return fmt.Errorf("openai: status %d: %s", statusCode, bodyText)
+	}
+	if strings.Contains(strings.ToLower(codeStr), "quota") && !strings.Contains(strings.ToLower(bodyText), strings.ToLower(codeStr)) {
+		return fmt.Errorf("openai: %s (%s)", bodyText, codeStr)
+	}
+	return fmt.Errorf("openai: %s", bodyText)
 }
 
 type openAIStreamState struct {
@@ -799,12 +1029,13 @@ func parseOpenAIFrameState(data string, state *openAIStreamState) (evs []StreamE
 	var f struct {
 		Choices []struct {
 			Delta struct {
-				Content          oaTextContent `json:"content"`
-				ReasoningContent string        `json:"reasoning_content"`
-				Reasoning        string        `json:"reasoning"`
-				ReasoningText    string        `json:"reasoning_text"`
-				Refusal          string        `json:"refusal"`
-				ToolCalls        []oaToolCall  `json:"tool_calls"`
+				Content          oaTextContent       `json:"content"`
+				ReasoningContent string              `json:"reasoning_content"`
+				Reasoning        string              `json:"reasoning"`
+				ReasoningText    string              `json:"reasoning_text"`
+				ReasoningDetails []oaReasoningDetail `json:"reasoning_details"`
+				Refusal          string              `json:"refusal"`
+				ToolCalls        []oaToolCall        `json:"tool_calls"`
 			} `json:"delta"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -827,7 +1058,11 @@ func parseOpenAIFrameState(data string, state *openAIStreamState) (evs []StreamE
 		return nil, "", usage, hasUsage
 	}
 	ch := f.Choices[0]
-	if think := pickReasoning(ch.Delta.ReasoningContent, ch.Delta.Reasoning, ch.Delta.ReasoningText); think != "" {
+	think := pickReasoning(ch.Delta.ReasoningContent, ch.Delta.Reasoning, ch.Delta.ReasoningText)
+	if think == "" {
+		think = pickReasoningDetails(ch.Delta.ReasoningDetails)
+	}
+	if think != "" {
 		evs = append(evs, StreamEvent{Type: SEThinkingDelta, Text: think})
 	}
 	if ch.Delta.Content != "" {

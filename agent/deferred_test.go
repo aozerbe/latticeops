@@ -50,6 +50,32 @@ func TestDeferredSystem_GatedNotInBlock(t *testing.T) {
 	}
 }
 
+func TestDeferredSystem_MCPBlock(t *testing.T) {
+	def := DeferredInfo{
+		MCPBlock: "<mcp-code-mode>\nVisible MCP servers:\n- browser\n</mcp-code-mode>",
+	}
+	sys, boundary := deferredSystem("SYS", def)
+	if len(sys) != 2 || sys[0] != "SYS" || !strings.Contains(sys[1], "<mcp-code-mode>") {
+		t.Fatalf("expected [SYS, mcp-code-mode], got %v", sys)
+	}
+	if boundary != 2 {
+		t.Fatalf("boundary=%d want 2", boundary)
+	}
+
+	defBoth := DeferredInfo{
+		MCPBlock:    "<mcp-code-mode>servers</mcp-code-mode>",
+		Deferred:    []string{"custom_tool"},
+		GlobalNames: []string{"custom_tool"},
+	}
+	sysBoth, boundaryBoth := deferredSystem("SYS", defBoth)
+	if len(sysBoth) != 2 || boundaryBoth != 2 {
+		t.Fatalf("expected 2 segments with boundary 2, got %v (%d)", sysBoth, boundaryBoth)
+	}
+	if !strings.Contains(sysBoth[1], "<mcp-code-mode>") || !strings.Contains(sysBoth[1], "<available-deferred-tools>") {
+		t.Fatalf("expected both blocks in segment 1, got:\n%s", sysBoth[1])
+	}
+}
+
 func TestSeedUnlockFromHistory(t *testing.T) {
 	skillCall := func(name string) llm.ContentBlock {
 		return llm.ContentBlock{Type: llm.BlockToolUse, Name: "Skill", Input: json.RawMessage(`{"name":"` + name + `"}`)}

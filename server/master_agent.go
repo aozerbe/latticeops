@@ -318,41 +318,52 @@ func (s *Server) masterCapabilities(w http.ResponseWriter, r *http.Request) {
 		interactiveShell = true
 		maxTurns         = 0
 		boundProfileID   *int64
+		agRow            *db.Agent
+		agOv             *db.OpenRouterOverride
 	)
 	if s.m != nil && s.m.pg != nil {
 		if a, err := s.m.pg.GetAgentByKey("master"); err == nil && a != nil {
+			agRow = a
 			agName = a.Name
 			agDesc = a.Description
 			interactiveShell = a.InteractiveShell
 			maxTurns = a.MaxTurns
 			boundProfileID = a.LLMProfileID
+			agOv = a.OpenRouterOverride
 		}
 	}
+	effLLM := s.resolveEffectiveLLMForAgent(agRow, nil)
 
 	var profileName, modelName string
 	var effectiveID *int64 = boundProfileID
-	if effectiveID != nil && s.m != nil && s.m.pg != nil {
-		if p, err := s.m.pg.ProfileByID(*effectiveID); err == nil && p != nil {
-			profileName = p.Name
-			modelName = p.Model
+	if effLLM != nil && effLLM.EffectiveModel != "" {
+		effectiveID = effLLM.EffectiveProfileID
+		profileName = effLLM.EffectiveProfileName
+		modelName = effLLM.EffectiveModel
+	} else {
+		if effectiveID != nil && s.m != nil && s.m.pg != nil {
+			if p, err := s.m.pg.ProfileByID(*effectiveID); err == nil && p != nil {
+				profileName = p.Name
+				modelName = p.Model
+			}
 		}
-	}
-	if modelName == "" {
-		s.cfgMu.Lock()
-		if s.llmOn {
-			modelName = s.llmCfg.Model
-			profileName = s.llmProf
-		}
-		s.cfgMu.Unlock()
-		if effectiveID == nil && s.m != nil && s.m.pg != nil {
-			if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
-				id := active.ID
-				effectiveID = &id
-				if profileName == "" {
-					profileName = active.Name
-				}
-				if modelName == "" {
-					modelName = active.Model
+		if modelName == "" {
+			s.cfgMu.Lock()
+			if s.llmOn {
+				modelName = s.llmCfg.Model
+				profileName = s.llmProf
+			}
+			s.cfgMu.Unlock()
+			if effectiveID == nil && s.m != nil && s.m.pg != nil {
+				if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
+					id := active.ID
+					effectiveID = &id
+					if profileName == "" {
+						profileName = active.Name
+					}
+					if modelName == "" {
+						modelName = active.Model
+					}
 				}
 			}
 		}
@@ -360,18 +371,22 @@ func (s *Server) masterCapabilities(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"agent": map[string]any{
-			"key":               "master",
-			"name":              agName,
-			"description":       agDesc,
-			"llm_profile_id":    boundProfileID,
-			"interactive_shell": interactiveShell,
-			"max_turns":         maxTurns,
+			"key":                 "master",
+			"name":                agName,
+			"description":         agDesc,
+			"llm_profile_id":      boundProfileID,
+			"openrouter_override": agOv,
+			"effective_llm":       effLLM,
+			"interactive_shell":   interactiveShell,
+			"max_turns":           maxTurns,
 		},
-		"llm_profile_id":   effectiveID,
-		"llm_profile_name": profileName,
-		"model":            modelName,
-		"tools":            s.masterToolNames(interactiveShell),
-		"catalog":          MasterAPICatalog,
+		"llm_profile_id":      effectiveID,
+		"llm_profile_name":    profileName,
+		"model":               modelName,
+		"openrouter_override": agOv,
+		"effective_llm":       effLLM,
+		"tools":               s.masterToolNames(interactiveShell),
+		"catalog":             MasterAPICatalog,
 	})
 }
 
@@ -508,9 +523,26 @@ func (s *Server) resolveMasterAgent(c *db.Conversation) *agent.MasterAgent {
 		cfg   agent.Config
 		ready bool
 	)
-	if eff := s.effectiveProfileForAgent("master", c.LLMProfileID); eff != nil {
-		if p, cCfg, ok := s.providerForProfile(*eff); ok {
+	agentOv := s.agentOpenRouterOverride("master")
+	var taskOv *db.OpenRouterOverride
+	if c != nil && c.LLMProfileID == nil && c.ContextTaskID != nil && *c.ContextTaskID > 0 {
+		taskOv = s.taskOpenRouterOverride(*c.ContextTaskID)
+	}
+	effOv := mergeOpenRouterOverrides(agentOv, taskOv)
+	var convPin *int64
+	if c != nil {
+		convPin = c.LLMProfileID
+	}
+	if eff := s.effectiveProfileForAgent("master", convPin); eff != nil {
+		if p, cCfg, ok := s.providerForProfileWithOverride(*eff, effOv); ok {
 			prov = s.poolForBinding(*eff, p, cCfg)
+			cfg = cCfg
+			ready = true
+		}
+	}
+	if !ready && effOv != nil {
+		if p, cCfg, ok := s.globalProviderWithOverride(effOv); ok {
+			prov = p
 			cfg = cCfg
 			ready = true
 		}
@@ -529,6 +561,7 @@ func (s *Server) resolveMasterAgent(c *db.Conversation) *agent.MasterAgent {
 	}
 	tx := transcript.NewStore(s.m.transcriptsDir())
 	ma := agent.NewMasterAgent(prov, cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	ma.SetGuard(s.chatGuard())
 	ma.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ma.SetWebSearch(s.m.WebSearchOpts())
 	ma.SetNonStreaming(nonStreamingResolver(cfg))

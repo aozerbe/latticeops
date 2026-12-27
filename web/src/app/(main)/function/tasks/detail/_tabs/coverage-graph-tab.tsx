@@ -15,7 +15,6 @@ import { translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
 import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 // Default visible child count per parent and type; Show more adds another batch of this size.
 const FOLD_LIMIT = 20;
@@ -514,7 +513,6 @@ function FoldSheet({
 function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; coverageEnabled?: boolean }) {
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
-  const isDark = usePreferencesStore((s) => s.resolvedThemeMode === "dark");
 
   const [data, setData] = React.useState<{
     nodes: CoverageGraphNode[];
@@ -604,7 +602,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
         container: containerRef.current,
         autoResize: true,
         autoFit: "view",
-        background: isDark ? "#020617" : "#f0f2f7",
+        background: "#020617",
         node: {
           style: {
             size: (d: unknown) => nd(d).size,
@@ -618,15 +616,15 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
             labelText: (d: unknown) => nd(d).lbl,
             labelFontSize: 10,
             labelPlacement: "bottom",
-            labelFill: isDark ? "#cbd5e1" : "#475569",
+            labelFill: "#cbd5e1",
             labelBackground: true,
-            labelBackgroundFill: isDark ? "rgba(15,23,42,0.85)" : "rgba(255,255,255,0.75)",
+            labelBackgroundFill: "rgba(15,23,42,0.85)",
             labelBackgroundRadius: 3,
             labelPadding: [1, 3],
           },
         },
         edge: {
-          style: { stroke: isDark ? "#334155" : "#cbd5e1", lineWidth: 1, endArrow: false },
+          style: { stroke: "#334155", lineWidth: 1, endArrow: false },
         },
         layout: {
           type: "d3-force",
@@ -669,7 +667,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
       graph?.destroy();
       graphRef.current = null;
     };
-  }, [applyData, isDark]);
+  }, [applyData]);
 
   // Visible set changes reapply data and layout. sig only triggers relayout; applyData reads gDataRef.
   // biome-ignore lint/correctness/useExhaustiveDependencies: sig intentionally triggers relayout

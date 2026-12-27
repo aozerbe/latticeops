@@ -12,7 +12,7 @@ Use this skill only for in-scope local-network assessment. Prefer passive/read-o
 
 Establish the local network context before scanning:
 
-- Use `mcp__blackarch-intel__blackarch_net_interfaces` or `ip -4 addr show` and `ip -4 route show` to identify interfaces, IPv4 CIDRs, gateways, and neighbor entries. Discover deferred MCP schemas with `SearchExtraTools` and invoke them with `ExecuteExtraTool`.
+- Use `mcp_search` + `mcp_exec` (`await mcp.blackarch_intel.blackarch_net_interfaces({})`) or `ip -4 addr show` and `ip -4 route show` to identify interfaces, IPv4 CIDRs, gateways, and neighbor entries. Discover MCP tool schemas with `mcp_search` and invoke them with `mcp_exec`.
 - Record the exact in-scope CIDRs and exclusions. Do not scan outside the in-scope range.
 
 ## 2. Host discovery
@@ -42,7 +42,7 @@ Use protocol-specific evidence collection only for responsive in-scope services:
 - NetBIOS: `nbtscan <host-or-cidr>`
 - SMB: `smbclient -L //<host>` or `enum4linux-ng <host>` for read-only enumeration
 - SNMP: read-only community/public information with `snmpwalk` or fast discovery with `onesixtyone`
-- HTTP/TLS: `httpx`, `whatweb`, `sslscan`, or `tlsx`; inspect discovered web admin UIs read-only with the browser MCP (`mcp__browser__browser_navigate` and `mcp__browser__browser_snapshot`) when page behavior or authentication workflow evidence matters rather than stopping at curl/NVD loops
+- HTTP/TLS: `httpx`, `whatweb`, `sslscan`, or `tlsx`; inspect discovered web admin UIs read-only with the browser MCP via `mcp_exec` (`await mcp.browser.browser_navigate({url})` and `await mcp.browser.browser_snapshot({})`, discovering schemas with `mcp_search(server="browser")`) when page behavior or authentication workflow evidence matters rather than stopping at curl/NVD loops
 
 Avoid brute force, password guessing, account lockout, and write operations.
 
@@ -50,11 +50,11 @@ Avoid brute force, password guessing, account lockout, and write operations.
 
 Correlate versions before testing:
 
-1. Use `mcp__blackarch-intel__blackarch_nuclei_templates` to discover exact matching local template paths.
+1. Use `mcp.blackarch_intel.blackarch_nuclei_templates` (via `mcp_exec`) to discover exact matching local template paths.
 2. Run only narrowly scoped, relevant safe templates, for example:
    `nuclei -t <exact-path> -severity info,low,medium,high -proxy "$HTTP_PROXY" -u <target>`
 3. Prefer safe NSE categories (`--script=safe,default`) or safe checks the task calls for.
-4. Use `mcp__blackarch-intel__blackarch_searchsploit` for version/CVE correlation. Treat exploit availability as intelligence, not a directive to exploit.
+4. Use `mcp.blackarch_intel.blackarch_searchsploit` (via `mcp_exec`) for version/CVE correlation. Treat exploit availability as intelligence, not a directive to exploit.
 5. Do not run disruptive, crashing, credential-changing, or exploit modules unless the task calls for them.
 
 ## 6. Evidence write-back and guardrails

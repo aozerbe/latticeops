@@ -34,6 +34,7 @@ export interface Task {
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
   active_llm_profile_id?: number; // profile used by the next LLM call
+  openrouter_override?: OpenRouterOverride | null; // per-task OpenRouter model/routing/reasoning override
   llm_failover_state?: "default" | "ready" | "chain_exhausted" | string;
   llm_failover_reason?: string;
   source_task_ids?: string[]; // directly related tasks inherited as read-only context
@@ -387,9 +388,12 @@ export interface TaskWorkspace {
   task_id: string | number;
   workspace_root: string;
   source_dir: string;
+  artifacts_dir?: string;
   entries: WorkspaceEntry[];
+  artifacts_entries?: WorkspaceEntry[];
   conversations: Conversation[];
   stats: WorkspaceStats;
+  artifacts_stats?: WorkspaceStats;
 }
 
 // A test scope entry defines the coverage denominator and asset-query filter.
@@ -728,9 +732,19 @@ export interface TaskLLMResolution {
   name: string;
   format: string;
   model: string;
+  base_url?: string;
+  provider_routing?: LLMProviderRouting;
+  openrouter_override?: OpenRouterOverride | null;
   source: "task_chain" | "agent_binding" | "global_profile" | "environment" | "global";
   available: boolean;
   reason?: string;
+  effective_profile_id?: number | null;
+  effective_profile_name?: string;
+  effective_model?: string;
+  effective_base_url?: string;
+  effective_provider?: string;
+  effective_provider_routing?: LLMProviderRouting | null;
+  override_source?: string;
 }
 
 export interface TaskLLMResolutions {
@@ -1115,6 +1129,95 @@ export interface NotificationDelivery {
   severity: string;
 }
 
+export interface OpenRouterProviderMaxPrice {
+  prompt?: number;
+  completion?: number;
+  request?: number;
+  image?: number;
+}
+
+export interface LLMProviderRouting {
+  order?: string[];
+  only?: string[];
+  ignore?: string[];
+  sort?: "price" | "throughput" | "latency" | "";
+  partition?: "model" | "none" | "";
+  allow_fallbacks?: boolean;
+  require_parameters?: boolean;
+  data_collection?: "allow" | "deny" | "";
+  zdr?: boolean;
+  quantizations?: string[];
+  max_price?: OpenRouterProviderMaxPrice;
+}
+
+export interface OpenRouterOverride {
+  model?: string;
+  provider_routing?: LLMProviderRouting;
+  provider_models?: string[];
+  transforms?: string[];
+  reasoning_effort?: string;
+  thinking_type?: string;
+  reasoning_max_tokens?: number;
+  reasoning_exclude?: boolean;
+}
+
+export interface EffectiveLLM {
+  effective_profile_id?: number | null;
+  effective_profile_name: string;
+  effective_model: string;
+  effective_base_url?: string;
+  effective_provider: string;
+  effective_provider_routing?: LLMProviderRouting | null;
+  override_source: string;
+}
+
+export interface OpenRouterKeyInfo {
+  ok: boolean;
+  label?: string;
+  usage?: number;
+  usage_daily?: number;
+  usage_weekly?: number;
+  usage_monthly?: number;
+  byok_usage?: number;
+  limit?: number | null;
+  limit_remaining?: number | null;
+  limit_reset?: string;
+  is_free_tier?: boolean;
+  is_provisioning_key?: boolean;
+  rate_limit?: {
+    requests: number;
+    interval: string;
+  };
+  credits?: {
+    total_credits: number;
+    total_usage: number;
+    remaining_credits: number;
+  };
+  error?: string;
+}
+
+export type OpenRouterEndpointMetric = number | { p50?: number; p95?: number; [key: string]: unknown } | null;
+
+export interface OpenRouterEndpoint {
+  provider_name: string;
+  tag?: string;
+  name?: string;
+  status?: number | string;
+  context_length?: number;
+  max_completion_tokens?: number | null;
+  quantization?: string;
+  pricing?: { prompt?: string; completion?: string; request?: string; image?: string };
+  is_free?: boolean;
+  supports_tools: boolean;
+  supported_parameters?: string[];
+  uptime_last_30m?: number | null;
+  latency_last_30m?: OpenRouterEndpointMetric;
+  throughput_last_30m?: OpenRouterEndpointMetric;
+  can_abort?: boolean;
+  zdr?: boolean;
+  data_retention?: string;
+}
+
 // ---- LLM config ----
 export interface LLMProfile {
   id: string;
@@ -1155,6 +1258,12 @@ export interface LLMProfile {
   keep_alive?: string;
   // Per-profile in-flight request cap; 0 inherits the global setting (Ollama: one per endpoint).
   llm_max_concurrent?: number;
+  // Optional OpenRouter-style upstream provider routing & request policy.
+  provider_routing?: LLMProviderRouting;
+  provider_models?: string[];
+  transforms?: string[];
+  reasoning_max_tokens?: number | null;
+  reasoning_exclude?: boolean | null;
 }
 
 // POST /api/llm/test. The first five fields are shared by every format; the rest are
@@ -1182,13 +1291,21 @@ export interface LLMTestResult {
   judge_model_mismatch?: boolean;
 }
 
-// POST /api/llm/models model_details item (native Ollama only). error means /api/show failed,
-// so capabilities are unknown rather than absent.
+// POST /api/llm/models model_details item (Ollama and rich catalogs like OpenRouter).
+// error means metadata lookup failed, so capabilities are unknown rather than absent.
 export interface LLMModelDetail {
   model?: string;
   name?: string;
+  display_name?: string;
+  context_length?: number;
+  pricing?: { prompt?: string; completion?: string; request?: string; image?: string };
+  is_free?: boolean;
   details?: { parameter_size?: string; quantization_level?: string; family?: string };
   capabilities?: string[];
+  supported_parameters?: string[];
+  architecture?: { modality?: string; input_modalities?: string[]; output_modalities?: string[] };
+  top_provider?: { context_length?: number; max_completion_tokens?: number; is_moderated?: boolean };
+  per_request_limits?: Record<string, unknown>;
   error?: string;
 }
 
@@ -1253,6 +1370,8 @@ export interface Agent {
   builtin: boolean;
   enabled: boolean;
   llm_profile_id?: number | null; // Bound LLM profile; null/absent follows task/conversation/global settings.
+  openrouter_override?: OpenRouterOverride | null;
+  effective_llm?: EffectiveLLM | null;
   max_turns?: number; // 0 means unlimited.
   run_seconds?: number; // Worker per-run wall-clock limit in seconds; 0 means unlimited.
   web_search?: boolean; // Web search enabled state, gated by the global master switch.
@@ -1831,6 +1950,7 @@ export type ChatContextView = {
   compression_count: number;
   estimated: boolean;
   categories: { name: string; tokens: number; estimated: boolean }[];
+  effective_llm?: EffectiveLLM | null;
 };
 export type ChatCompactOptions = { focus: string; keep_recent: number };
 
@@ -1866,12 +1986,16 @@ export interface MasterCapabilities {
     name: string;
     description?: string;
     llm_profile_id?: number | null;
+    openrouter_override?: OpenRouterOverride | null;
+    effective_llm?: EffectiveLLM | null;
     interactive_shell?: boolean;
     max_turns?: number;
   };
   llm_profile_id?: number | null;
   llm_profile_name?: string;
   model?: string;
+  openrouter_override?: OpenRouterOverride | null;
+  effective_llm?: EffectiveLLM | null;
   tools: string[];
   catalog: MasterAPIEndpointSpec[];
 }

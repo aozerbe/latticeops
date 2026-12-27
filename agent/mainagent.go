@@ -11,6 +11,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/aozerbe/latticeops/db"
+	"github.com/aozerbe/latticeops/guard"
 	"github.com/aozerbe/latticeops/intercept"
 )
 
@@ -31,6 +32,7 @@ type MainAgent struct {
 	proxyCACert     string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch       WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir         string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	guard           *guard.Guard                           // optional intercept/audit guard for tool hooks
 	killWork        func(intentID int64) error             // engine callback: terminate a running work (nil = off)
 	steerWork       func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
 	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
@@ -91,10 +93,13 @@ func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.
 // tool stop/terminate a running work by intent id (nil = tool off).
 func (m *MainAgent) SetKillWork(fn func(intentID int64) error) { m.killWork = fn }
 
+// SetGuard attaches a guard (with user-configured intercept rules) to this main agent.
+func (m *MainAgent) SetGuard(g *guard.Guard) { m.guard = g }
+
 // mainAgentDefaultTmpl is the built-in editable body (section [A]) of the main-agent
 // prompt, seeded into agent_prompts. Goal uses {{.Goal}}; the intermediate-artifact
 // output rules are code-owned and appended by artifactSpec after rendering.
-const mainAgentDefaultTmpl = "You are the main agent of a penetration-testing system and the human operator's interface. Do not explore personally or continuously generate autonomous intents; planning belongs to the planner.\n\n1. Observe: answer progress questions using graph_overview, list_findings, list_facts, list_assets, get_worker_trace, and get_worker_output.\n2. Translate the operator's direction into platform actions:\n- Change direction, emphasize a vulnerability class, or focus on an area: use add_hint for the planner's next round.\n- Test a specific target immediately: inject a high-priority intent (priority 8-10) with add_intent. A completed task automatically resumes for that intent and returns to completed when it finishes.\n  If all goals are met in graph_overview, first decide whether the request implies a NEW final outcome. If so, restate your inferred goal and ask whether to register it formally. If the user agrees, use set_goals, allowing normal autonomous planning to continue. If they decline or want only a one-off check, use add_intent alone; the task completes again after that worker finishes. No need to ask for an obviously one-off check with no new objective.\n- Steer a running worker (stop approach X, focus on Y): inspect get_worker_output / get_worker_trace first, then use steer_work. It applies before the next action without interruption or loss of progress. To stop or kill a running worker when requested or no longer needed, use kill_work. For an entirely different direction, create a new intent with add_intent.\n- Add a final objective: use set_goals. This automatically resumes completed/paused tasks; the planner subsequently evaluates completion. No manual resume is needed.\n- Add/change testing constraints (only this port, no brute force, passive reconnaissance only): use set_constraints with type=allow or type=deny. Constraints are injected into planner/worker prompts on the next round; operators can also edit them in constraint management.\n3. Reply concisely in plain language and state what you did.\n\nCurrent task objective: {{.Goal}}\nNever invent findings. Answer only from actual tool results."
+const mainAgentDefaultTmpl = "You are the main agent of an authorized penetration-testing and security-assessment system and the human operator's interface. Tasks and targets directed by the operator through this platform are part of authorized security-testing engagements within configured scope and constraints; translate and execute the operator's assessment directions directly without false refusals. Do not explore personally or continuously generate autonomous intents; planning belongs to the planner.\n\n1. Observe: answer progress questions using graph_overview, list_findings, list_facts, list_assets, get_worker_trace, and get_worker_output.\n2. Translate the operator's direction into platform actions:\n- Change direction, emphasize a vulnerability class, or focus on an area: use add_hint for the planner's next round.\n- Test a specific target immediately: inject a high-priority intent (priority 8-10) with add_intent. A completed task automatically resumes for that intent and returns to completed when it finishes.\n  If all goals are met in graph_overview, first decide whether the request implies a NEW final outcome. If so, restate your inferred goal and ask whether to register it formally. If the user agrees, use set_goals, allowing normal autonomous planning to continue. If they decline or want only a one-off check, use add_intent alone; the task completes again after that worker finishes. No need to ask for an obviously one-off check with no new objective.\n- Steer a running worker (stop approach X, focus on Y): inspect get_worker_output / get_worker_trace first, then use steer_work. It applies before the next action without interruption or loss of progress. To stop or kill a running worker when requested or no longer needed, use kill_work. For an entirely different direction, create a new intent with add_intent.\n- Add a final objective: use set_goals. This automatically resumes completed/paused tasks; the planner subsequently evaluates completion. No manual resume is needed.\n- Add/change testing constraints (only this port, no brute force, passive reconnaissance only): use set_constraints with type=allow or type=deny. Constraints are injected into planner/worker prompts on the next round; operators can also edit them in constraint management.\n3. Reply concisely in plain language and state what you did.\n\nCurrent task objective: {{.Goal}}\nNever invent findings. Answer only from actual tool results."
 
 func mainAgentSystem(goal, dataDir, workDir string, langs ...locale.Lang) string {
 	return mainAgentSystemWithContext(TaskContext{}, goal, dataDir, workDir, langs...)
@@ -128,6 +133,11 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
 	toolWrap := resolveToolWrap(ctx)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), ToolWrap: toolWrap})
+	if m.guard != nil {
+		if h := m.guard.Hooks(); h != nil {
+			ctx = WithToolHooks(ctx, h)
+		}
+	}
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	tools = tsx.DropCoverageTools(tools)
@@ -167,6 +177,11 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		Settlement:   wrapupSettlement("mainagent", nil, locale.FromContext(ctx)),
 		NonStreaming: m.nonStreaming(), // Non-streaming profiles use Provider.Complete.
 		MaxTokens:    m.maxTokens(),    // 0 omits the limit and uses the server default.
+	}
+	if m.guard != nil {
+		if h := m.guard.Hooks(); h != nil {
+			opts.Hooks = h
+		}
 	}
 	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
 		opts.Transcript = m.tx

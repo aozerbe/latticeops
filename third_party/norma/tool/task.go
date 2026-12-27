@@ -164,19 +164,46 @@ type Manager struct {
 	sessSeq  int
 }
 
-func baseTaskDir() string { return filepath.Join(os.TempDir(), "norma") }
+// BaseTaskDir returns the root directory for per-session background task state.
+// When NORMA_TASK_DIR is unset, it scopes the directory by effective UID so
+// concurrent users (e.g. a daemon service user and a local developer running
+// tests) never collide on a shared /tmp/norma directory.
+func BaseTaskDir() string {
+	if override := strings.TrimSpace(os.Getenv("NORMA_TASK_DIR")); override != "" {
+		return filepath.Clean(override)
+	}
+	if uid := os.Getuid(); uid >= 0 {
+		return filepath.Join(os.TempDir(), fmt.Sprintf("norma-%d", uid))
+	}
+	return filepath.Join(os.TempDir(), "norma")
+}
 
-// NewManager creates the per-session task directory and garbage-collects stale
-// directories left by previous sessions.
+func baseTaskDir() string { return BaseTaskDir() }
+
+// NewManager creates the per-session task directory under BaseTaskDir() and
+// garbage-collects stale directories left by previous sessions.
 func NewManager(sessionID string) (*Manager, error) {
+	return NewManagerInDir(sessionID, baseTaskDir())
+}
+
+// NewManagerInDir creates the per-session task directory under baseDir (falling
+// back to BaseTaskDir() when empty) and garbage-collects stale directories.
+func NewManagerInDir(sessionID, baseDir string) (*Manager, error) {
 	if sessionID == "" {
 		sessionID = "default"
 	}
-	dir := filepath.Join(baseTaskDir(), sessionID, "tasks")
+	baseDir = strings.TrimSpace(baseDir)
+	if baseDir == "" {
+		baseDir = baseTaskDir()
+	}
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(baseDir, sessionID, "tasks")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	cleanStaleSessions(baseTaskDir(), sessionID)
+	cleanStaleSessions(baseDir, sessionID)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		tasks:      map[string]*Task{},

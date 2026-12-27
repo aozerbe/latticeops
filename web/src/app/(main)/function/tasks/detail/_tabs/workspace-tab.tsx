@@ -45,12 +45,28 @@ export function WorkspaceTab({ task }: { task: Task }) {
   const { t: swt } = useI18n();
 
   const fallbackRoot = resolveTaskWorkspaceRoot(task);
+  const defaultArtifactsRoot = task.id ? `tasks/${task.id}` : "";
+  const [sourceRoot, setSourceRoot] = React.useState((task.source_dir ?? "").trim().replace(/^\/+|\/+$/g, ""));
+  const [artifactsRoot, setArtifactsRoot] = React.useState(defaultArtifactsRoot);
   const [workspaceRoot, setWorkspaceRoot] = React.useState(fallbackRoot);
   const workspaceRootRef = React.useRef(workspaceRoot);
   workspaceRootRef.current = workspaceRoot;
+  const [activeRoot, setActiveRoot] = React.useState(fallbackRoot);
+  const activeRootRef = React.useRef(activeRoot);
+  activeRootRef.current = activeRoot;
   const [currentPath, setCurrentPath] = React.useState(fallbackRoot);
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
   const [conversations, setConversations] = React.useState<Conversation[]>([]);
+  const [sourceStats, setSourceStats] = React.useState<TaskWorkspace["stats"]>({
+    file_count: 0,
+    total_bytes: 0,
+    binary_count: 0,
+  });
+  const [artifactsStats, setArtifactsStats] = React.useState<TaskWorkspace["stats"]>({
+    file_count: 0,
+    total_bytes: 0,
+    binary_count: 0,
+  });
   const [stats, setStats] = React.useState<TaskWorkspace["stats"]>({
     file_count: 0,
     total_bytes: 0,
@@ -70,28 +86,73 @@ export function WorkspaceTab({ task }: { task: Task }) {
   const [newFileName, setNewFileName] = React.useState("");
 
   const uploadRef = React.useRef<HTMLInputElement>(null);
+  const dirSeqRef = React.useRef(0);
+  const dirAbortRef = React.useRef<AbortController | null>(null);
+  const fileSeqRef = React.useRef(0);
+  const fileAbortRef = React.useRef<AbortController | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      dirAbortRef.current?.abort();
+      fileAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadDir = React.useCallback(
-    async (dirPath: string) => {
+    async (dirPath: string, nextActiveRoot?: string) => {
+      dirAbortRef.current?.abort();
+      const controller = new AbortController();
+      dirAbortRef.current = controller;
+      const seq = ++dirSeqRef.current;
       setLoading(true);
       try {
-        if (!dirPath || dirPath === workspaceRootRef.current) {
+        const cleanDir = dirPath.trim().replace(/^\/+|\/+$/g, "");
+        const resolvedActive = (nextActiveRoot ?? activeRootRef.current).trim().replace(/^\/+|\/+$/g, "");
+        if (!cleanDir || cleanDir === workspaceRootRef.current || cleanDir === defaultArtifactsRoot) {
           try {
             const tw = await api.taskWorkspace(task.id);
-            const root = tw.workspace_root || fallbackRoot;
+            if (controller.signal.aborted || seq !== dirSeqRef.current) return;
+            const root = (tw.workspace_root || fallbackRoot).replace(/^\/+|\/+$/g, "");
+            const src = (tw.source_dir || "").replace(/^\/+|\/+$/g, "");
+            const art = (tw.artifacts_dir || defaultArtifactsRoot).replace(/^\/+|\/+$/g, "");
+            const sStats = tw.stats ?? { file_count: 0, total_bytes: 0, binary_count: 0 };
+            const aStats = tw.artifacts_stats ?? sStats;
             workspaceRootRef.current = root;
             setWorkspaceRoot(root);
-            setCurrentPath(root);
-            setEntries(tw.entries);
+            setSourceRoot(src);
+            setArtifactsRoot(art);
+            setSourceStats(sStats);
+            setArtifactsStats(aStats);
             setConversations(tw.conversations);
-            setStats(tw.stats);
+
+            const wantsArtifacts = Boolean(art && art !== root && (cleanDir === art || resolvedActive === art));
+            if (wantsArtifacts) {
+              activeRootRef.current = art;
+              setActiveRoot(art);
+              setCurrentPath(art);
+              setEntries(tw.artifacts_entries ?? []);
+              setStats(aStats);
+            } else {
+              activeRootRef.current = root;
+              setActiveRoot(root);
+              setCurrentPath(root);
+              setEntries(tw.entries);
+              setStats(sStats);
+            }
             return;
           } catch {
+            if (controller.signal.aborted || seq !== dirSeqRef.current) return;
             // Fall back to generic workspace listing if /api/tasks/{id}/workspace is not yet available.
           }
         }
-        const target = dirPath || fallbackRoot;
+        const target = cleanDir || fallbackRoot;
+        if (nextActiveRoot) {
+          const cleanActive = nextActiveRoot.trim().replace(/^\/+|\/+$/g, "");
+          activeRootRef.current = cleanActive;
+          setActiveRoot(cleanActive);
+        }
         const listing = await api.workspaceList(target);
+        if (controller.signal.aborted || seq !== dirSeqRef.current) return;
         setCurrentPath(listing.path);
         setEntries(listing.entries);
         setStats({
@@ -100,30 +161,61 @@ export function WorkspaceTab({ task }: { task: Task }) {
           binary_count: 0,
         });
       } catch {
+        if (controller.signal.aborted || seq !== dirSeqRef.current) return;
         setEntries([]);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted && seq === dirSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [task.id, fallbackRoot],
+    [task.id, fallbackRoot, defaultArtifactsRoot],
   );
 
+  // Reset selected file/editor state whenever switching tasks (even when tasks share source_dir).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: task.id intentionally clears task-scoped file preview state.
   React.useEffect(() => {
-    void loadDir(fallbackRoot);
+    fileAbortRef.current?.abort();
+    fileSeqRef.current += 1;
+    setSelectedFile(null);
+    setContent("");
+    setOriginalContent("");
+    setFileLoading(false);
+    setSaving(false);
+    setEntries([]);
+    setConversations([]);
+  }, [task.id]);
+
+  React.useEffect(() => {
+    activeRootRef.current = fallbackRoot;
+    setActiveRoot(fallbackRoot);
+    void loadDir(fallbackRoot, fallbackRoot);
   }, [fallbackRoot, loadDir]);
 
   const openFile = (entry: WorkspaceEntry) => {
+    fileAbortRef.current?.abort();
+    const controller = new AbortController();
+    fileAbortRef.current = controller;
+    const seq = ++fileSeqRef.current;
     setFileLoading(true);
     api
       .workspaceRead(entry.path)
       .then((file) => {
+        if (controller.signal.aborted || seq !== fileSeqRef.current) return;
         setSelectedFile(file);
         const text = file.content ?? "";
         setContent(text);
         setOriginalContent(text);
       })
-      .catch((err) => toast.error(swt("interface.m1114", { p0: (err as Error).message })))
-      .finally(() => setFileLoading(false));
+      .catch((err) => {
+        if (controller.signal.aborted || seq !== fileSeqRef.current) return;
+        toast.error(swt("interface.m1114", { p0: (err as Error).message }));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && seq === fileSeqRef.current) {
+          setFileLoading(false);
+        }
+      });
   };
 
   const saveFile = () => {
@@ -214,8 +306,10 @@ export function WorkspaceTab({ task }: { task: Task }) {
       .catch((err) => toast.error(swt("interface.m0267", { p0: (err as Error).message })));
   };
 
+  const hasDualRoots = Boolean(sourceRoot && artifactsRoot && sourceRoot !== artifactsRoot);
+
   const crumbs = React.useMemo(() => {
-    const base = workspaceRoot.replace(/^\/+|\/+$/g, "");
+    const base = (activeRoot || workspaceRoot).replace(/^\/+|\/+$/g, "");
     const cur = currentPath.replace(/^\/+|\/+$/g, "");
     if (!cur || cur === base) {
       return [{ label: base || "/", path: base }];
@@ -229,7 +323,7 @@ export function WorkspaceTab({ task }: { task: Task }) {
       out.push({ label: part, path: acc });
     }
     return out;
-  }, [currentPath, workspaceRoot]);
+  }, [currentPath, activeRoot, workspaceRoot]);
 
   const dirty = content !== originalContent;
 
@@ -237,78 +331,124 @@ export function WorkspaceTab({ task }: { task: Task }) {
     <div className="flex flex-col gap-4">
       {/* Header Toolbar */}
       <Card>
-        <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <HardDriveIcon className="size-4 shrink-0 text-cyan-600 dark:text-cyan-400" />
-            <div className="flex min-w-0 flex-wrap items-center gap-1 font-mono text-xs">
-              {crumbs.map((c, idx) => (
-                <React.Fragment key={c.path}>
-                  {idx > 0 && <span className="text-muted-foreground">/</span>}
-                  <button
-                    type="button"
-                    onClick={() => void loadDir(c.path)}
-                    className={cn(
-                      "max-w-52 truncate rounded px-1.5 py-0.5 hover:bg-accent",
-                      idx === crumbs.length - 1 ? "font-semibold text-foreground" : "text-muted-foreground",
-                    )}
-                  >
-                    {c.label}
-                  </button>
-                </React.Fragment>
-              ))}
-            </div>
-            <Badge variant="outline" className="font-mono text-[10px]">
-              {swt("app.workspaceFilesCount", { count: stats.file_count })}
-            </Badge>
-            <Badge variant="outline" className="font-mono text-[10px]">
-              {formatWorkspaceBytes(stats.total_bytes)}
-            </Badge>
-            {stats.binary_count > 0 && (
-              <Badge
-                variant="outline"
-                className="border-violet-500/35 bg-violet-500/10 font-mono text-[10px] text-violet-700 dark:text-violet-300"
+        <CardContent className="flex flex-col gap-2.5 py-3">
+          {hasDualRoots && (
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-border/60 pb-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFile(null);
+                  void loadDir(sourceRoot, sourceRoot);
+                }}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-xs transition-colors",
+                  activeRoot === sourceRoot
+                    ? "border-cyan-500/50 bg-cyan-500/12 font-semibold text-foreground"
+                    : "border-border/70 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
               >
-                {swt("app.workspaceBinariesCount", { count: stats.binary_count })}
+                <FolderIcon className="size-3.5 text-cyan-600 dark:text-cyan-400" />
+                <span>{swt("app.taskWorkspaceSourceRoot")}</span>
+                <span className="max-w-40 truncate text-[10px] opacity-75">({sourceRoot})</span>
+                <Badge variant="outline" className="ml-0.5 px-1.5 py-0 font-mono text-[10px]">
+                  {sourceStats.file_count}
+                </Badge>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFile(null);
+                  void loadDir(artifactsRoot, artifactsRoot);
+                }}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-xs transition-colors",
+                  activeRoot === artifactsRoot
+                    ? "border-cyan-500/50 bg-cyan-500/12 font-semibold text-foreground"
+                    : "border-border/70 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
+              >
+                <HardDriveIcon className="size-3.5 text-violet-600 dark:text-violet-400" />
+                <span>{swt("app.taskWorkspaceArtifactsRoot")}</span>
+                <span className="max-w-40 truncate text-[10px] opacity-75">({artifactsRoot})</span>
+                <Badge variant="outline" className="ml-0.5 px-1.5 py-0 font-mono text-[10px]">
+                  {artifactsStats.file_count}
+                </Badge>
+              </button>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <HardDriveIcon className="size-4 shrink-0 text-cyan-600 dark:text-cyan-400" />
+              <div className="flex min-w-0 flex-wrap items-center gap-1 font-mono text-xs">
+                {crumbs.map((c, idx) => (
+                  <React.Fragment key={c.path}>
+                    {idx > 0 && <span className="text-muted-foreground">/</span>}
+                    <button
+                      type="button"
+                      onClick={() => void loadDir(c.path)}
+                      className={cn(
+                        "max-w-52 truncate rounded px-1.5 py-0.5 hover:bg-accent",
+                        idx === crumbs.length - 1 ? "font-semibold text-foreground" : "text-muted-foreground",
+                      )}
+                    >
+                      {c.label}
+                    </button>
+                  </React.Fragment>
+                ))}
+              </div>
+              <Badge variant="outline" className="font-mono text-[10px]">
+                {swt("app.workspaceFilesCount", { count: stats.file_count })}
               </Badge>
-            )}
-          </div>
+              <Badge variant="outline" className="font-mono text-[10px]">
+                {formatWorkspaceBytes(stats.total_bytes)}
+              </Badge>
+              {stats.binary_count > 0 && (
+                <Badge
+                  variant="outline"
+                  className="border-violet-500/35 bg-violet-500/10 font-mono text-[10px] text-violet-700 dark:text-violet-300"
+                >
+                  {swt("app.workspaceBinariesCount", { count: stats.binary_count })}
+                </Badge>
+              )}
+            </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" size="sm" variant="outline" onClick={() => setNewFileOpen(true)}>
-              <FilePlus2Icon className="size-3.5" />
-              {swt("app.workspaceNewFile")}
-            </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => setMkdirOpen(true)}>
-              <FolderPlusIcon className="size-3.5" />
-              {swt("interface.m1121")}
-            </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => uploadRef.current?.click()}>
-              <UploadIcon className="size-3.5" />
-              {swt("interface.m1122")}
-            </Button>
-            <Button asChild size="sm" variant="secondary">
-              <Link href={buildWorkspaceHubLink(currentPath || workspaceRoot)}>
-                <ExternalLinkIcon className="size-3.5" />
-                {swt("app.workspaceOpenIDE")}
-              </Link>
-            </Button>
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              className="size-8"
-              onClick={() => void loadDir(currentPath)}
-              title={swt("interface.m0225")}
-            >
-              <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
-            </Button>
-            <input
-              ref={uploadRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => handleUpload(e.target.files)}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" size="sm" variant="outline" onClick={() => setNewFileOpen(true)}>
+                <FilePlus2Icon className="size-3.5" />
+                {swt("app.workspaceNewFile")}
+              </Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => setMkdirOpen(true)}>
+                <FolderPlusIcon className="size-3.5" />
+                {swt("interface.m1121")}
+              </Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => uploadRef.current?.click()}>
+                <UploadIcon className="size-3.5" />
+                {swt("interface.m1122")}
+              </Button>
+              <Button asChild size="sm" variant="secondary">
+                <Link href={buildWorkspaceHubLink(currentPath || workspaceRoot)}>
+                  <ExternalLinkIcon className="size-3.5" />
+                  {swt("app.workspaceOpenIDE")}
+                </Link>
+              </Button>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="size-8"
+                onClick={() => void loadDir(currentPath)}
+                title={swt("interface.m0225")}
+              >
+                <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
+              </Button>
+              <input
+                ref={uploadRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => handleUpload(e.target.files)}
+              />
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -328,10 +468,29 @@ export function WorkspaceTab({ task }: { task: Task }) {
             ) : entries.length === 0 ? (
               <div className="flex flex-col items-center gap-3 px-4 py-8 text-center">
                 <p className="text-muted-foreground text-xs">{swt("app.taskWorkspaceEmpty")}</p>
-                <Button type="button" size="sm" variant="outline" onClick={() => uploadRef.current?.click()}>
-                  <UploadIcon className="size-3.5" />
-                  {swt("interface.m1122")}
-                </Button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button type="button" size="sm" variant="outline" onClick={() => uploadRef.current?.click()}>
+                    <UploadIcon className="size-3.5" />
+                    {swt("interface.m1122")}
+                  </Button>
+                  {hasDualRoots && activeRoot === sourceRoot && artifactsStats.file_count > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setSelectedFile(null);
+                        void loadDir(artifactsRoot, artifactsRoot);
+                      }}
+                    >
+                      <HardDriveIcon className="size-3.5" />
+                      {swt("app.taskWorkspaceViewArtifacts", {
+                        count: artifactsStats.file_count,
+                        dir: artifactsRoot,
+                      })}
+                    </Button>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="flex max-h-[30rem] flex-col gap-0.5 overflow-y-auto">

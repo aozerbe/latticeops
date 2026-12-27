@@ -1,5 +1,7 @@
 "use client";
 
+import * as React from "react";
+
 import Link from "next/link";
 
 import { useShallow } from "zustand/react/shallow";
@@ -13,17 +15,61 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
-import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
+import { api } from "@/lib/api";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 import { NavMain } from "./nav-main";
 import { NavUser } from "./nav-user";
 
+let cachedBackendVersion: string | null = null;
+let inflightBackendVersion: Promise<string | null> | null = null;
+
+function formatBackendVersion(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "dev" || trimmed.startsWith("v")) return trimmed;
+  return `v${trimmed}`;
+}
+
+function useBackendVersion(): string | null {
+  const [version, setVersion] = React.useState<string | null>(cachedBackendVersion);
+
+  React.useEffect(() => {
+    if (cachedBackendVersion !== null) {
+      setVersion(cachedBackendVersion);
+      return;
+    }
+    let active = true;
+    if (!inflightBackendVersion) {
+      inflightBackendVersion = api
+        .health()
+        .then((res) => {
+          const formatted = formatBackendVersion(res?.version ?? "");
+          cachedBackendVersion = formatted || null;
+          return cachedBackendVersion;
+        })
+        .catch(() => null)
+        .finally(() => {
+          inflightBackendVersion = null;
+        });
+    }
+    void inflightBackendVersion.then((resolved) => {
+      if (active && resolved) setVersion(resolved);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return version;
+}
+
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   "use no memo";
   const currentUser = useCurrentUser();
+  const backendVersion = useBackendVersion();
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((s) => ({
       sidebarVariant: s.sidebarVariant,
@@ -59,8 +105,11 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                     <span className="text-cyan-500">&gt;_</span>
                     <span>[LATTICEOPS]</span>
                   </span>
-                  <span className="truncate font-mono text-[10px] text-muted-foreground">
-                    v{APP_CONFIG.version} · ops
+                  <span
+                    className="truncate font-mono text-[10px] text-muted-foreground"
+                    title={backendVersion ?? undefined}
+                  >
+                    {backendVersion ? `${backendVersion} · ops` : "ops"}
                   </span>
                 </div>
               </Link>

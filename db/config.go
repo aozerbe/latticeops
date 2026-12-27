@@ -1,9 +1,13 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"math"
 	"strings"
 	"time"
 
@@ -13,6 +17,287 @@ import (
 )
 
 // ---------- LLM profiles ----------
+
+// ProviderMaxPrice caps maximum per-unit prices accepted by OpenRouter routing.
+type ProviderMaxPrice struct {
+	Prompt     *float64 `json:"prompt,omitempty"`
+	Completion *float64 `json:"completion,omitempty"`
+	Request    *float64 `json:"request,omitempty"`
+	Image      *float64 `json:"image,omitempty"`
+}
+
+// Normalized returns a copy with negative/non-finite prices clamped to nil, or nil if unset.
+func (m *ProviderMaxPrice) Normalized() *ProviderMaxPrice {
+	if m == nil {
+		return nil
+	}
+	cleanPrice := func(p *float64) *float64 {
+		if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) || *p < 0 {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	prompt := cleanPrice(m.Prompt)
+	completion := cleanPrice(m.Completion)
+	request := cleanPrice(m.Request)
+	image := cleanPrice(m.Image)
+	if prompt == nil && completion == nil && request == nil && image == nil {
+		return nil
+	}
+	return &ProviderMaxPrice{
+		Prompt:     prompt,
+		Completion: completion,
+		Request:    request,
+		Image:      image,
+	}
+}
+
+// ProviderRouting configures optional upstream provider routing for aggregator
+// gateways such as OpenRouter (serialized to JSON in llm_profiles.provider_routing).
+type ProviderRouting struct {
+	Order             []string          `json:"order,omitempty"`
+	Only              []string          `json:"only,omitempty"`
+	Ignore            []string          `json:"ignore,omitempty"`
+	Sort              string            `json:"sort,omitempty"`              // "", "price", "throughput", "latency"
+	Partition         string            `json:"partition,omitempty"`         // "", "model", "none"
+	AllowFallbacks    *bool             `json:"allow_fallbacks,omitempty"`
+	RequireParameters *bool             `json:"require_parameters,omitempty"`
+	DataCollection    string            `json:"data_collection,omitempty"`   // "", "allow", "deny"
+	ZDR               *bool             `json:"zdr,omitempty"`
+	Quantizations     []string          `json:"quantizations,omitempty"`     // e.g. ["fp8","bf16","fp16","int8","int4","unknown"]
+	MaxPrice          *ProviderMaxPrice `json:"max_price,omitempty"`
+}
+
+func cleanStringList(in []string, lowercase bool) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, item := range in {
+		v := strings.TrimSpace(item)
+		if v == "" {
+			continue
+		}
+		if lowercase {
+			v = strings.ToLower(v)
+		}
+		k := strings.ToLower(v)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func cloneBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
+}
+
+// Normalize is an alias for Normalized.
+func (r *ProviderRouting) Normalize() *ProviderRouting {
+	return normalizeProviderRouting(r)
+}
+
+// Normalized returns a trimmed, validated copy of r, or nil if empty.
+func (r *ProviderRouting) Normalized() *ProviderRouting {
+	return normalizeProviderRouting(r)
+}
+
+func normalizeProviderRouting(r *ProviderRouting) *ProviderRouting {
+	if r == nil {
+		return nil
+	}
+	order := cleanStringList(r.Order, false)
+	only := cleanStringList(r.Only, false)
+	ignore := cleanStringList(r.Ignore, false)
+	quantizations := cleanStringList(r.Quantizations, true)
+
+	sortBy := strings.ToLower(strings.TrimSpace(r.Sort))
+	switch sortBy {
+	case "price", "throughput", "latency":
+	default:
+		sortBy = ""
+	}
+	partition := strings.ToLower(strings.TrimSpace(r.Partition))
+	switch partition {
+	case "model", "none":
+	default:
+		partition = ""
+	}
+	dataCollection := strings.ToLower(strings.TrimSpace(r.DataCollection))
+	switch dataCollection {
+	case "allow", "deny":
+	default:
+		dataCollection = ""
+	}
+
+	allowFB := cloneBoolPtr(r.AllowFallbacks)
+	reqParams := cloneBoolPtr(r.RequireParameters)
+	zdr := cloneBoolPtr(r.ZDR)
+	maxPrice := r.MaxPrice.Normalized()
+
+	if len(order) == 0 && len(only) == 0 && len(ignore) == 0 &&
+		sortBy == "" && partition == "" &&
+		allowFB == nil && reqParams == nil &&
+		dataCollection == "" && zdr == nil &&
+		len(quantizations) == 0 && maxPrice == nil {
+		return nil
+	}
+	return &ProviderRouting{
+		Order:             order,
+		Only:              only,
+		Ignore:            ignore,
+		Sort:              sortBy,
+		Partition:         partition,
+		AllowFallbacks:    allowFB,
+		RequireParameters: reqParams,
+		DataCollection:    dataCollection,
+		ZDR:               zdr,
+		Quantizations:     quantizations,
+		MaxPrice:          maxPrice,
+	}
+}
+
+func encodeProviderRouting(r *ProviderRouting) string {
+	norm := normalizeProviderRouting(r)
+	if norm == nil {
+		return ""
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func decodeProviderRouting(raw string) *ProviderRouting {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return nil
+	}
+	var r ProviderRouting
+	if err := json.Unmarshal([]byte(trimmed), &r); err != nil {
+		return nil
+	}
+	return normalizeProviderRouting(&r)
+}
+
+func encodeJSONStringList(in []string) string {
+	cleaned := cleanStringList(in, false)
+	if len(cleaned) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(cleaned)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func decodeJSONStringList(raw []byte) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil
+	}
+	return cleanStringList(out, false)
+}
+
+// OpenRouterOverride stores per-agent or per-task partial OpenRouter overrides.
+type OpenRouterOverride struct {
+	Model              string           `json:"model,omitempty"`
+	ProviderRouting    *ProviderRouting `json:"provider_routing,omitempty"`
+	ProviderModels     []string         `json:"provider_models,omitempty"`
+	Transforms         []string         `json:"transforms,omitempty"`
+	ReasoningEffort    string           `json:"reasoning_effort,omitempty"`
+	ThinkingType       string           `json:"thinking_type,omitempty"`
+	ReasoningMaxTokens *int             `json:"reasoning_max_tokens,omitempty"`
+	ReasoningExclude   *bool            `json:"reasoning_exclude,omitempty"`
+}
+
+// Normalize is an alias for Normalized.
+func (o *OpenRouterOverride) Normalize() *OpenRouterOverride {
+	return o.Normalized()
+}
+
+// Normalized returns a trimmed, validated copy of o, or nil if all fields are unset.
+func (o *OpenRouterOverride) Normalized() *OpenRouterOverride {
+	if o == nil {
+		return nil
+	}
+	model := strings.TrimSpace(o.Model)
+	routing := normalizeProviderRouting(o.ProviderRouting)
+	models := cleanStringList(o.ProviderModels, false)
+	transforms := cleanStringList(o.Transforms, false)
+	effort := strings.ToLower(strings.TrimSpace(o.ReasoningEffort))
+	thinkingType := strings.ToLower(strings.TrimSpace(o.ThinkingType))
+	var maxTokens *int
+	if o.ReasoningMaxTokens != nil && *o.ReasoningMaxTokens > 0 {
+		v := *o.ReasoningMaxTokens
+		maxTokens = &v
+	}
+	exclude := cloneBoolPtr(o.ReasoningExclude)
+	if model == "" && routing == nil && len(models) == 0 && len(transforms) == 0 &&
+		effort == "" && thinkingType == "" && maxTokens == nil && exclude == nil {
+		return nil
+	}
+	return &OpenRouterOverride{
+		Model:              model,
+		ProviderRouting:    routing,
+		ProviderModels:     models,
+		Transforms:         transforms,
+		ReasoningEffort:    effort,
+		ThinkingType:       thinkingType,
+		ReasoningMaxTokens: maxTokens,
+		ReasoningExclude:   exclude,
+	}
+}
+
+// Hash returns a canonical SHA-256 hex digest of the normalized override, or "" if nil/empty.
+func (o *OpenRouterOverride) Hash() string {
+	norm := o.Normalized()
+	if norm == nil {
+		return ""
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func EncodeOpenRouterOverride(o *OpenRouterOverride) []byte {
+	norm := o.Normalized()
+	if norm == nil {
+		return nil
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func DecodeOpenRouterOverride(raw []byte) *OpenRouterOverride {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
+		return nil
+	}
+	var o OpenRouterOverride
+	if err := json.Unmarshal(trimmed, &o); err != nil {
+		return nil
+	}
+	return o.Normalized()
+}
 
 type LLMProfile struct {
 	ID            int64   `json:"id"`
@@ -70,6 +355,13 @@ type LLMProfile struct {
 	// inherit the global policy (LLMRetryPolicy), so an untouched profile behaves
 	// exactly as before. See RetryOverride.
 	Retry RetryOverride `json:"retry"`
+	// ProviderRouting carries optional OpenRouter-style upstream provider routing
+	// preferences. Nil/empty omits the field.
+	ProviderRouting    *ProviderRouting `json:"provider_routing,omitempty"`
+	ProviderModels     []string         `json:"provider_models,omitempty"`
+	Transforms         []string         `json:"transforms,omitempty"`
+	ReasoningMaxTokens *int             `json:"reasoning_max_tokens,omitempty"`
+	ReasoningExclude   *bool            `json:"reasoning_exclude,omitempty"`
 }
 
 // RetryOverride is one profile's optional override of the three retry layers
@@ -85,18 +377,40 @@ type RetryOverride struct {
 // profileCols is the read column list (hint variant, no api key) shared by the
 // list query; profileColsKey is the same with api_key for the single-row loads.
 const profileRetryCols = `COALESCE(retry_connect_attempts,0),COALESCE(retry_connect_interval_ms,0),COALESCE(retry_empty_attempts,0),COALESCE(retry_empty_interval_ms,0),COALESCE(retry_stream_attempts,0),COALESCE(retry_stream_interval_ms,0)`
-const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,keep_alive,llm_max_concurrent`
-const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,keep_alive,llm_max_concurrent`
+const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,keep_alive,llm_max_concurrent,COALESCE(provider_routing,''),COALESCE(provider_models,'[]'::jsonb),COALESCE(transforms,'[]'::jsonb),reasoning_max_tokens,reasoning_exclude`
+const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,keep_alive,llm_max_concurrent,COALESCE(provider_routing,''),COALESCE(provider_models,'[]'::jsonb),COALESCE(transforms,'[]'::jsonb),reasoning_max_tokens,reasoning_exclude`
 
 // scanProfile reads one row in the profileCols / profileColsKey column order. The
 // 7th column lands in APIKeyHint or APIKey depending on which list the caller used.
 func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile) error {
-	return sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, into,
+	var rawRouting string
+	var rawModels, rawTransforms []byte
+	var maxTok sql.NullInt64
+	var excl sql.NullBool
+	if err := sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, into,
 		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.ThinkingType, &p.Streaming,
 		&p.MaxTokens, &p.MaxTokensField, &p.SessionHeaderKey,
 		&p.Retry.Connect.Attempts, &p.Retry.Connect.IntervalMS,
 		&p.Retry.Empty.Attempts, &p.Retry.Empty.IntervalMS,
-		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS, &p.KeepAlive, &p.MaxConcurrent)
+		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS, &p.KeepAlive, &p.MaxConcurrent, &rawRouting, &rawModels, &rawTransforms, &maxTok, &excl); err != nil {
+		return err
+	}
+	p.ProviderRouting = decodeProviderRouting(rawRouting)
+	p.ProviderModels = decodeJSONStringList(rawModels)
+	p.Transforms = decodeJSONStringList(rawTransforms)
+	if maxTok.Valid && maxTok.Int64 > 0 {
+		v := int(maxTok.Int64)
+		p.ReasoningMaxTokens = &v
+	} else {
+		p.ReasoningMaxTokens = nil
+	}
+	if excl.Valid {
+		v := excl.Bool
+		p.ReasoningExclude = &v
+	} else {
+		p.ReasoningExclude = nil
+	}
+	return nil
 }
 
 func (d *DB) ListProfiles() ([]*LLMProfile, error) {
@@ -178,12 +492,23 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
 	}
 	r := p.Retry.Clamped()
+	routingJSON := encodeProviderRouting(p.ProviderRouting)
+	modelsJSON := encodeJSONStringList(p.ProviderModels)
+	transformsJSON := encodeJSONStringList(p.Transforms)
+	var reasoningMaxTokens sql.NullInt64
+	if p.ReasoningMaxTokens != nil && *p.ReasoningMaxTokens > 0 {
+		reasoningMaxTokens = sql.NullInt64{Int64: int64(*p.ReasoningMaxTokens), Valid: true}
+	}
+	var reasoningExclude sql.NullBool
+	if p.ReasoningExclude != nil {
+		reasoningExclude = sql.NullBool{Bool: *p.ReasoningExclude, Valid: true}
+	}
 	if p.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,keep_alive,llm_max_concurrent)
-VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) RETURNING id`,
+		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,keep_alive,llm_max_concurrent,provider_routing,provider_models,transforms,reasoning_max_tokens,reasoning_exclude)
+VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28::jsonb,$29::jsonb,$30,$31) RETURNING id`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.KeepAlive, p.MaxConcurrent).Scan(&id)
+			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.KeepAlive, p.MaxConcurrent, routingJSON, modelsJSON, transformsJSON, reasoningMaxTokens, reasoningExclude).Scan(&id)
 		return id, err
 	}
 	if strings.TrimSpace(p.APIKey) == "" {
@@ -207,17 +532,17 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 			return p.ID, ErrActiveLLMProfileKeyRequired
 		}
 		clearKey := clearSDK || crossesGateway
-		_, err = tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,api_key=CASE WHEN $26 OR ($2='ollama' AND format<>'ollama') THEN NULL ELSE api_key END,api_key_hint=CASE WHEN $26 OR ($2='ollama' AND format<>'ollama') THEN NULL ELSE api_key_hint END,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,keep_alive=$23,llm_max_concurrent=$24 WHERE id=$25`,
+		_, err = tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,api_key=CASE WHEN $26 OR ($2='ollama' AND format<>'ollama') THEN NULL ELSE api_key END,api_key_hint=CASE WHEN $26 OR ($2='ollama' AND format<>'ollama') THEN NULL ELSE api_key_hint END,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,keep_alive=$23,llm_max_concurrent=$24,provider_routing=$27,provider_models=$28::jsonb,transforms=$29::jsonb,reasoning_max_tokens=$30,reasoning_exclude=$31 WHERE id=$25`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.KeepAlive, p.MaxConcurrent, p.ID, clearKey)
+			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.KeepAlive, p.MaxConcurrent, p.ID, clearKey, routingJSON, modelsJSON, transformsJSON, reasoningMaxTokens, reasoningExclude)
 		if err != nil {
 			return p.ID, err
 		}
 		return p.ID, tx.Commit()
 	}
-	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,keep_alive=$25,llm_max_concurrent=$26 WHERE id=$27`,
+	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,keep_alive=$25,llm_max_concurrent=$26,provider_routing=$28,provider_models=$29::jsonb,transforms=$30::jsonb,reasoning_max_tokens=$31,reasoning_exclude=$32 WHERE id=$27`,
 		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.KeepAlive, p.MaxConcurrent, p.ID)
+		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.KeepAlive, p.MaxConcurrent, p.ID, routingJSON, modelsJSON, transformsJSON, reasoningMaxTokens, reasoningExclude)
 	return p.ID, err
 }
 
@@ -456,22 +781,44 @@ func lockProfileReferenceRows(ctx context.Context, tx *sql.Tx, query string, pro
 
 // SetActiveProfile makes one profile the global default (single-default invariant).
 func (d *DB) SetActiveProfile(id int64) error {
+	_, err := d.SetActiveProfileWithOptions(id, false, nil)
+	return err
+}
+
+// SetActiveProfileWithOptions makes one profile the global default and optionally
+// clears conflicting agent llm_profile_id pins in the same transaction.
+func (d *DB) SetActiveProfileWithOptions(id int64, unbindAgents bool, unbindAgentKeys []string) (int64, error) {
 	tx, err := d.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
-		return err
+		return 0, err
 	}
 	res, err := tx.Exec(`UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return ErrLLMProfileNotFound
+		return 0, ErrLLMProfileNotFound
 	}
-	return tx.Commit()
+	var unbound int64
+	cleanKeys := cleanStringList(unbindAgentKeys, false)
+	if len(cleanKeys) > 0 {
+		uRes, err := tx.Exec(`UPDATE agents SET llm_profile_id=NULL WHERE key=ANY($1::text[]) AND llm_profile_id IS NOT NULL AND llm_profile_id<>$2`, cleanKeys, id)
+		if err != nil {
+			return 0, err
+		}
+		unbound, _ = uRes.RowsAffected()
+	} else if unbindAgents {
+		uRes, err := tx.Exec(`UPDATE agents SET llm_profile_id=NULL WHERE builtin=true AND llm_profile_id IS NOT NULL AND llm_profile_id<>$1`, id)
+		if err != nil {
+			return 0, err
+		}
+		unbound, _ = uRes.RowsAffected()
+	}
+	return unbound, tx.Commit()
 }
 
 // ---------- Agents / prompts ----------
@@ -484,7 +831,8 @@ type Agent struct {
 	Role             string `json:"role"`
 	Builtin          bool   `json:"builtin"`
 	Enabled          bool   `json:"enabled"`
-	LLMProfileID     *int64 `json:"llm_profile_id"`    // Bound LLM profile; nil follows the task/conversation pin, then global active profile.
+	LLMProfileID       *int64              `json:"llm_profile_id"` // Bound LLM profile; nil follows the task/conversation pin, then global active profile.
+	OpenRouterOverride *OpenRouterOverride `json:"openrouter_override,omitempty"`
 	MaxTurns         int    `json:"max_turns"`         // Maximum turns per run; 0 is unlimited.
 	RunSecs          int    `json:"run_seconds"`       // Worker wall-clock limit per run in seconds; 0 is unlimited.
 	WebSearch        bool   `json:"web_search"`        // Enable web search, gated by the global system switch.
@@ -503,15 +851,19 @@ type Agent struct {
 	TriggerMaxParallel int    `json:"trigger_max_parallel"`
 }
 
-const agentCols = `id,key,name,COALESCE(description,''),role,builtin,enabled,COALESCE(max_turns,0),COALESCE(run_seconds,600),COALESCE(web_search,false),COALESCE(interactive_shell,false),COALESCE(wrapup_prompt,''),COALESCE(wrapup_max_turns,0),COALESCE(task_timeout_wrapup_prompt,''),COALESCE(task_timeout_wrapup_max_turns,0),COALESCE(trigger_run_mode,'serial'),COALESCE(trigger_merge_mode,'all'),COALESCE(trigger_max_parallel,5),llm_profile_id`
+const agentCols = `id,key,name,COALESCE(description,''),role,builtin,enabled,COALESCE(max_turns,0),COALESCE(run_seconds,600),COALESCE(web_search,false),COALESCE(interactive_shell,false),COALESCE(wrapup_prompt,''),COALESCE(wrapup_max_turns,0),COALESCE(task_timeout_wrapup_prompt,''),COALESCE(task_timeout_wrapup_max_turns,0),COALESCE(trigger_run_mode,'serial'),COALESCE(trigger_merge_mode,'all'),COALESCE(trigger_max_parallel,5),llm_profile_id,COALESCE(openrouter_override,'null'::jsonb)`
 
 func scanAgent(sc interface{ Scan(...any) error }) (*Agent, error) {
 	var a Agent
 	var prof sql.NullInt64 // llm_profile_id is nullable: NULL when unbound.
-	err := sc.Scan(&a.ID, &a.Key, &a.Name, &a.Description, &a.Role, &a.Builtin, &a.Enabled, &a.MaxTurns, &a.RunSecs, &a.WebSearch, &a.InteractiveShell, &a.WrapupPrompt, &a.WrapupMaxTurns, &a.TaskTimeoutWrapupPrompt, &a.TaskTimeoutWrapupMaxTurns, &a.TriggerRunMode, &a.TriggerMergeMode, &a.TriggerMaxParallel, &prof)
+	var rawOverride []byte
+	err := sc.Scan(&a.ID, &a.Key, &a.Name, &a.Description, &a.Role, &a.Builtin, &a.Enabled, &a.MaxTurns, &a.RunSecs, &a.WebSearch, &a.InteractiveShell, &a.WrapupPrompt, &a.WrapupMaxTurns, &a.TaskTimeoutWrapupPrompt, &a.TaskTimeoutWrapupMaxTurns, &a.TriggerRunMode, &a.TriggerMergeMode, &a.TriggerMaxParallel, &prof, &rawOverride)
 	if err == nil && prof.Valid {
 		v := prof.Int64
 		a.LLMProfileID = &v
+	}
+	if err == nil {
+		a.OpenRouterOverride = DecodeOpenRouterOverride(rawOverride)
 	}
 	return &a, err
 }
@@ -656,6 +1008,17 @@ func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// SetAgentOpenRouterOverride saves (or clears when nil/empty) an agent's OpenRouter override.
+func (d *DB) SetAgentOpenRouterOverride(key string, ov *OpenRouterOverride) error {
+	raw := EncodeOpenRouterOverride(ov)
+	if len(raw) == 0 {
+		_, err := d.Exec(`UPDATE agents SET openrouter_override=NULL WHERE key=$1`, key)
+		return err
+	}
+	_, err := d.Exec(`UPDATE agents SET openrouter_override=$1::jsonb WHERE key=$2`, string(raw), key)
+	return err
 }
 
 // lockLLMProfileForReference makes the profile side of the shared lock-order
@@ -904,15 +1267,16 @@ func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
 	return out, rows.Err()
 }
 
-// MCPTool is one cached tool of an MCP server (name + description).
+// MCPTool is one cached tool of an MCP server (name + description + input schema).
 type MCPTool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Schema      json.RawMessage `json:"schema,omitempty"`
 }
 
-// MCPToolsDetailed returns the cached tools (name + description) for a server.
+// MCPToolsDetailed returns the cached tools (name + description + schema) for a server.
 func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
-	rows, err := d.Query(`SELECT tool_name, COALESCE(description,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+	rows, err := d.Query(`SELECT tool_name, COALESCE(description,''), COALESCE(schema, '{}'::jsonb) FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -920,9 +1284,11 @@ func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
 	var out []MCPTool
 	for rows.Next() {
 		var t MCPTool
-		if err := rows.Scan(&t.Name, &t.Description); err != nil {
+		var rawSchema []byte
+		if err := rows.Scan(&t.Name, &t.Description, &rawSchema); err != nil {
 			return nil, err
 		}
+		t.Schema = json.RawMessage(rawSchema)
 		out = append(out, t)
 	}
 	return out, rows.Err()
@@ -939,8 +1305,13 @@ func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
 		return err
 	}
 	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
-ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
+		var schemaArg any
+		trimmed := bytes.TrimSpace(t.Schema)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			schemaArg = string(trimmed)
+		}
+		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description, schema) VALUES ($1,$2,$3,$4::jsonb)
+ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description, schema=EXCLUDED.schema`, serverID, t.Name, t.Description, schemaArg); err != nil {
 			return err
 		}
 	}

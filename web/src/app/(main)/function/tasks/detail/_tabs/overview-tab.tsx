@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 
 import { StatusBadge } from "@/components/status-badge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -29,6 +30,7 @@ import { Switch } from "@/components/ui/switch";
 import { useI18n } from "@/i18n";
 import { getIntlLocale, translate as swt } from "@/i18n/runtime";
 import { api } from "@/lib/api";
+import { formatActiveLLMDisplay, hasOpenRouterOverride } from "@/lib/openrouter";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -38,6 +40,7 @@ import type {
   Task,
   TaskConstraint,
   TaskGoal,
+  TaskLLMResolutions,
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
@@ -148,6 +151,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [scopeErr, setScopeErr] = React.useState("");
   // Per-model token usage from the always-on, per-call llm_usage ledger.
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
+  const [llmResolutions, setLLMResolutions] = React.useState<TaskLLMResolutions | null>(null);
   // Objective management: list, add form, and inline edits.
   const [goals, setGoals] = React.useState<TaskGoal[]>([]);
   const [goalText, setGoalText] = React.useState("");
@@ -167,12 +171,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
 
+  const tokensInFlight = React.useRef(false);
   const loadTokens = React.useCallback(async () => {
+    if (tokensInFlight.current) return;
+    tokensInFlight.current = true;
     try {
       const resp = await api.tokensByModel(taskId);
       setModelTokens(resp.models);
     } catch {
       // Without PostgreSQL the endpoint fails; leave the card empty.
+    } finally {
+      tokensInFlight.current = false;
     }
   }, [taskId]);
 
@@ -185,12 +194,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   }, [taskId]);
 
+  const goalsInFlight = React.useRef(false);
   const loadGoals = React.useCallback(async () => {
+    if (goalsInFlight.current) return;
+    goalsInFlight.current = true;
     try {
       const resp = await api.taskGoals(taskId);
       setGoals(resp.goals);
     } catch {
       // Ignore transient errors; retry on the next poll.
+    } finally {
+      goalsInFlight.current = false;
     }
   }, [taskId]);
 
@@ -248,12 +262,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const constraintsInFlight = React.useRef(false);
   const loadConstraints = React.useCallback(async () => {
+    if (constraintsInFlight.current) return;
+    constraintsInFlight.current = true;
     try {
       const resp = await api.taskConstraints(taskId);
       setConstraints(resp.constraints);
     } catch {
       // Ignore transient errors; retry on the next poll.
+    } finally {
+      constraintsInFlight.current = false;
     }
   }, [taskId]);
 
@@ -410,6 +429,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           .catch(() => {
             // A transient coverage failure is retried by the next poll.
           });
+        api
+          .taskLLMResolution(taskId)
+          .then((res) => {
+            if (!cancelled) setLLMResolutions(res);
+          })
+          .catch(() => {
+            /* best effort */
+          });
       } catch {
         // transient errors are ignored; the next poll will retry
       } finally {
@@ -422,15 +449,23 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     void loadTokens();
     void loadGoals();
     void loadConstraints();
-    const timer = setInterval(() => {
+    const pollAll = () => {
       void load();
       void loadTokens();
       void loadGoals();
       void loadConstraints();
+    };
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") pollAll();
     }, 3000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") pollAll();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
 
@@ -750,6 +785,57 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 ))}
               </div>
             )}
+          </CardContent>
+        </Card>
+      )}
+      {/* Active resolved LLM per role + OpenRouter task override summary. */}
+      {llmResolutions && (
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+              <ActivityIcon className="size-4 text-cyan-500" /> Active Model Resolution
+              {hasOpenRouterOverride(task?.openrouter_override) && (
+                <Badge variant="outline" className="border-cyan-500/40 bg-cyan-500/10 font-mono text-[10px]">
+                  Task Override
+                </Badge>
+              )}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="grid gap-2 sm:grid-cols-3">
+            {(
+              [
+                { key: "mainagent", label: "Main Agent", res: llmResolutions.mainagent },
+                { key: "planner", label: "Planner", res: llmResolutions.planner },
+                { key: "worker", label: "Worker", res: llmResolutions.worker },
+              ] as const
+            ).map(({ key, label, res }) => {
+              const display = formatActiveLLMDisplay({
+                model: res.effective_model || res.model,
+                profileName: res.effective_profile_name || res.name,
+                overrideSource: res.override_source,
+                providerRouting: res.effective_provider_routing ?? res.provider_routing,
+              });
+              return (
+                <div key={key} className="rounded-md border bg-muted/20 p-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{label}</span>
+                    {display.hasOverride && display.overrideBadge && (
+                      <Badge variant="outline" className="h-4 px-1 font-mono text-[9px]">
+                        {display.overrideBadge}
+                      </Badge>
+                    )}
+                  </div>
+                  <code className="mt-1 block truncate font-mono text-[11px]" title={display.tooltip || "—"}>
+                    {display.primaryLabel || "—"}
+                  </code>
+                  {(display.customProfileName || display.routingSummary) && (
+                    <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                      {[display.customProfileName, display.routingSummary].filter(Boolean).join(" · ")}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </CardContent>
         </Card>
       )}

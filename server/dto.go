@@ -54,10 +54,11 @@ type TaskDTO struct {
 	GoalsMet           int                `json:"goals_met"`
 	InFlight           int                `json:"in_flight"`                // Number of running workers (intents with state=running).
 	Findings           FindingSeverityDTO `json:"findings"`                 // Registered findings for this task, grouped by severity.
-	LLMProfileID       *int64             `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
-	LLMProfileIDs      []int64            `json:"llm_profile_ids"`
-	ActiveLLMProfileID *int64             `json:"active_llm_profile_id,omitempty"`
-	LLMFailoverState   string             `json:"llm_failover_state"`
+	LLMProfileID       *int64                 `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
+	LLMProfileIDs      []int64                `json:"llm_profile_ids"`
+	ActiveLLMProfileID *int64                 `json:"active_llm_profile_id,omitempty"`
+	OpenRouterOverride *db.OpenRouterOverride `json:"openrouter_override,omitempty"`
+	LLMFailoverState   string                 `json:"llm_failover_state"`
 	LLMFailoverReason  string             `json:"llm_failover_reason,omitempty"`
 	SourceTaskIDs      []string           `json:"source_task_ids"`
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
@@ -549,19 +550,31 @@ func activityDTOs(in []db.Activity) []ActivityDTO {
 
 // ---- Agent (frontend "Agent") — string id ----
 
+type EffectiveLLMDTO struct {
+	EffectiveProfileID       *int64              `json:"effective_profile_id"`
+	EffectiveProfileName     string              `json:"effective_profile_name"`
+	EffectiveModel           string              `json:"effective_model"`
+	EffectiveBaseURL         string              `json:"effective_base_url,omitempty"`
+	EffectiveProvider        string              `json:"effective_provider"`
+	EffectiveProviderRouting *db.ProviderRouting `json:"effective_provider_routing,omitempty"`
+	OverrideSource           string              `json:"override_source"`
+}
+
 type AgentDTO struct {
-	ID               string `json:"id"`
-	Key              string `json:"key"`
-	Name             string `json:"name"`
-	Description      string `json:"description"`
-	Role             string `json:"role"`
-	Builtin          bool   `json:"builtin"`
-	Enabled          bool   `json:"enabled"`
-	MaxTurns         int    `json:"max_turns"`
-	RunSecs          int    `json:"run_seconds"`
-	WebSearch        bool   `json:"web_search"`
-	InteractiveShell bool   `json:"interactive_shell"`
-	LLMProfileID     *int64 `json:"llm_profile_id"` // Bound LLM profile; null inherits the task/global setting.
+	ID                 string                 `json:"id"`
+	Key                string                 `json:"key"`
+	Name               string                 `json:"name"`
+	Description        string                 `json:"description"`
+	Role               string                 `json:"role"`
+	Builtin            bool                   `json:"builtin"`
+	Enabled            bool                   `json:"enabled"`
+	MaxTurns           int                    `json:"max_turns"`
+	RunSecs            int                    `json:"run_seconds"`
+	WebSearch          bool                   `json:"web_search"`
+	InteractiveShell   bool                   `json:"interactive_shell"`
+	LLMProfileID       *int64                 `json:"llm_profile_id"` // Bound LLM profile; null inherits the task/global setting.
+	OpenRouterOverride *db.OpenRouterOverride `json:"openrouter_override,omitempty"`
+	EffectiveLLM       *EffectiveLLMDTO       `json:"effective_llm,omitempty"`
 	// P3 post-trigger policy, meaningful only for custom agents.
 	TriggerRunMode     string `json:"trigger_run_mode"`
 	TriggerMergeMode   string `json:"trigger_merge_mode"`
@@ -590,6 +603,7 @@ func agentDTO(a *db.Agent, langs ...locale.Lang) AgentDTO {
 		WebSearch:          a.WebSearch,
 		InteractiveShell:   a.InteractiveShell,
 		LLMProfileID:       a.LLMProfileID,
+		OpenRouterOverride: a.OpenRouterOverride,
 		TriggerRunMode:     a.TriggerRunMode,
 		TriggerMergeMode:   a.TriggerMergeMode,
 		TriggerMaxParallel: a.TriggerMaxParallel,
@@ -640,33 +654,43 @@ type LLMProfileDTO struct {
 	// Per-profile retry overrides for connection, empty response, and same-provider safe-window retries.
 	// attempts: 0=inherit, -1=disable this layer, positive=attempt count. interval_ms: 0=default exponential backoff;
 	// positive=fixed interval in milliseconds. All zeros fully inherit the historical global behavior.
-	Retry db.RetryOverride `json:"retry"`
+	Retry              db.RetryOverride    `json:"retry"`
+	ProviderRouting    *db.ProviderRouting `json:"provider_routing,omitempty"`
+	ProviderModels     []string            `json:"provider_models,omitempty"`
+	Transforms         []string            `json:"transforms,omitempty"`
+	ReasoningMaxTokens *int                `json:"reasoning_max_tokens,omitempty"`
+	ReasoningExclude   *bool               `json:"reasoning_exclude,omitempty"`
 }
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 	return LLMProfileDTO{
 		ID:        i64s(p.ID),
 		KeepAlive: p.KeepAlive, MaxConcurrent: p.MaxConcurrent,
-		Name:             p.Name,
-		Format:           p.Format,
-		BaseURL:          p.BaseURL,
-		Proxy:            p.Proxy,
-		Model:            p.Model,
-		APIKeyHint:       p.APIKeyHint,
-		APIKeyOptional:   agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy).Ready(),
-		RatePerSecond:    p.RatePerSecond,
-		RatePerMinute:    p.RatePerMinute,
-		ContextWindowK:   p.ContextWindowK,
-		ThinkingType:     p.ThinkingType,
-		ReasoningEffort:  p.ReasoningEffort,
-		IsDefault:        p.IsDefault,
-		Priority:         p.Priority,
-		PoolExclude:      p.PoolExclude,
-		Streaming:        p.Streaming,
-		MaxTokens:        p.MaxTokens,
-		MaxTokensField:   p.MaxTokensField,
-		SessionHeaderKey: p.SessionHeaderKey,
-		Retry:            p.Retry,
+		Name:               p.Name,
+		Format:             p.Format,
+		BaseURL:            p.BaseURL,
+		Proxy:              p.Proxy,
+		Model:              p.Model,
+		APIKeyHint:         p.APIKeyHint,
+		APIKeyOptional:     agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy).Ready(),
+		RatePerSecond:      p.RatePerSecond,
+		RatePerMinute:      p.RatePerMinute,
+		ContextWindowK:     p.ContextWindowK,
+		ThinkingType:       p.ThinkingType,
+		ReasoningEffort:    p.ReasoningEffort,
+		IsDefault:          p.IsDefault,
+		Priority:           p.Priority,
+		PoolExclude:        p.PoolExclude,
+		Streaming:          p.Streaming,
+		MaxTokens:          p.MaxTokens,
+		MaxTokensField:     p.MaxTokensField,
+		SessionHeaderKey:   p.SessionHeaderKey,
+		Retry:              p.Retry,
+		ProviderRouting:    p.ProviderRouting,
+		ProviderModels:     p.ProviderModels,
+		Transforms:         p.Transforms,
+		ReasoningMaxTokens: p.ReasoningMaxTokens,
+		ReasoningExclude:   p.ReasoningExclude,
 	}
 }
 
