@@ -1,6 +1,11 @@
-# LatticeOps
+# LatticeOps (Archived AGPL-3.0 Prototype)
 
-**LatticeOps** (`v0.2.0`) is an Arch/BlackArch-native multi-agent security operations console (Go backend, PostgreSQL state/graph storage, embedded Next.js static frontend) derived from [Autumn-27/ARTEX](https://github.com/Autumn-27/ARTEX) under the GNU Affero General Public License v3.0 (`AGPL-3.0`).
+> [!IMPORTANT]
+> **Archived Repository:** **LatticeOps** is a frozen, read-only open-source prototype derived from [Autumn-27/ARTEX](https://github.com/Autumn-27/ARTEX) under the GNU Affero General Public License v3.0 (`AGPL-3.0`). No further development or commercial licensing takes place on this repository.
+>
+> Öztek Mühəndislik MMC's commercial autonomous security validation appliance is **LatticeWeave**, an independent clean-room Go platform developed separately from this archived AGPL-3.0 prototype.
+
+**LatticeOps** (`v0.3.0`) is an Arch/BlackArch-native multi-agent security operations console (Go backend, PostgreSQL state/graph storage, embedded Next.js static frontend) derived from [Autumn-27/ARTEX](https://github.com/Autumn-27/ARTEX) under the GNU Affero General Public License v3.0 (`AGPL-3.0`).
 
 It pairs an autonomous multi-agent execution engine and unified Workspace IDE with LLM-agnostic multi-provider failover, session-scoped MCP pooling, fail-closed VPN-only OPSEC enforcement (`deploy/opsec/` + application preflight gates), unprivileged BlackArch service hardening, read-only local exploit-intelligence MCP tooling, and a guarded 3-stage portable USB SSD provisioner (`scripts/ssd-v2/`).
 
@@ -36,7 +41,6 @@ LatticeOps decouples agent orchestration from any single model vendor and suppor
 | `ollama` | Native Ollama (`/api/chat`) | Supports `keep_alive`, `context_window_k`, `llm_max_concurrent`, and `local_llm_only` CIDR enforcement |
 | `opencode-go` | OpenCode Go endpoint | OpenCode Go hosted API routing |
 | `opencode-sdk` | `adapters/opencode-sdk/` | Loopback-only (`127.0.0.1:4097`) Bun bridge for OpenCode CLI/SDK (`2.3.0` / `1.19.4` compatible), bearer token (`>= 32` chars), `Origin` rejection |
-| `devin-acp` | `adapters/devin-acp/` | Loopback-only (`127.0.0.1:4098`) Python bridge for `devin acp --process-model in-process`, session pooling via `X-LatticeOps-Session`, strict fail-closed ACP callbacks |
 
 Pool & compatibility invariants:
 
@@ -96,7 +100,7 @@ LatticeOps replaces disconnected file, task, and chat views with a workspace-cen
 
 - **Local build / console runtime:** Go `1.26+`, Node.js `22+`, `npm`, `rsync`, PostgreSQL `15+` (with `createdb` / `dropdb` for DB tests).
 - **Release packaging (`./build.sh --release`):** `zip`, `sha256sum` (or `shasum`), optional `upx`.
-- **Adapters & verification:** Python `3.11+` (stdlib only for `adapters/blackarch-mcp` and `adapters/devin-acp`), Bun `1.3.14` (for `adapters/opencode-sdk`), Playwright/Chromium for browser E2E checks.
+- **Adapters & verification:** Python `3.11+` (stdlib only for `adapters/blackarch-mcp`), Bun `1.3.14` (for `adapters/opencode-sdk`), Playwright/Chromium for browser E2E checks.
 - **Native Arch / BlackArch & SSD provisioning:** Arch or BlackArch Linux host with `pacman`, `btrfs-progs`, `parted`, `udevadm`, `nftables`/`iptables` (for `deploy/opsec/`).
 
 ---
@@ -175,7 +179,6 @@ TEST_DB_ROLE=latticeops TEST_DB_HOST=127.0.0.1 ./scripts/test-db.sh
 # 4. Node & Python adapter/script test suites
 node --test adapters/agent/test/client.test.js
 python3 -m unittest discover -s adapters/blackarch-mcp -p "test_*.py"
-python3 -m unittest discover -s adapters/devin-acp -p "test_*.py"
 python3 -m unittest discover -s scripts -p "test_*.py"
 
 # 5. OPSEC egress gate shell tests
@@ -193,7 +196,6 @@ bash deploy/opsec/test_egress_gate.sh
 - [docs/SSD_PROVISIONING.md](docs/SSD_PROVISIONING.md) — Guarded 3-stage portable USB SSD provisioning (`scripts/ssd-v2/`)
 - [adapters/agent/README.md](adapters/agent/README.md) — Claude Code / Codex MCP & Pi extension setup
 - [adapters/blackarch-mcp/README.md](adapters/blackarch-mcp/README.md) — Read-only BlackArch intelligence stdio MCP server
-- [adapters/devin-acp/README.md](adapters/devin-acp/README.md) — Loopback Devin ACP OpenAI-compatible bridge
 - [adapters/opencode-sdk/README.md](adapters/opencode-sdk/README.md) — Loopback OpenCode SDK bridge
 
 ---

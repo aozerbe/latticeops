@@ -66,7 +66,7 @@ for f in "$GATE" "$ACTIVATE" "$VERIFY" "$0"; do
   fi
 done
 
-# Create mock 'id' supporting boris(1000), latticeops(1001), customsvc(1002), and configurable uid=0 simulation
+# Create mock 'id' supporting operator(1000), latticeops(1001), customsvc(1002), and configurable uid=0 simulation
 cat >"$MOCK_BIN/id" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -75,7 +75,7 @@ if [ "${1:-}" = "-u" ] && [ "$#" -eq 1 ]; then
   exit 0
 fi
 if [ "${1:-}" = "-un" ] && [ "$#" -eq 1 ]; then
-  printf '%s\n' "${MOCK_CUR_USER:-boris}"
+  printf '%s\n' "${MOCK_CUR_USER:-operator}"
   exit 0
 fi
 if [ "${1:-}" = "-u" ] && [ "$#" -eq 2 ]; then
@@ -84,7 +84,7 @@ else
   target="${1:-}"
 fi
 case "$target" in
-  boris) [ "${MOCK_HAS_BORIS:-1}" = "1" ] || exit 1; printf '1000\n' ;;
+  operator) [ "${MOCK_HAS_OPERATOR:-1}" = "1" ] || exit 1; printf '1000\n' ;;
   latticeops) [ "${MOCK_HAS_LATTICEOPS:-1}" = "1" ] || exit 1; printf '1001\n' ;;
   customsvc) [ "${MOCK_HAS_CUSTOMSVC:-1}" = "1" ] || exit 1; printf '1002\n' ;;
   scopeweaver) [ "${MOCK_HAS_SCOPEWEAVER:-0}" = "1" ] || exit 1; printf '1003\n' ;;
@@ -286,10 +286,10 @@ fi
 out="$(MOCK_HAS_SCOPEWEAVER=0 MOCK_HAS_LATTICEOPS=1 "$GATE" --iface wg0 render)"
 assert_contains "$out" "elements = { 1001 }" "default resolves latticeops when scopeweaver absent"
 
-out="$(MOCK_HAS_SCOPEWEAVER=0 MOCK_HAS_LATTICEOPS=0 TARGET_USERS=boris "$GATE" --iface wg0 render)"
-assert_contains "$out" "elements = { 1000 }" "TARGET_USERS=boris succeeds without scopeweaver/latticeops"
+out="$(MOCK_HAS_SCOPEWEAVER=0 MOCK_HAS_LATTICEOPS=0 TARGET_USERS=operator "$GATE" --iface wg0 render)"
+assert_contains "$out" "elements = { 1000 }" "TARGET_USERS=operator succeeds without scopeweaver/latticeops"
 
-out="$("$GATE" --iface wg0 --users "boris,customsvc" render)"
+out="$("$GATE" --iface wg0 --users "operator,customsvc" render)"
 assert_contains "$out" "elements = { 1000, 1002 }" "--users comma list resolves multiple users"
 validate_nft_grammar "$out" "multi-user"
 

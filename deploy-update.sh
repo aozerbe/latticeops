@@ -49,7 +49,9 @@ cp -a "$SRC/skills/." "$INSTALL_DIR/skills/"
 chown -R "$APP_USER:$APP_GROUP" "$INSTALL_DIR/skills"
 # Clear root-owned build leftovers from the earlier root-invoked build.
 rm -rf "$SRC/web/.next/build.root-trash" "$SRC/server/webui/dist.root-trash" 2>/dev/null || true
-chown -R boris:boris "$SRC/web/.next" "$SRC/server/webui" 2>/dev/null || true
+if [ -n "${SUDO_USER:-}" ]; then
+  chown -R "$SUDO_USER:$SUDO_USER" "$SRC/web/.next" "$SRC/server/webui" 2>/dev/null || true
+fi
 systemctl restart "$SERVICE"
 sleep 3
 systemctl --no-pager status "$SERVICE" | head -6

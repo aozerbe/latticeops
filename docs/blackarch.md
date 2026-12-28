@@ -297,7 +297,7 @@ The Mullvad Linux app does not support inverse split tunneling. While the app is
 
 ### What the gate does
 
-When activated, the gate applies only to the configured target service user(s) (`TARGET_USERS`, defaulting to existing accounts among `latticeops` and legacy `scopeweaver`; operators in dev setups can also target e.g. `boris` or a custom install user via `--users` or `/etc/pentest-egress/target-users`). Personal traffic belonging to other users is not controlled by it. Target service user(s) may use:
+When activated, the gate applies only to the configured target service user(s) (`TARGET_USERS`, defaulting to existing accounts among `latticeops` and legacy `scopeweaver`; operators in dev setups can also target e.g. `operator` or a custom install user via `--users` or `/etc/pentest-egress/target-users`). Personal traffic belonging to other users is not controlled by it. Target service user(s) may use:
 
 1. **loopback (`oifname "lo"`)** for local control-plane services (UI on `8787`, PostgreSQL on `5432`, local capture proxy, and bridges) — **with `DNS_LOCKDOWN=1` (enabled by default)** blocking `udp/tcp` port `53` on `lo` (such as `127.0.0.53` `systemd-resolved` or `127.0.0.1` stub resolvers) unless explicitly exempted via `DNS_EXEMPT_CIDRS` / `/etc/pentest-egress/dns-exempt-cidrs` so target DNS queries cannot leak off-VPN through a root-owned stub resolver;
 2. **the configured or auto-detected VPN tunnel interface** (`VPN_IFACE` / `--iface` / `/etc/pentest-egress/tunnel-interface`), supporting `wg0-mullvad`, `wg0`, `tun0`, `mullvad`, or `"auto"` (which selects an active `UP` non-loopback `wg*` / `mullvad*` / `tun*` / `tap*` / `ppp*` tunnel with a routable non-link-local IP, prioritizing `wg0-mullvad`);
@@ -339,7 +339,7 @@ The activation command creates `/etc/pentest-egress/enforce`, persists any CLI c
 You can also write configuration files directly under `/etc/pentest-egress/` before activating:
 
 - `/etc/pentest-egress/tunnel-interface` (e.g. `wg0-mullvad`, `wg0`, `tun0`, or `auto`)
-- `/etc/pentest-egress/target-users` (e.g. `latticeops` or `boris`)
+- `/etc/pentest-egress/target-users` (e.g. `latticeops` or `operator`)
 - `/etc/pentest-egress/allow-local-cidrs` (e.g. `172.17.0.0/16,192.168.50.0/24`)
 - `/etc/pentest-egress/strict-rfc1918` (`1` default, `0` for broad RFC1918 home-lab bypass)
 - `/etc/pentest-egress/dns-lockdown` (`1` default, `0` to allow loopback DNS)
